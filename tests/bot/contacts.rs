@@ -300,7 +300,7 @@ fn reaction_in_a_contact_chat_answers_its_choice_only() {
         t.in_chat(&chat)
             .last()
             .expect("one")
-            .contains("react \u{1F44D}")
+            .contains("Tap a number")
     );
     t.working_then("blocked", "wB:p1");
     let mine = t.bot.state().asked["wA:p1"]

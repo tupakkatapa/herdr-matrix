@@ -1,13 +1,15 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use herdr_matrix::app::{Target, from_env, queue_file, queue_prompt, serve};
+use herdr_matrix::app::{Target, from_env, queue_file, queue_prompt, queue_reaction, serve};
 use herdr_matrix::{chats, gate};
 
 const USAGE: &str = "usage: herdr-matrix                                run the bot, as its service does
-       herdr-matrix prompt <agent> <text>...       queue a prompt for an agent; dropped when the agent is working or waits on a choice, when the name matches no agent or several, or after 10 minutes
+       herdr-matrix prompt <agent> <text>...       queue a prompt for an agent; it waits while the agent works or waits on a choice, and is dropped when the name matches no agent or several, or after 10 minutes
        herdr-matrix prompt --cwd <dir> <text>...   the same, for the one agent working in <dir>
        herdr-matrix send <file> [caption]...       post a file to the owner's chat, from a herdr pane
+       herdr-matrix react <emoji> [--to <words>]   react to the owner's newest message this agent got, or to the newest that holds the words; from a herdr pane
+       herdr-matrix react --clear [--to <words>]   remove that reaction
        herdr-matrix chats rooms|read|search|send   the owner's bridged chats, through the gate
        herdr-matrix gate                           answer one request of the gate, on stdin and stdout
        herdr-matrix help                           this text";
@@ -41,7 +43,7 @@ fn run() -> anyhow::Result<ExitCode> {
             println!("{USAGE}");
             return Ok(ExitCode::SUCCESS);
         }
-        [command, arg] if help(arg) && matches!(command.as_str(), "send" | "prompt") => {
+        [command, arg] if help(arg) && matches!(command.as_str(), "send" | "prompt" | "react") => {
             println!("{USAGE}");
             return Ok(ExitCode::SUCCESS);
         }
@@ -63,6 +65,19 @@ fn run() -> anyhow::Result<ExitCode> {
         }
         [command, file, caption @ ..] if command == "send" => {
             queue_file(&env, Path::new(file), &caption.join(" "))?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        [command, what, rest @ ..] if command == "react" => {
+            let to = match rest {
+                [] => None,
+                [flag, words @ ..] if flag == "--to" && !words.is_empty() => Some(words.join(" ")),
+                _ => {
+                    eprintln!("{USAGE}");
+                    return Ok(ExitCode::from(2));
+                }
+            };
+            let key = Some(what.as_str()).filter(|key| *key != "--clear");
+            queue_reaction(&env, key, to.as_deref())?;
             return Ok(ExitCode::SUCCESS);
         }
         [command, request @ ..] if command == "chats" => {

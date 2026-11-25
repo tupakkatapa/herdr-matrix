@@ -173,7 +173,7 @@ fn dropped_local_prompts() {
             "prompt for \"repo-wA\" dropped: older than 10 minutes",
             "prompt for \"nothing\" dropped: it matches 0 agents",
             "prompt for \"repo\" dropped: it matches 2 agents",
-            "wB:p1 prompt dropped: it waits on a choice",
+            "wB:p1 prompt waits: it waits on a choice",
         ]
     );
     assert!(t.bot.state().pending.is_empty());
@@ -256,16 +256,107 @@ fn local_turn_holds_its_progress() {
 }
 
 #[test]
-fn local_prompt_for_a_working_agent_is_dropped() {
+fn local_prompt_for_a_working_agent_waits() {
     let mut t = T::new();
     t.set("wA:p1", "working");
     t.poll();
     t.clear_log();
     local(&t, "repo-wA", "wake", t.now());
     t.bot.local().expect("local");
+    t.advance(60.0);
+    t.bot.local().expect("local");
     assert!(t.herdr.did("prompt").is_empty());
-    assert_eq!(t.log_lines(), ["wA:p1 prompt dropped: it works"]);
+    assert_eq!(t.log_lines(), ["wA:p1 prompt waits: it works"]);
+    assert_eq!(fs::read_dir(t.inbox()).expect("list").count(), 1);
     assert!(t.bot.state().pending.is_empty());
+    t.set("wA:p1", "idle");
+    t.bot.local().expect("local");
+    t.bot.local().expect("local");
+    assert_eq!(
+        t.herdr.did("prompt"),
+        vec![c(&["agent", "prompt", "wA:p1", "wake"])]
+    );
+    assert_eq!(fs::read_dir(t.inbox()).expect("list").count(), 0);
+}
+
+#[test]
+fn same_waiting_prompt_goes_once() {
+    let mut t = T::new();
+    t.set("wA:p1", "blocked");
+    t.set("wB:p1", "working");
+    t.poll();
+    t.clear_log();
+    let now = t.now();
+    local(&t, "repo-wA", "hourly", now - 3.0);
+    local(&t, "repo-wB", "hourly", now - 2.0);
+    t.bot.local().expect("local");
+    local(&t, "repo-wA", "hourly", now - 1.0);
+    local(&t, "repo-wA", "other", now);
+    t.bot.local().expect("local");
+    assert!(t.herdr.did("prompt").is_empty());
+    t.set("wA:p1", "idle");
+    t.set("wB:p1", "idle");
+    t.bot.local().expect("local");
+    assert_eq!(
+        t.herdr.did("prompt"),
+        vec![
+            c(&["agent", "prompt", "wA:p1", "hourly"]),
+            c(&["agent", "prompt", "wB:p1", "hourly"]),
+            c(&["agent", "prompt", "wA:p1", "other"]),
+        ]
+    );
+    assert_eq!(
+        t.log_lines(),
+        [
+            "wA:p1 prompt waits: it waits on a choice",
+            "wB:p1 prompt waits: it works",
+            "wA:p1 prompt dropped: the same prompt waits",
+            "wA:p1 prompt waits: it waits on a choice",
+            "wA:p1 local 6",
+            "wB:p1 local 6",
+            "wA:p1 local 5",
+        ]
+    );
+    assert_eq!(fs::read_dir(t.inbox()).expect("list").count(), 0);
+}
+
+#[test]
+fn local_prompt_busy_for_ten_minutes_is_dropped() {
+    let mut t = T::new();
+    t.set("wA:p1", "working");
+    t.poll();
+    t.clear_log();
+    local(&t, "repo-wA", "wake", t.now());
+    t.bot.local().expect("local");
+    t.advance(601.0);
+    t.bot.local().expect("local");
+    t.set("wA:p1", "idle");
+    t.bot.local().expect("local");
+    assert!(t.herdr.did("prompt").is_empty());
+    assert_eq!(
+        t.log_lines(),
+        [
+            "wA:p1 prompt waits: it works",
+            "wA:p1 prompt dropped: it was busy for 10 minutes",
+        ]
+    );
+    assert_eq!(fs::read_dir(t.inbox()).expect("list").count(), 0);
+}
+
+#[test]
+fn waiting_local_prompt_outlives_a_restart() {
+    let mut t = T::new();
+    t.set("wA:p1", "working");
+    t.poll();
+    local(&t, "repo-wA", "wake", t.now());
+    t.bot.local().expect("local");
+    t.bot = t.make();
+    t.set("wA:p1", "idle");
+    t.bot.local().expect("local");
+    assert_eq!(
+        t.herdr.did("prompt"),
+        vec![c(&["agent", "prompt", "wA:p1", "wake"])]
+    );
 }
 
 #[test]

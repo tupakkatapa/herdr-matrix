@@ -8,7 +8,7 @@ use std::io::Write as _;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 use sha2::{Digest as _, Sha256};
@@ -49,7 +49,22 @@ pub struct State {
     pub pending: IndexMap<String, Pending>,
     /// Event id → the pane it speaks for, oldest first
     pub sent: IndexMap<String, String>,
+    /// Event id of the owner → the pane of the agent that got it, oldest
+    /// first
+    #[serde(skip_serializing_if = "IndexMap::is_empty")]
+    pub delivered: IndexMap<String, String>,
+    /// Event id of the owner → the room it came from, for those in
+    /// `delivered`; an agent reacts only to one with a room
+    #[serde(skip_serializing_if = "IndexMap::is_empty")]
+    pub delivered_rooms: IndexMap<String, String>,
+    /// Event id of the owner → the reaction of the agent that got it,
+    /// oldest first
+    #[serde(skip_serializing_if = "IndexMap::is_empty")]
+    pub reactions: IndexMap<String, Reacted>,
     pub asked: IndexMap<String, Asked>,
+    /// The messages that showed a choice, open or ended, oldest first
+    #[serde(skip_serializing_if = "IndexSet::is_empty")]
+    pub choices: IndexSet<String>,
     pub spawned: IndexMap<String, Chat>,
     /// The sha256 of a picture → its mxc URI
     pub avatars: IndexMap<String, String>,
@@ -59,6 +74,14 @@ pub struct State {
     pub left: BTreeSet<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+/// A reaction of an agent: its key, and its event.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Reacted {
+    pub key: String,
+    pub event: String,
 }
 
 /// A prompt whose answer the bot waits for.
@@ -304,6 +327,51 @@ mod tests {
         assert!(pending.progress.worked && pending.origin.slash && pending.origin.spawned);
         assert_eq!(pending.extra.keys().collect::<Vec<_>>(), ["later"]);
         assert_eq!(serde_json::to_value(&pending).expect("JSON"), saved);
+    }
+
+    #[test]
+    fn delivered_is_left_out_while_empty() {
+        let state: State =
+            serde_json::from_value(serde_json::json!({"since": "s"})).expect("a state");
+        assert!(state.delivered.is_empty());
+        let saved = serde_json::to_value(&state).expect("JSON");
+        assert!(saved.get("delivered").is_none(), "{saved}");
+    }
+
+    #[test]
+    fn state_of_the_version_before_reactions_loads() {
+        let saved = serde_json::json!({"since": "s", "delivered": {"$a": "wA:p1"},
+            "asked": {"wA:p1": ["$c", "f"]}, "spawned": {}, "avatars": {}});
+        let state: State = serde_json::from_value(saved.clone()).expect("a state");
+        assert_eq!(state.delivered["$a"], "wA:p1");
+        assert!(state.delivered_rooms.is_empty() && state.reactions.is_empty());
+        assert!(state.choices.is_empty() && state.extra.is_empty());
+        let again = serde_json::to_value(&state).expect("JSON");
+        for key in ["delivered_rooms", "reactions", "choices"] {
+            assert!(again.get(key).is_none(), "{again}");
+        }
+        assert_eq!(again["delivered"], saved["delivered"]);
+    }
+
+    #[test]
+    fn reactions_and_choices_are_kept() {
+        let saved = serde_json::json!({"delivered": {"$a": "wA:p1"},
+            "delivered_rooms": {"$a": "!r:x"},
+            "reactions": {"$a": {"key": "\u{1F440}", "event": "$r"}},
+            "choices": ["$c"]});
+        let state: State = serde_json::from_value(saved.clone()).expect("a state");
+        assert_eq!(
+            state.reactions["$a"],
+            Reacted {
+                key: "\u{1F440}".into(),
+                event: "$r".into()
+            }
+        );
+        assert!(state.choices.contains("$c"));
+        let again = serde_json::to_value(&state).expect("JSON");
+        for key in ["delivered", "delivered_rooms", "reactions", "choices"] {
+            assert_eq!(again[key], saved[key], "{key}");
+        }
     }
 
     #[test]

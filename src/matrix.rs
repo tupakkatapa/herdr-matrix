@@ -17,6 +17,8 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const TRANSFER_TIMEOUT: Duration = Duration::from_mins(1);
 /// How long the homeserver holds a sync open for new events
 pub const SYNC_WAIT: Duration = Duration::from_secs(3);
+/// How long the fetch of one event may take
+const EVENT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a typing notice lasts unless renewed
 pub const TYPING_TIMEOUT: Duration = Duration::from_secs(10);
 /// The wait after a rate limit that names none, and the longest one
@@ -307,16 +309,32 @@ pub struct Media {
     pub body: String,
 }
 
+/// The kind of an encrypted message, as `What::Unread` names it
+pub const ENCRYPTED: &str = "an encrypted message";
+
 /// What an event of the owner says.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum What {
     Text(String),
     File(Media),
     Voice(Media),
-    Reaction { key: String, target: Option<String> },
+    Reaction {
+        key: String,
+        target: Option<String>,
+    },
+    /// The new text of the message `target`
+    Edit {
+        target: String,
+        text: String,
+    },
+    Redaction {
+        target: String,
+    },
+    /// A kind of event the bot cannot read, as the chat names it
+    Unread(&'static str),
 }
 
-/// A message or reaction of the owner.
+/// A message, edit, deletion or reaction of the owner.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Inbound {
     pub id: Option<String>,
@@ -324,54 +342,53 @@ pub struct Inbound {
     pub ts: f64,
     /// The event a message replies to
     pub reply_to: Option<String>,
+    /// The first event of the thread a message is in
+    pub thread: Option<String>,
     pub what: What,
 }
 
 impl Inbound {
-    /// An event of `owner` the bot acts on: a message, not an edit, or a
-    /// reaction.
+    /// An event of `owner` the bot acts on: a message, an edit, a
+    /// deletion, a reaction, or one of a kind it cannot read.
     #[must_use]
     pub fn parse(ev: &Value, owner: &str) -> Option<Self> {
         if ev.get("sender").and_then(Value::as_str) != Some(owner) {
             return None;
         }
         let content = ev.get("content").unwrap_or(&Value::Null);
-        let text = |name: &str| content.get(name).and_then(Value::as_str);
         let relates = content.get("m.relates_to");
+        let rel = |name: &str| relates.and_then(|r| r.get(name)?.as_str());
         let what = match ev.get("type").and_then(Value::as_str)? {
             "m.reaction" => What::Reaction {
-                key: relates
-                    .and_then(|r| r.get("key")?.as_str())
-                    .unwrap_or_default()
-                    .to_owned(),
-                target: relates
-                    .and_then(|r| r.get("event_id")?.as_str())
-                    .map(str::to_owned),
+                key: rel("key").unwrap_or_default().to_owned(),
+                target: rel("event_id").map(str::to_owned),
             },
-            "m.room.message" => {
-                let body = text("body")?;
-                if relates.and_then(|r| r.get("rel_type")?.as_str()) == Some("m.replace") {
-                    return None;
-                }
-                let media = || Media {
-                    url: text("url").map(str::to_owned),
-                    name: text("filename")
-                        .filter(|f| !f.is_empty())
-                        .unwrap_or(body)
-                        .to_owned(),
-                    body: body.to_owned(),
-                };
-                match text("msgtype")? {
-                    "m.text" => What::Text(unquoted(body, relates)),
-                    "m.audio" if content.get("org.matrix.msc3245.voice").is_some() => {
-                        What::Voice(media())
-                    }
-                    "m.image" | "m.file" | "m.video" | "m.audio" => What::File(media()),
+            "m.room.redaction" => What::Redaction {
+                target: ev
+                    .get("redacts")
+                    .or_else(|| content.get("redacts"))?
+                    .as_str()?
+                    .to_owned(),
+            },
+            "m.room.message" if rel("rel_type") == Some("m.replace") => What::Edit {
+                target: rel("event_id")?.to_owned(),
+                text: match message(content.get("m.new_content")?, None)? {
+                    What::Text(text) => text,
                     _ => return None,
-                }
-            }
+                },
+            },
+            "m.room.message" => message(content, relates)?,
+            "m.sticker" => What::Unread("a sticker"),
+            "m.poll.start" | "org.matrix.msc3381.poll.start" => What::Unread("a poll"),
+            "m.room.encrypted" => What::Unread(ENCRYPTED),
             _ => return None,
         };
+        let thread = (rel("rel_type") == Some("m.thread"))
+            .then(|| rel("event_id").map(str::to_owned))
+            .flatten();
+        let falling_back = relates
+            .and_then(|r| r.get("is_falling_back")?.as_bool())
+            .unwrap_or(false);
         Some(Self {
             id: ev
                 .get("event_id")
@@ -384,15 +401,45 @@ impl Inbound {
                 .unwrap_or(0.0)
                 / 1000.0,
             reply_to: relates
+                .filter(|_| thread.is_none() || !falling_back)
                 .and_then(|r| r.pointer("/m.in_reply_to/event_id")?.as_str())
                 .map(str::to_owned),
+            thread,
             what,
         })
     }
 }
 
+/// What the content of an `m.room.message` says; a text of an edit is
+/// only text or emote. A notice says nothing to the bot.
+fn message(content: &Value, relates: Option<&Value>) -> Option<What> {
+    let text = |name: &str| content.get(name).and_then(Value::as_str);
+    let body = text("body")?;
+    let media = || Media {
+        url: text("url").map(str::to_owned),
+        name: text("filename")
+            .filter(|f| !f.is_empty())
+            .unwrap_or(body)
+            .to_owned(),
+        body: body.to_owned(),
+    };
+    Some(match text("msgtype")? {
+        "m.notice" => return None,
+        "m.text" => What::Text(unquoted(body, relates)),
+        // A leading `/` would make it a slash command
+        "m.emote" => What::Text(format!("* {}", unquoted(body, relates))),
+        "m.location" => What::Text(match text("geo_uri") {
+            Some(geo) => format!("Location: {body} ({geo})"),
+            None => format!("Location: {body}"),
+        }),
+        "m.audio" if content.get("org.matrix.msc3245.voice").is_some() => What::Voice(media()),
+        "m.image" | "m.file" | "m.video" | "m.audio" => What::File(media()),
+        _ => What::Unread("that kind of message"),
+    })
+}
+
 /// The body without the quoted fallback of a reply.
-fn unquoted(body: &str, relates: Option<&Value>) -> String {
+pub(crate) fn unquoted(body: &str, relates: Option<&Value>) -> String {
     let lines: Vec<&str> = body.split('\n').collect();
     let start =
         if relates.and_then(|r| r.get("m.in_reply_to")).is_some() && lines[0].starts_with("> <") {
@@ -644,6 +691,72 @@ pub trait Api: Matrix {
         }
     }
 
+    /// An event of a room, as the homeserver holds it.
+    ///
+    /// # Errors
+    /// When `id` is not an event id, the request fails, or the event is
+    /// of another room.
+    fn event(&mut self, room: &str, by: As, id: &str) -> Result<Value> {
+        if !id.starts_with('$') {
+            return Err(Error::Malformed(format!("event id {id:?}")));
+        }
+        let ev = self.call(
+            "GET",
+            &format!("/rooms/{}/event/{}", quote(room), quote(id)),
+            None,
+            &by.query(),
+            EVENT_TIMEOUT,
+        )?;
+        if ev
+            .get("room_id")
+            .and_then(Value::as_str)
+            .is_some_and(|r| r != room)
+        {
+            return Err(Error::Malformed("an event of another room".into()));
+        }
+        Ok(ev)
+    }
+
+    /// Puts the reaction `key` on the event `target` under the transaction
+    /// id `txn`; the id of the reaction.
+    ///
+    /// # Errors
+    /// When `target` is not an event id, or the request fails or names no
+    /// event.
+    fn react(&mut self, room: &str, by: As, txn: &str, target: &str, key: &str) -> Result<String> {
+        if !target.starts_with('$') {
+            return Err(Error::Malformed(format!("event id {target:?}")));
+        }
+        let body =
+            json!({"m.relates_to": {"rel_type": "m.annotation", "event_id": target, "key": key}});
+        let resp = self.call(
+            "PUT",
+            &format!("/rooms/{}/send/m.reaction/{txn}", quote(room)),
+            Some(&body),
+            &by.query(),
+            DEFAULT_TIMEOUT,
+        )?;
+        Ok(key_str(&resp, "event_id")?.to_owned())
+    }
+
+    /// Removes the event `id` under the transaction id `txn`.
+    ///
+    /// # Errors
+    /// When `id` is not an event id, or the request fails.
+    fn redact(&mut self, room: &str, by: As, txn: &str, id: &str) -> Result<()> {
+        if !id.starts_with('$') {
+            return Err(Error::Malformed(format!("event id {id:?}")));
+        }
+        self.call(
+            "PUT",
+            &format!("/rooms/{}/redact/{}/{txn}", quote(room), quote(id)),
+            Some(&json!({})),
+            &by.query(),
+            DEFAULT_TIMEOUT,
+        )?;
+        Ok(())
+    }
+
     /// The bot's display name in one room.
     ///
     /// # Errors
@@ -715,6 +828,47 @@ impl<T: Matrix + ?Sized> Api for T {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A homeserver that answers `{}` and keeps how long each request may
+    /// take.
+    struct Timed(Vec<Duration>);
+
+    impl Matrix for Timed {
+        fn call(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: Option<&Value>,
+            _: &[(&str, &str)],
+            timeout: Duration,
+        ) -> Result<Value> {
+            self.0.push(timeout);
+            Ok(json!({}))
+        }
+
+        fn upload(&mut self, _: &mut dyn Source, _: u64, _: &str) -> Result<String> {
+            Ok(String::new())
+        }
+
+        fn download(&mut self, _: &str, _: &mut dyn io::Write) -> Result<()> {
+            Ok(())
+        }
+
+        fn upload_limit(&mut self) -> Result<Option<u64>> {
+            Ok(None)
+        }
+
+        fn next_txn(&mut self) -> String {
+            String::new()
+        }
+    }
+
+    #[test]
+    fn event_waits_five_seconds_at_most() {
+        let mut matrix = Timed(Vec::new());
+        matrix.event("!r:e.org", As::Bot, "$e").expect("event");
+        assert_eq!(matrix.0, [Duration::from_secs(5)]);
+    }
 
     fn decode(s: &str) -> String {
         let bytes = s.as_bytes();
@@ -817,6 +971,229 @@ mod tests {
             audio(serde_json::json!({"org.matrix.msc3245.voice": {}})),
             What::Voice(_)
         ));
+    }
+
+    fn parsed(kind: &str, content: Value, sender: &str) -> Option<Inbound> {
+        let mut ev = json!({"type": kind, "sender": sender, "event_id": "$x",
+            "origin_server_ts": 1000});
+        ev["content"] = content;
+        Inbound::parse(&ev, "@o:e.org")
+    }
+
+    fn what(kind: &str, content: Value) -> Option<What> {
+        parsed(kind, content, "@o:e.org").map(|p| p.what)
+    }
+
+    #[test]
+    fn reply_drops_its_fallback_quote() {
+        let reply = json!({"m.in_reply_to": {"event_id": "$q"}});
+        for body in ["> <@b:e.org> hi\n> there\n\nok", "ok"] {
+            let got = parsed(
+                "m.room.message",
+                json!({"msgtype": "m.text", "body": body, "m.relates_to": reply}),
+                "@o:e.org",
+            )
+            .expect("a message");
+            assert_eq!(got.what, What::Text("ok".into()));
+            assert_eq!(got.reply_to.as_deref(), Some("$q"));
+            assert_eq!(got.thread, None);
+        }
+    }
+
+    #[test]
+    fn edit_takes_its_new_text() {
+        let edit = |new: Value| {
+            let mut content = json!({"msgtype": "m.text", "body": "* fixed",
+                "m.relates_to": {"rel_type": "m.replace", "event_id": "$old"}});
+            if !new.is_null() {
+                content["m.new_content"] = new;
+            }
+            what("m.room.message", content)
+        };
+        assert_eq!(
+            edit(json!({"msgtype": "m.text", "body": "fixed"})),
+            Some(What::Edit {
+                target: "$old".into(),
+                text: "fixed".into()
+            })
+        );
+        assert_eq!(
+            edit(json!({"msgtype": "m.emote", "body": "waves"})),
+            Some(What::Edit {
+                target: "$old".into(),
+                text: "* waves".into()
+            })
+        );
+        assert_eq!(edit(json!({"msgtype": "m.notice", "body": "fixed"})), None);
+        assert_eq!(edit(Value::Null), None);
+        assert_eq!(
+            edit(json!({"msgtype": "m.image", "body": "p.png", "url": "mxc://e.org/p"})),
+            None
+        );
+    }
+
+    #[test]
+    fn redaction_names_its_target() {
+        let top = json!({"type": "m.room.redaction", "sender": "@o:e.org", "redacts": "$a",
+            "origin_server_ts": 1000, "content": {}});
+        assert_eq!(
+            Inbound::parse(&top, "@o:e.org").map(|p| p.what),
+            Some(What::Redaction {
+                target: "$a".into()
+            })
+        );
+        assert_eq!(
+            what("m.room.redaction", json!({"redacts": "$b"})),
+            Some(What::Redaction {
+                target: "$b".into()
+            })
+        );
+        assert_eq!(what("m.room.redaction", json!({})), None);
+    }
+
+    #[test]
+    fn reaction_names_its_key_and_target() {
+        assert_eq!(
+            what(
+                "m.reaction",
+                json!({"m.relates_to": {"rel_type": "m.annotation", "event_id": "$t", "key": "x"}})
+            ),
+            Some(What::Reaction {
+                key: "x".into(),
+                target: Some("$t".into())
+            })
+        );
+    }
+
+    #[test]
+    fn unreadable_kinds_are_named() {
+        let poll = json!({"m.relates_to": {}});
+        assert_eq!(
+            what("m.sticker", json!({"body": "cat", "url": "mxc://e.org/s"})),
+            Some(What::Unread("a sticker"))
+        );
+        for kind in ["m.poll.start", "org.matrix.msc3381.poll.start"] {
+            assert_eq!(what(kind, poll.clone()), Some(What::Unread("a poll")));
+        }
+        assert_eq!(
+            what(
+                "m.room.encrypted",
+                json!({"algorithm": "m.megolm.v1.aes-sha2"})
+            ),
+            Some(What::Unread(ENCRYPTED))
+        );
+        assert_eq!(
+            what(
+                "m.room.message",
+                json!({"msgtype": "m.key.verification.request", "body": "verify"})
+            ),
+            Some(What::Unread("that kind of message"))
+        );
+        for kind in [
+            "m.poll.response",
+            "org.matrix.msc3381.poll.end",
+            "m.room.topic",
+            "m.call.invite",
+        ] {
+            assert_eq!(what(kind, poll.clone()), None, "{kind}");
+        }
+    }
+
+    #[test]
+    fn emote_and_location_are_text_and_a_notice_is_none() {
+        assert_eq!(
+            what(
+                "m.room.message",
+                json!({"msgtype": "m.emote", "body": "/waves"})
+            ),
+            Some(What::Text("* /waves".into()))
+        );
+        assert_eq!(
+            what(
+                "m.room.message",
+                json!({"msgtype": "m.notice", "body": "note"})
+            ),
+            None
+        );
+        assert_eq!(
+            what(
+                "m.room.message",
+                json!({"msgtype": "m.location", "body": "Home", "geo_uri": "geo:60.1,24.9"})
+            ),
+            Some(What::Text("Location: Home (geo:60.1,24.9)".into()))
+        );
+        assert_eq!(
+            what(
+                "m.room.message",
+                json!({"msgtype": "m.location", "body": "Home"})
+            ),
+            Some(What::Text("Location: Home".into()))
+        );
+    }
+
+    #[test]
+    fn thread_message_replies_to_its_root_unless_it_replies() {
+        let in_thread = |falling_back: bool| {
+            parsed(
+                "m.room.message",
+                json!({"msgtype": "m.text", "body": "ok", "m.relates_to": {
+                    "rel_type": "m.thread", "event_id": "$root", "is_falling_back": falling_back,
+                    "m.in_reply_to": {"event_id": "$last"}}}),
+                "@o:e.org",
+            )
+            .expect("a message")
+        };
+        let fallback = in_thread(true);
+        assert_eq!(
+            (fallback.thread.as_deref(), fallback.reply_to),
+            (Some("$root"), None)
+        );
+        let reply = in_thread(false);
+        assert_eq!(
+            (reply.thread.as_deref(), reply.reply_to.as_deref()),
+            (Some("$root"), Some("$last"))
+        );
+        let bare = parsed(
+            "m.room.message",
+            json!({"msgtype": "m.text", "body": "ok",
+                "m.relates_to": {"rel_type": "m.thread", "event_id": "$root"}}),
+            "@o:e.org",
+        )
+        .expect("a message");
+        assert_eq!(
+            (bare.thread.as_deref(), bare.reply_to),
+            (Some("$root"), None)
+        );
+    }
+
+    #[test]
+    fn only_the_owner_edits_redacts_and_reacts() {
+        let stranger = "@x:evil";
+        assert!(
+            parsed(
+                "m.room.message",
+                json!({"msgtype": "m.text", "body": "* rm", "m.new_content":
+                    {"msgtype": "m.text", "body": "rm"},
+                    "m.relates_to": {"rel_type": "m.replace", "event_id": "$old"}}),
+                stranger
+            )
+            .is_none()
+        );
+        assert!(parsed("m.room.redaction", json!({"redacts": "$a"}), stranger).is_none());
+        assert!(
+            parsed(
+                "m.reaction",
+                json!({"m.relates_to": {"event_id": "$t", "key": "x"}}),
+                stranger
+            )
+            .is_none()
+        );
+        for kind in ["m.sticker", "m.room.encrypted", "m.poll.start"] {
+            assert!(
+                parsed(kind, json!({"body": "x"}), stranger).is_none(),
+                "{kind}"
+            );
+        }
     }
 
     #[test]

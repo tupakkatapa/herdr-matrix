@@ -76,8 +76,10 @@ let
         rooms=$(herdr-matrix chats rooms)
         grep -qF '!bridged:x' <<<"$rooms" || fail "$rooms"
         never grep -qF '!other:x' <<<"$rooms"
-        herdr-matrix chats read '!bridged:x' | grep -qF 'hello from signal'
-        herdr-matrix chats search '!bridged:x' hello | grep -qF 'hello from signal'
+        found=$(herdr-matrix chats read '!bridged:x')
+        grep -qF 'hello from signal' <<<"$found" || fail "$found"
+        found=$(herdr-matrix chats search '!bridged:x' hello)
+        grep -qF 'hello from signal' <<<"$found" || fail "$found"
         refused "herdr-matrix: not a bridged chat" herdr-matrix chats read '!other:x'
         refused "herdr-matrix: not allowed for this agent" herdr-matrix chats send '!bridged:x' hi
         refused "herdr-matrix: send works only in a herdr pane: HERDR_PANE_ID is not set" herdr-matrix send /tmp/shot.png

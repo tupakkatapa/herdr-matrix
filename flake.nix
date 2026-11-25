@@ -447,6 +447,7 @@
                     { };
                   bare = nora { enable = true; allow = { network = false; sendFiles = false; }; } { };
                   plain = nora { enable = true; } { };
+                  mute = nora { enable = true; allow.react = false; } { };
                   pi = nora { enable = true; } { kind = "pi"; };
                   ported = nora
                     {
@@ -471,6 +472,7 @@
                     id = "nora";
                     state = "/home/u/.local/state/herdr-matrix/agents/nora/claude";
                     uploads = "/home/u/.cache/herdr-matrix/uploads/nora";
+                    reactions = "/home/u/.cache/herdr-matrix/reactions/nora";
                     files = "/home/u/.cache/herdr-matrix/agents/nora";
                   };
                   piState = "/home/u/.local/state/herdr-matrix/agents/nora/pi";
@@ -479,6 +481,8 @@
                 && ok bare
                 && map lib.getName full.home.packages == [ "herdr-matrix" "herdr-matrix-agent-nora" ]
                 && unconfined "sandbox.allow.sendFiles is set" (nora { allow.sendFiles = false; } { })
+                && unconfined "sandbox.allow.react is set" (nora { allow.react = false; } { })
+                && ok mute
                 && unconfined "sandbox.program is set" (nora { program = [ "x" ]; } { })
                 && unconfined "sandbox.program is set" (nora { program = [ "claude" ]; } { kind = "pi"; })
                 && unconfined "sandbox.program, sandbox.allow.network and sandbox.allow.chats.rooms are set"
@@ -532,6 +536,7 @@
                     {"cwd": "/w/n o", "name": null, "prefix": null, "avatar": null, "sandbox": ${builtins.toJSON places}},
                     {"cwd": "/w/q", "name": null, "prefix": null, "avatar": null}
                   ]' ${file full}
+                  jq -e '.[0].sandbox == ${builtins.toJSON (builtins.removeAttrs places [ "reactions" ])}' ${file mute}
                   jq -e '.[0] == {"cwd": "/w/n o", "name": null, "prefix": null, "avatar": null, "kind": "pi",
                     "sandbox": ${builtins.toJSON (places // { state = piState; })}}' ${file pi}
                   full=${wrapper full}
@@ -542,11 +547,13 @@
                     "--proc /proc --dev /dev --tmpfs /tmp --tmpfs /home/u" \
                     "--bind '/w/n o' '/w/n o' --bind ${places.state} ${places.state} --ro-bind ${places.files} ${places.files}" \
                     "--bind ${places.uploads} ${places.uploads}" \
+                    "--bind ${places.reactions} ${places.reactions}" \
                     "--bind /run/herdr-matrix-gate/u.nora /run/herdr-matrix-gate/u.nora" \
                     "--ro-bind '/r o' '/r o' --chdir '/w/n o'" \
                     "--setenv HOME /home/u --setenv CLAUDE_CONFIG_DIR ${places.state} --setenv HERDR_AGENT claude" \
                     "--setenv HERDR_MATRIX_GATE_SOCKET /run/herdr-matrix-gate/u.nora/socket" \
                     "--setenv HERDR_MATRIX_UPLOADS ${places.uploads}" \
+                    "--setenv HERDR_MATRIX_REACTIONS ${places.reactions}" \
                     "--setenv K 'it'\'''s \$x'" \
                     "-- /bin/probe 'a b' \"\$@\""
                   do
@@ -563,9 +570,15 @@
                   grep -qF -- "--ro-bind-try /run/systemd/resolve /run/systemd/resolve" "$plain"
                   grep -qF -- "--setenv HERDR_MATRIX_UPLOADS" "$plain"
                   if grep -qF -- /run/herdr-matrix-gate "$plain"; then exit 1; fi
+                  mute=${wrapper mute}
+                  grep -qF -- "--setenv HERDR_MATRIX_UPLOADS" "$mute"
+                  for absent in HERDR_MATRIX_REACTIONS /reactions/; do
+                    if grep -qF -- "$absent" "$mute"; then echo "present: $absent"; exit 1; fi
+                  done
                   pi=${wrapper pi}
                   for want in \
                     "mkdir -p -- ${piState} ${places.files} ${places.uploads}" \
+                    "${places.uploads} ${places.reactions}" \
                     "--bind '/w/n o' '/w/n o' --bind ${piState} ${piState} --ro-bind ${places.files} ${places.files}" \
                     "--setenv HOME /home/u --setenv PI_CODING_AGENT_DIR ${piState} --setenv HERDR_AGENT pi --setenv HERDR_MATRIX_UPLOADS" \
                     "-- pi \"\$@\""

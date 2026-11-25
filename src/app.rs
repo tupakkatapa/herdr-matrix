@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::bot::{AgentSettings, Bot, Deps};
-use crate::inbox::{self, Prompt, Upload};
+use crate::commands::emoji;
+use crate::inbox::{self, Prompt, Reaction, Upload};
 use crate::matrix::Http;
 use crate::state::Store;
 use crate::voice::{Bins, whisper};
@@ -189,6 +190,7 @@ pub fn from_env(env: &dyn Fn(&str) -> Option<String>) -> Result<Bot> {
         owner: s.owner,
         inbox: Some(s.files.join("prompts")),
         uploads: Some(s.files.join("uploads")),
+        reactions: Some(s.files.join("reactions")),
         files: s.files,
         name: Some(s.name),
         avatar: s.avatar,
@@ -279,17 +281,7 @@ pub fn queue_file(
     path: &Path,
     caption: &str,
 ) -> Result<PathBuf> {
-    let own = env("HERDR_MATRIX_UPLOADS")
-        .filter(|dir| !dir.is_empty())
-        .map(PathBuf::from);
-    let pane = match own {
-        Some(_) => String::new(),
-        None => env("HERDR_PANE_ID")
-            .filter(|pane| !pane.is_empty())
-            .ok_or_else(|| {
-                Error::Refused("send works only in a herdr pane: HERDR_PANE_ID is not set".into())
-            })?,
-    };
+    let (own, pane) = queue_owner(env, "HERDR_MATRIX_UPLOADS", "send")?;
     let refused = |why: &str| Error::Refused(format!("{}: {why}", path.display()));
     // Opening a FIFO would wait for a writer
     if !fs::metadata(path)
@@ -328,6 +320,68 @@ pub fn queue_file(
         },
         &mut file,
     )
+}
+
+/// Queues a reaction for the running bot, which puts `key`, or with none
+/// clears the reaction, on the newest message of the owner that the agent
+/// in the pane `HERDR_PANE_ID` names got; with `to`, on the newest whose
+/// text holds those words. In a confined agent's sandbox,
+/// `HERDR_MATRIX_REACTIONS` is the agent's own queue, which names the
+/// agent. The path of its entry.
+///
+/// # Errors
+/// When `key` is not an emoji, when neither `HERDR_MATRIX_REACTIONS` nor
+/// `HERDR_PANE_ID` is set, when neither `XDG_CACHE_HOME` nor `HOME` is set,
+/// or when the entry cannot be written.
+pub fn queue_reaction(
+    env: &dyn Fn(&str) -> Option<String>,
+    key: Option<&str>,
+    to: Option<&str>,
+) -> Result<PathBuf> {
+    if let Some(key) = key.filter(|key| !emoji(key)) {
+        return Err(Error::Refused(format!("{key}: not an emoji")));
+    }
+    let (own, pane) = queue_owner(env, "HERDR_MATRIX_REACTIONS", "react")?;
+    let dir = match own {
+        Some(dir) => dir,
+        None => need_files_dir(env)?.join("reactions"),
+    };
+    let at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64());
+    inbox::queue_reaction(
+        &dir,
+        &Reaction {
+            pane,
+            key: key.map(str::to_owned),
+            to: to.map(str::to_owned),
+            at,
+        },
+    )
+}
+
+/// The agent's own queue that `variable` names, in a confined agent's
+/// sandbox, with no pane; else no queue and the pane `HERDR_PANE_ID` names,
+/// for the shared queue.
+///
+/// # Errors
+/// When neither is set: `command` works only in a herdr pane.
+fn queue_owner(
+    env: &dyn Fn(&str) -> Option<String>,
+    variable: &str,
+    command: &str,
+) -> Result<(Option<PathBuf>, String)> {
+    if let Some(own) = env(variable).filter(|dir| !dir.is_empty()) {
+        return Ok((Some(PathBuf::from(own)), String::new()));
+    }
+    let pane = env("HERDR_PANE_ID")
+        .filter(|pane| !pane.is_empty())
+        .ok_or_else(|| {
+            Error::Refused(format!(
+                "{command} works only in a herdr pane: HERDR_PANE_ID is not set"
+            ))
+        })?;
+    Ok((None, pane))
 }
 
 /// Ticks until `sleep` says stop, waiting longer after each failure in a
@@ -561,12 +615,43 @@ mod tests {
                 state: "/s/pi".into(),
                 uploads: "/c/uploads/nora".into(),
                 files: "/c/agents/nora".into(),
+                reactions: None,
             })
         );
         fs::write(&file, r#"[{"cwd": "/w/n", "sandbox": {"id": "nora"}}]"#).expect("write");
         assert!(settings(&|k| env.get(k).cloned()).is_err());
         fs::write(&file, r#"[{"cwd": "/w/n", "kind": "codex"}]"#).expect("write");
         assert!(settings(&|k| env.get(k).cloned()).is_err());
+    }
+
+    #[test]
+    fn confined_agent_reacts_through_its_own_queue_when_it_may() {
+        let dir = TempDir::new();
+        let file = dir.path().join("agents.json");
+        fs::write(
+            &file,
+            r#"[{"cwd": "/w/n", "sandbox": {"id": "nora", "state": "/s", "uploads": "/u",
+                 "files": "/f", "reactions": "/c/reactions/nora"}},
+                {"cwd": "/w/q", "sandbox": {"id": "quiet", "state": "/s", "uploads": "/u",
+                 "files": "/f"}}]"#,
+        )
+        .expect("write");
+        let env = env(
+            dir.path(),
+            &[("HERDR_MATRIX_AGENTS", file.display().to_string())],
+        );
+        let bot = from_env(&|k| env.get(k).cloned()).expect("bot");
+        let queues: Vec<Option<&Path>> = bot
+            .deps()
+            .agents
+            .iter()
+            .map(|a| a.sandbox.as_ref().and_then(|s| s.reactions.as_deref()))
+            .collect();
+        assert_eq!(queues, [Some(Path::new("/c/reactions/nora")), None]);
+        assert_eq!(
+            bot.deps().reactions.as_deref(),
+            Some(dir.path().join(".cache/herdr-matrix/reactions").as_path())
+        );
     }
 
     #[test]
@@ -609,6 +694,61 @@ mod tests {
             let err = queue_prompt(&|k| env.get(k).cloned(), target, text).expect_err("empty");
             assert!(matches!(err, Error::Setting(_)), "{err}");
         }
+    }
+
+    #[test]
+    fn reaction_is_queued_where_the_bot_takes_it() {
+        let dir = TempDir::new();
+        let cache = dir.path().display().to_string();
+        let shared = dir.path().join("herdr-matrix/reactions");
+        let own = dir.path().join("own");
+        let env = HashMap::from([
+            ("XDG_CACHE_HOME", cache.clone()),
+            ("HERDR_PANE_ID", "w1:p2".to_owned()),
+        ]);
+        let path =
+            queue_reaction(&|k| env.get(k).cloned(), Some("\u{1F440}"), None).expect("queued");
+        assert_eq!(path.parent(), Some(shared.as_path()));
+        queue_reaction(&|k| env.get(k).cloned(), None, Some("the plan")).expect("queued");
+        let taken = crate::inbox::take_reactions(&shared, f64::MAX, &|_| {}).expect("take");
+        let mut taken: Vec<_> = taken
+            .iter()
+            .map(|r| (r.pane.as_str(), r.key.as_deref(), r.to.as_deref()))
+            .collect();
+        taken.sort_unstable();
+        assert_eq!(
+            taken,
+            [
+                ("w1:p2", None, Some("the plan")),
+                ("w1:p2", Some("\u{1F440}"), None)
+            ]
+        );
+        let confined = HashMap::from([
+            ("HERDR_MATRIX_REACTIONS", own.display().to_string()),
+            ("HERDR_PANE_ID", "w1:p2".to_owned()),
+        ]);
+        let path =
+            queue_reaction(&|k| confined.get(k).cloned(), Some("\u{2705}"), None).expect("queued");
+        assert_eq!(path.parent(), Some(own.as_path()));
+        let taken = crate::inbox::take_reactions(&own, f64::MAX, &|_| {}).expect("take");
+        assert_eq!(taken[0].pane, "");
+        let bare = HashMap::from([("XDG_CACHE_HOME", cache)]);
+        let err = queue_reaction(&|k| bare.get(k).cloned(), Some("\u{1F440}"), None)
+            .expect_err("no pane");
+        assert_eq!(
+            err.to_string(),
+            "react works only in a herdr pane: HERDR_PANE_ID is not set"
+        );
+        for key in ["LGTM", "", "\u{1F440} x"] {
+            let err =
+                queue_reaction(&|k| env.get(k).cloned(), Some(key), None).expect_err("refused");
+            assert_eq!(err.to_string(), format!("{key}: not an emoji"));
+        }
+        assert!(
+            crate::inbox::take_reactions(&shared, f64::MAX, &|_| {})
+                .expect("take")
+                .is_empty()
+        );
     }
 
     #[test]

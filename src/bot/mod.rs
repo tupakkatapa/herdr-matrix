@@ -36,6 +36,8 @@ pub const SCREEN_LINES: u64 = 20;
 const CHOICE_LINES: u64 = 40;
 /// Messages whose replies find their agent
 pub const SENT_MAX: usize = 200;
+/// The start of the line under an agent's name that says how to answer it
+const REPLY_HINT: &str = "Reply to this message to answer it, or !attach";
 /// Transaction ids kept for messages not yet out whole
 const TXNS_KEPT: usize = 100;
 pub const POLL_EVERY: Duration = Duration::from_secs(3);
@@ -94,6 +96,9 @@ pub struct Sandbox {
     pub uploads: PathBuf,
     /// Files from the chat for it, read-only inside
     pub files: PathBuf,
+    /// Its queue of `herdr-matrix react`, when it may react
+    #[serde(default)]
+    pub reactions: Option<PathBuf>,
 }
 
 /// What the bot works with; the tests swap each part.
@@ -122,6 +127,8 @@ pub struct Deps {
     pub inbox: Option<PathBuf>,
     /// Where `herdr-matrix send` queues files of the agents
     pub uploads: Option<PathBuf>,
+    /// Where `herdr-matrix react` queues reactions of the agents
+    pub reactions: Option<PathBuf>,
     pub agents: Vec<AgentSettings>,
 }
 
@@ -147,6 +154,7 @@ impl Default for Deps {
             spawn_prefix: true,
             inbox: None,
             uploads: None,
+            reactions: None,
             agents: Vec::new(),
         }
     }
@@ -220,7 +228,8 @@ struct Starting {
 }
 
 /// How an agent's message is posted: its text, else its screen; quiet as a
-/// notice; with how to answer it when another agent is attached.
+/// notice; with how to answer it when another agent is attached; with a
+/// mention of a user on its last message, as a choice mentions the owner.
 #[derive(Clone, Copy)]
 struct Post<'a> {
     text: Option<&'a str>,
@@ -228,6 +237,7 @@ struct Post<'a> {
     screen: bool,
     quiet: bool,
     hint: bool,
+    mention: Option<&'a str>,
     chat: Option<&'a Chat>,
 }
 
@@ -239,6 +249,7 @@ impl<'a> Post<'a> {
             screen: true,
             quiet: false,
             hint: true,
+            mention: None,
             chat,
         }
     }
@@ -264,6 +275,13 @@ impl<'a> Post<'a> {
     fn no_hint(self) -> Self {
         Self {
             hint: false,
+            ..self
+        }
+    }
+
+    fn mention(self, user: &'a str) -> Self {
+        Self {
+            mention: Some(user),
             ..self
         }
     }
@@ -293,6 +311,11 @@ pub struct Bot {
     digests: HashMap<PathBuf, String>,
     /// Files from the chat that wait for more
     held_files: Vec<inbound::Held>,
+    /// Notes for agents that wait on a choice, oldest first
+    held_notes: Vec<inbound::HeldNote>,
+    /// The prompts from the machine that went back to the queue in the
+    /// last take, as their agent was busy
+    waiting_prompts: Vec<crate::inbox::Prompt>,
     /// The agents herdr listed last
     listed: Vec<Agent>,
     /// Steps that failed, by what the journal calls them
@@ -326,6 +349,22 @@ pub struct Bot {
     good_polls: u32,
     /// The `cwd` of the agents the bot tried to start in this run
     autostarted: BTreeSet<String>,
+    /// The owner's messages that reached an agent in this run, oldest
+    /// first: event id → the start of the text, as a quote
+    excerpts: IndexMap<String, String>,
+    /// The same messages: event id → their whole text as words to look for
+    words: IndexMap<String, String>,
+    /// When each room last said that the bot cannot read encrypted messages
+    encrypted_said: BTreeMap<String, f64>,
+    /// The number reactions of the open choices, by choice message
+    numbers: IndexMap<String, choice::Numbers>,
+    /// Reactions of the agents the homeserver failed to take
+    failed_reactions: Vec<inbound::Put>,
+    /// Replaced reactions of the agents the homeserver failed to redact
+    failed_redactions: Vec<inbound::Unput>,
+    /// The owner's reactions that reached an agent in this run, oldest
+    /// first: event id → what it did
+    reacted_by_owner: IndexMap<String, inbound::OwnerReaction>,
 }
 
 impl Bot {
@@ -347,6 +386,8 @@ impl Bot {
             txns: IndexMap::new(),
             digests: HashMap::new(),
             held_files: Vec::new(),
+            held_notes: Vec::new(),
+            waiting_prompts: Vec::new(),
             listed: Vec::new(),
             retries: IndexMap::new(),
             nicked: false,
@@ -362,6 +403,13 @@ impl Bot {
             numbered: Vec::new(),
             good_polls: 0,
             autostarted: BTreeSet::new(),
+            excerpts: IndexMap::new(),
+            words: IndexMap::new(),
+            encrypted_said: BTreeMap::new(),
+            numbers: IndexMap::new(),
+            failed_reactions: Vec::new(),
+            failed_redactions: Vec::new(),
+            reacted_by_owner: IndexMap::new(),
             state,
         }
     }
@@ -661,6 +709,16 @@ impl Bot {
     /// # Errors
     /// When Matrix refuses a message.
     pub fn say(&mut self, text: &str, to: To) -> Result<Option<String>> {
+        Ok(self.say_all(text, to)?.pop())
+    }
+
+    /// `say`; the id of each message, in order.
+    fn say_all(&mut self, text: &str, to: To) -> Result<Vec<String>> {
+        self.say_mentioning(text, to, None)
+    }
+
+    /// `say_all`; the last message mentions `user`, if any.
+    fn say_mentioning(&mut self, text: &str, to: To, user: Option<&str>) -> Result<Vec<String>> {
         let mut parts: Vec<(String, Option<String>)> =
             chunks(text).into_iter().map(|p| (p, None)).collect();
         for screen in to.pre.map(|pre| cut(pre, screen_size)).unwrap_or_default() {
@@ -673,8 +731,9 @@ impl Bot {
                 _ => parts.push((String::new(), Some(screen))),
             }
         }
-        let mut event = None;
+        let mut events = Vec::new();
         let mut keys = Vec::new();
+        let last = parts.len().saturating_sub(1);
         for (i, (part, screen)) in parts.into_iter().enumerate() {
             let mut formatted = md(&part);
             if let Some(screen) = &screen {
@@ -686,19 +745,22 @@ impl Bot {
                 .flatten()
                 .filter(|x| !x.is_empty())
                 .collect();
-            let content = json!({"msgtype": if to.quiet { "m.notice" } else { "m.text" },
+            let mut content = json!({"msgtype": if to.quiet { "m.notice" } else { "m.text" },
                    "body": body.join("\n\n"),
                    "format": "org.matrix.custom.html",
                    "formatted_body": formatted});
+            if let Some(user) = user.filter(|_| i == last) {
+                content["m.mentions"] = json!({"user_ids": [user]});
+            }
             let key = format!("{} {i} {content}", to.chat.map_or("", |c| c.room.as_str()));
             let sent = self.send(&content, to.pane, to.chat, &key);
             keys.push(key);
-            event = sent?;
+            events.extend(sent?);
         }
         for key in &keys {
             self.txns.shift_remove(key);
         }
-        Ok(event)
+        Ok(events)
     }
 
     /// Sends an event. A send tried again after a failure, until its whole
@@ -712,16 +774,7 @@ impl Bot {
         key: &str,
     ) -> Result<Option<String>> {
         let (room, by) = self.room(chat)?;
-        let txn = if let Some(txn) = self.txns.get(key) {
-            txn.clone()
-        } else {
-            let txn = self.matrix.next_txn();
-            self.txns.insert(key.to_owned(), txn.clone());
-            while self.txns.len() > TXNS_KEPT {
-                self.txns.shift_remove_index(0);
-            }
-            txn
-        };
+        let txn = self.txn(key);
         let event = self.matrix.send(&room, by, &txn, content)?;
         if let (Some(pane), Some(event)) = (pane.filter(|p| !p.is_empty()), &event) {
             self.state.sent.insert(event.clone(), pane.to_owned());
@@ -731,6 +784,19 @@ impl Bot {
             self.save()?;
         }
         Ok(event)
+    }
+
+    /// The transaction id kept under `key`, else a new one kept there.
+    fn txn(&mut self, key: &str) -> String {
+        if let Some(txn) = self.txns.get(key) {
+            return txn.clone();
+        }
+        let txn = self.matrix.next_txn();
+        self.txns.insert(key.to_owned(), txn.clone());
+        while self.txns.len() > TXNS_KEPT {
+            self.txns.shift_remove_index(0);
+        }
+        txn
     }
 
     /// True when an agent speaks without its name: the attached one, and
@@ -745,8 +811,8 @@ impl Bot {
 
     /// What an agent said, or its screen when that is unknown. An agent
     /// that speaks in its own voice has no name; another one names itself,
-    /// and with `hint` says how to answer it.
-    fn post(&mut self, a: &Agent, note: &str, how: Post) -> Result<Option<String>> {
+    /// and with `hint` says how to answer it. The id of each message.
+    fn post(&mut self, a: &Agent, note: &str, how: Post) -> Result<Vec<String>> {
         let mut head = format!("**{}** {note}", a.name).trim_end().to_owned();
         if self.own_voice(a, how.agents, how.chat) {
             let mut chars = note.chars();
@@ -754,23 +820,20 @@ impl Bot {
                 .next()
                 .map_or(String::new(), |c| c.to_uppercase().chain(chars).collect());
         } else if !how.agents.is_empty() && how.hint {
-            let _ = write!(
-                head,
-                "\nReply to this message to answer it, or !attach {}.",
-                a.name
-            );
+            let _ = write!(head, "\n{REPLY_HINT} {}.", a.name);
         }
         let to = To::chat(how.chat).pane(&a.pane_id);
         if how.text.is_none() && how.screen {
             let screen = self.read(&a.pane_id, SCREEN_LINES)?;
-            return self.say(&head, to.screen(&screen));
+            return self.say_mentioning(&head, to.screen(&screen), how.mention);
         }
         let body: Vec<&str> = [Some(head.as_str()), how.text]
             .into_iter()
             .flatten()
             .filter(|x| !x.is_empty())
             .collect();
-        self.say(&body.join("\n\n"), if how.quiet { to.quiet() } else { to })
+        let to = if how.quiet { to.quiet() } else { to };
+        self.say_mentioning(&body.join("\n\n"), to, how.mention)
     }
 
     /// What the agent did since the last prompt; a confined agent cannot

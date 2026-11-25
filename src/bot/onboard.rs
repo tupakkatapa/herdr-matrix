@@ -25,6 +25,10 @@ impl Bot {
             self.state.pending.clear();
             self.state.asked.clear();
             self.state.sent.clear();
+            self.state.delivered.clear();
+            self.state.delivered_rooms.clear();
+            self.state.reactions.clear();
+            self.state.choices.clear();
             self.state.left.clear();
             self.state.owner = Some(self.deps.owner.clone());
             self.state.control = None;

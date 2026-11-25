@@ -354,6 +354,119 @@ fn send_command_in_a_sandbox_queues_in_the_agents_queue() {
 
 const NO_PANE: &str = "send works only in a herdr pane: HERDR_PANE_ID is not set";
 
+/// `herdr-matrix react` with `XDG_CACHE_HOME` and the variables `vars`;
+/// its exit code, stdout and stderr.
+fn react(cache: &Path, vars: &[(&str, &str)], args: &[&str]) -> (Option<i32>, String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_herdr-matrix"))
+        .arg("react")
+        .args(args)
+        .env_clear()
+        .env("XDG_CACHE_HOME", cache)
+        .envs(vars.iter().copied())
+        .output()
+        .expect("ran");
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// The entries of a queue.
+fn entries(dir: &Path) -> Vec<serde_json::Value> {
+    let mut paths: Vec<PathBuf> = fs::read_dir(dir)
+        .expect("a queue")
+        .map(|e| e.expect("entry").path())
+        .collect();
+    paths.sort();
+    paths
+        .iter()
+        .map(|p| serde_json::from_slice(&fs::read(p).expect("read")).expect("JSON"))
+        .collect()
+}
+
+#[test]
+fn react_command_queues() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    let pane = [("HERDR_PANE_ID", "w1:p2")];
+    for args in [
+        &["\u{1F440}"][..],
+        &["--clear"],
+        &["\u{2705}", "--to", "the", " plan"],
+        &["--clear", "--to", "plan"],
+    ] {
+        assert_eq!(
+            react(dir.path(), &pane, args),
+            (Some(0), String::new(), String::new()),
+            "{args:?}"
+        );
+    }
+    let mut queued: Vec<String> = entries(&dir.path().join("herdr-matrix/reactions"))
+        .into_iter()
+        .map(|e| format!("{} {} {}", e["pane"], e["key"], e["to"]))
+        .collect();
+    queued.sort_unstable();
+    assert_eq!(
+        queued,
+        [
+            "\"w1:p2\" \"\u{2705}\" \"the  plan\"",
+            "\"w1:p2\" \"\u{1F440}\" null",
+            "\"w1:p2\" null \"plan\"",
+            "\"w1:p2\" null null",
+        ]
+    );
+    let own = dir.path().join("reactions/nora");
+    let confined = [("HERDR_MATRIX_REACTIONS", own.to_str().expect("UTF-8"))];
+    assert_eq!(
+        react(dir.path(), &confined, &["\u{1F440}"]),
+        (Some(0), String::new(), String::new())
+    );
+    assert_eq!(entries(&own)[0]["pane"], "");
+}
+
+#[test]
+fn react_command_refuses() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    let pane = [("HERDR_PANE_ID", "w1:p2")];
+    for args in [&["-h"][..], &["--help"]] {
+        let (code, out, err) = react(dir.path(), &pane, args);
+        assert_eq!((code, err.as_str()), (Some(0), ""), "{args:?}");
+        assert!(out.contains("herdr-matrix react <emoji>"), "{out}");
+    }
+    for args in [
+        &[][..],
+        &["\u{1F440}", "--to"],
+        &["\u{1F440}", "plan"],
+        &["--clear", "--to"],
+    ] {
+        let (code, _, err) = react(dir.path(), &pane, args);
+        assert_eq!(code, Some(2), "{args:?}");
+        assert!(err.starts_with("usage: herdr-matrix"), "{args:?}: {err}");
+    }
+    for key in ["LGTM", "+1", "\u{1F440}\u{1b}"] {
+        assert_eq!(
+            react(dir.path(), &pane, &[key]),
+            (
+                Some(1),
+                String::new(),
+                format!("herdr-matrix: {key}: not an emoji\n")
+            ),
+            "{key:?}"
+        );
+    }
+    assert_eq!(
+        react(dir.path(), &[], &["\u{1F440}"]),
+        (
+            Some(1),
+            String::new(),
+            "herdr-matrix: react works only in a herdr pane: HERDR_PANE_ID is not set\n".into()
+        )
+    );
+    assert!(!dir.path().join("herdr-matrix/reactions").exists());
+}
+
 #[test]
 fn send_command_refuses() {
     let _serial = serial();

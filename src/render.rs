@@ -13,6 +13,8 @@ pub const CHUNK: usize = 16000;
 pub const EVENT_MAX: usize = 30000;
 /// Room a cut leaves for the fence it closes
 const FENCE_ROOM: usize = 16;
+/// The line under a choice whose options take a number
+pub const TAP_HINT: &str = "Tap a number, or write your answer.";
 
 fn re(pattern: &str) -> Regex {
     Regex::new(pattern).expect("a valid pattern")
@@ -237,7 +239,7 @@ pub fn render(questions: &[Question]) -> String {
                 .into(),
         );
     } else {
-        out.push("Answer with a number, or write your own answer.".into());
+        out.push(TAP_HINT.into());
     }
     out.join("\n\n")
 }

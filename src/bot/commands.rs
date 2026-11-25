@@ -3,6 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use super::choice::Shown;
 use super::contacts::Why;
 use super::{
     AgentSettings, Bot, FOLLOW_UP, Post, RETRY_MAX, SCREEN_LINES, SCREEN_MAX, Starting, To, due,
@@ -14,7 +15,7 @@ use crate::files;
 use crate::herdr::{self, Agent, Status, Turn};
 use crate::matrix::Inbound;
 use crate::render::render;
-use crate::state::{Asked, Away, Chat, Origin, fingerprint};
+use crate::state::{Away, Chat, Origin};
 
 /// Folders `!new` lists at most
 const FOLDERS_SHOWN: usize = 20;
@@ -68,11 +69,7 @@ impl Bot {
             None
         };
         let agent = || a.expect("an acting command has its agent");
-        let replied = ev
-            .reply_to
-            .as_ref()
-            .and_then(|q| self.state.sent.get(q))
-            .cloned();
+        let replied = self.replied(ev);
         let replied = replied.as_deref();
         let kill =
             (word == "!kill").then_some("!kill closes the chat; to quit the agent, use !exit.");
@@ -204,20 +201,14 @@ impl Bot {
             Status::Other(_) => "attached.".to_owned(),
             known => format!("attached; it is {known}."),
         };
-        let event = self.post(
-            a,
-            &note,
-            Post::new(&[], None).text(said.as_deref()).no_screen(),
-        )?;
+        let owner = self.deps.owner.clone();
+        let mut how = Post::new(&[], None).text(said.as_deref()).no_screen();
+        if asks.is_some() {
+            how = how.mention(&owner);
+        }
+        let events = self.post(a, &note, how)?;
         if let Some(q) = asks {
-            self.state.asked.insert(
-                a.pane_id.clone(),
-                Asked {
-                    event,
-                    shown: Some(fingerprint(&q.raw)),
-                },
-            );
-            self.save()?;
+            self.show_choice(&a.pane_id, events, &Shown::Question(q.clone()), None)?;
         }
         self.send_kept(a, agents)
     }

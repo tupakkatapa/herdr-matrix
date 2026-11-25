@@ -3,15 +3,20 @@
 
 use serde_json::{Value, json};
 
-use super::{Bot, CHOICE_LINES, Post, To};
+use super::inbound::transient;
+use super::{Bot, CHOICE_LINES, Post, SENT_MAX, To};
 use crate::Result;
-use crate::commands::{KEY_HINT, THUMBS_UP};
+use crate::commands::{KEY_HINT, keycap};
 use crate::herdr::{Agent, Choice, Questions, Turn, choice};
-use crate::render::render;
+use crate::matrix::{Api as _, As};
+use crate::render::{TAP_HINT, render};
 use crate::state::{Asked, Chat, fingerprint};
 
+/// Numbers a choice gets at most: the keys `1`-`9`
+const NUMBERS_MAX: usize = 9;
+
 /// The choice an agent waits on, as the chat shows it.
-enum Shown {
+pub(super) enum Shown {
     Question(Questions),
     Choice(Choice),
     Nothing,
@@ -26,6 +31,32 @@ impl Shown {
             Self::Nothing => Value::Null,
         }
     }
+
+    /// How many of its options a number picks: those of a choice on the
+    /// screen, or of a question of one part without options to tick.
+    fn numbered(&self) -> usize {
+        let options = match self {
+            Self::Question(q) => match q.list.as_slice() {
+                [one] if !one.multi_select => one.options.len(),
+                _ => 0,
+            },
+            Self::Choice(c) => c.options.len(),
+            Self::Nothing => 0,
+        };
+        options.min(NUMBERS_MAX)
+    }
+}
+
+/// The number reactions of a choice message: the pane of its agent, its
+/// room, the user that sent it or none for the bot, the keys still to put,
+/// the events of those put, and whether putting one failed.
+pub(super) struct Numbers {
+    pane: String,
+    room: String,
+    user: Option<String>,
+    todo: Vec<String>,
+    put: Vec<String>,
+    failed: bool,
 }
 
 impl Bot {
@@ -39,6 +70,11 @@ impl Bot {
         })
     }
 
+    /// How many options of the choice an agent waits on now a number picks.
+    pub(super) fn numbered(&mut self, a: &Agent, turn: &Turn) -> Result<usize> {
+        Ok(self.shown_now(a, turn)?.numbered())
+    }
+
     /// The fingerprint of the choice an agent waits on now.
     pub(super) fn shown(&mut self, a: &Agent, turn: &Turn) -> Result<String> {
         Ok(fingerprint(&self.shown_now(a, turn)?.value()))
@@ -48,10 +84,12 @@ impl Bot {
     /// a reaction to this message answers it. Remembers what it showed, so
     /// an answer goes only to that choice.
     pub(super) fn ask(&mut self, a: &Agent, turn: &Turn, how: Post) -> Result<()> {
+        let owner = self.deps.owner.clone();
+        let how = how.mention(&owner);
         let mine = self.own_voice(a, how.agents, how.chat);
         let shown = self.shown_now(a, turn)?;
         let note = if mine { "" } else { "asks:" };
-        let event = match &shown {
+        let events = match &shown {
             Shown::Question(q) => {
                 let text = render(&q.list);
                 self.post(a, note, how.text(Some(&text)))?
@@ -69,7 +107,7 @@ impl Bot {
                     format!("\n\n```\n{}\n```", c.above)
                 };
                 let text = format!(
-                    "**{}**\n{}\n\nAnswer with a number, or react {THUMBS_UP} for 1.{context}",
+                    "**{}**\n{}\n\n{TAP_HINT}{context}",
                     c.question,
                     listed.join("\n")
                 );
@@ -81,14 +119,127 @@ impl Bot {
                 how,
             )?,
         };
+        self.show_choice(&a.pane_id, events, &shown, how.chat)
+    }
+
+    /// Keeps that the agent in `pane` waits on the choice `shown`, which
+    /// the messages `events` in `chat` showed, in place of the one before;
+    /// then puts its numbers on the last of them.
+    pub(super) fn show_choice(
+        &mut self,
+        pane: &str,
+        events: Vec<String>,
+        shown: &Shown,
+        chat: Option<&Chat>,
+    ) -> Result<()> {
+        self.end_choice(pane);
+        let event = events.last().cloned();
+        for event in events {
+            self.keep_choice(event);
+        }
         self.state.asked.insert(
-            a.pane_id.clone(),
+            pane.to_owned(),
             Asked {
-                event,
+                event: event.clone(),
                 shown: Some(fingerprint(&shown.value())),
             },
         );
-        self.save()
+        self.save()?;
+        let n = shown.numbered();
+        if let (Some(event), true, Ok((room, by))) = (event, n > 0, self.room(chat)) {
+            let numbers = Numbers {
+                pane: pane.to_owned(),
+                room,
+                user: match by {
+                    As::Bot => None,
+                    As::User(user) => Some(user.to_owned()),
+                },
+                todo: (1..=n).map(keycap).collect(),
+                put: Vec::new(),
+                failed: false,
+            };
+            self.numbers.insert(event.clone(), numbers);
+            self.put_numbers(&event);
+        }
+        Ok(())
+    }
+
+    /// Puts the numbers still to put on the choice message `event`, in
+    /// order. One the homeserver fails to take for a while waits, with
+    /// those after it, for the next try; the first failure is logged.
+    fn put_numbers(&mut self, event: &str) {
+        let Some(mut numbers) = self.numbers.shift_remove(event) else {
+            return;
+        };
+        while let Some(key) = numbers.todo.first().cloned() {
+            let label = format!("react {event} {key}");
+            let txn = self.txn(&label);
+            let by = numbers.user.as_deref().map_or(As::Bot, As::User);
+            match self.matrix.react(&numbers.room, by, &txn, event, &key) {
+                Ok(id) => numbers.put.push(id),
+                Err(err) => {
+                    if !numbers.failed || !transient(&err) {
+                        self.log(&format!("error: {} react: {err}", numbers.pane));
+                    }
+                    if transient(&err) {
+                        numbers.failed = true;
+                        break;
+                    }
+                }
+            }
+            self.txns.shift_remove(&label);
+            numbers.todo.remove(0);
+        }
+        self.numbers.insert(event.to_owned(), numbers);
+    }
+
+    /// Puts again the numbers the homeserver failed to take, of the
+    /// choices still open.
+    pub(super) fn put_numbers_again(&mut self) {
+        let due: Vec<String> = self
+            .numbers
+            .iter()
+            .filter(|(_, n)| !n.todo.is_empty())
+            .map(|(event, _)| event.clone())
+            .collect();
+        for event in due {
+            self.put_numbers(&event);
+        }
+    }
+
+    /// Forgets the choice the agent in `pane` waits on, and removes its
+    /// numbers; a reaction on the message that showed it is then late.
+    /// True when there was one.
+    pub(super) fn end_choice(&mut self, pane: &str) -> bool {
+        let Some(asked) = self.state.asked.shift_remove(pane) else {
+            return false;
+        };
+        if let Some(event) = asked.event {
+            self.remove_numbers(&event);
+            self.keep_choice(event);
+        }
+        true
+    }
+
+    /// Removes the numbers of the choice message `event`; one the
+    /// homeserver fails to remove is tried again later.
+    fn remove_numbers(&mut self, event: &str) {
+        let Some(numbers) = self.numbers.shift_remove(event) else {
+            return;
+        };
+        let at = self.now();
+        let by = numbers.user.as_deref().map_or(As::Bot, As::User);
+        for id in numbers.put {
+            self.redact_reaction(&numbers.pane, at, &numbers.room, by, id);
+        }
+    }
+
+    /// Keeps that the message `event` showed a choice.
+    fn keep_choice(&mut self, event: String) {
+        self.state.choices.insert(event);
+        while self.state.choices.len() > SENT_MAX {
+            self.state.choices.shift_remove_index(0);
+        }
     }
 
     /// True when the choice an agent waits on is not the one the owner was

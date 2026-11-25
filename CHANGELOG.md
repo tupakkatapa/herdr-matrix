@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Tap answers: a choice with a numbered list gets the reactions 1️⃣ to 9️⃣ from the sender of its message. A tap on one picks that option. The bot removes the numbers when the choice ends.
+- The message that shows a choice mentions the owner (`m.mentions`), so the client marks it.
 - Silent turns: a turn whose last message is `NOOP` posts nothing, also as an away notice.
 - `herdr-matrix prompt <agent> <text>`: queues a prompt that the running bot hands to the agent; the last message of its turn posts in the agent's own chat, else in the main chat.
 - The option `agents.<id>`: for the agent working in `cwd`, the `displayName` (the display name of its own chat user), `prefix` and `avatar`, and `prompts.<name>`, a prompt on a systemd calendar schedule (`herdr-matrix prompt --cwd <dir> <text>`).
@@ -36,6 +38,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An unknown command gets the nearest command as a hint. Slips such as `!stop.`, `! stop` and `!Stop` work.
 - `!help`, the first message of the main chat and the first message of an own chat list the commands that work there.
 - `herdr-matrix help` and `herdr-matrix --help` print the usage with a line on each command. After `send` and `prompt`, only `-h` and `--help` print it; `herdr-matrix send help` posts a file named `help`. `chats --help` prints the usage of `chats`.
+- A reply carries the start of the message it replies to, 5 lines and 500 characters at most, quoted as data, when the agent has that message: a message of that agent, or one of the owner's that it got. Control characters are left out. A command, a slash command, a key, an answer to a choice and a file go without it.
+- Deletions: the bot drops a deleted message that it still holds, a kept message or a file that waits for more, and says so. The agent that got the message is told; after a restart, without the text.
+- The state keeps which agent got each of the owner's last 200 messages (`delivered`), so that a correction or a deletion reaches only that agent, also after a restart.
+- The journal shows a correction, a deletion and a reaction note as one line each (`correction`, `deletion`, `reacted`), and why a note did not reach its agent.
+- `herdr-matrix react <emoji> [--to <words>]` and `herdr-matrix react --clear`: in an agent's pane, put an emoji on the owner's newest message that the agent got, or on the newest whose text holds the words, or remove it. A new emoji replaces the agent's old one. The reaction shows from the agent's contact in its own chat, else from the bot. Text such as `LGTM` is refused with exit code 1.
+- The option `agents.<id>.sandbox.allow.react`, on by default: a confined agent reacts through its own queue, `$XDG_CACHE_HOME/herdr-matrix/reactions/<id>`, which names the agent.
+- The owner's removal of a reaction reaches the agent that got the note. Removing a 👍 that picked an option says that the choice stays answered.
+- The state keeps the room of each delivered message (`delivered_rooms`), the agents' reactions (`reactions`) and the messages that showed a choice (`choices`). A state file of an older version loads, and an older version reads the new file.
 - The journal shows when the bot starts (contacts, attached agent, away), why an own chat ended (`chat ended: <reason>`), when it moved to a new pane (`chat moved to`) and when a failed step works again (`ok again`).
 
 ### Changed
@@ -47,9 +57,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** spoken `new` and `attach` take one word at most, as in "new beta"; "new tests, please" is a prompt. `auto` is not a spoken command.
 - **Breaking:** an agent's own chat ends when another user joins it or is invited, as the main chat does.
 - **Breaking:** evaluation fails for a relative `cwd`, a confined `cwd` with a `.` or `..` part, an `owner` that is not `@local:server`, and a `homeserver` that is not `https://` (or `http://` to the same machine).
+- The line under a choice with numbered options reads `Tap a number, or write your answer.` Another reaction on an open choice makes the bot say `Only a number or a 👍 answers a choice by reaction.`
 - The old names `spawnAvatar`, `spawnPrefix` and `agents.<id>.name` still work, with a warning. They are `ownChat.avatar`, `ownChat.prefix` and `agents.<id>.displayName`.
 - The last message of a turn arrives within about 1 s after herdr reports the agent idle; before, up to 6 s. While a turn is under way, the bot polls herdr every 0.5 s.
 - The plain text of a message, which notifications show, has no Markdown marks.
+- A reaction on a message of an agent goes to that agent as a note, marked as feedback. A 👍 is a note too, except on a choice. Before, a reaction did nothing.
+- A reaction on a choice that ended says `That choice is over. Send your answer as a message.` Before, a 👍 did nothing. A 👍 of any skin tone picks the first option of an open choice. Another reaction on an open choice says `Only a 👍 answers a choice by reaction.`
+- A reaction for an agent that is not running says so quietly. Before, the bot was silent.
+- A correction, a reaction note and the note of a removed reaction for an agent that waits on a choice go to it when it no longer waits, in the order they came. The bot says so quietly. A deletion note waits too, silently. A held note is dropped after 10 minutes, and a held reaction note when you remove the reaction; for a correction, the bot says `<name> did not take your correction.` Held notes do not survive a restart.
+- `herdr-matrix prompt` for an agent that works or waits on a choice waits in the queue, and goes when the agent is idle, up to 10 minutes after it was queued. Prompts with the same text for one agent that wait together go as one.
+- An edit changes what the agent gets. Before, the bot ignored edits. A kept message changes before the bot sends it; the agent that got the message gets a correction, and no other agent. When the message reached no agent, or that agent is not running, the bot sends nothing and says so. An edited command does not run.
+- An emote and a location of the owner go to the agent as text. Before, the bot ignored them.
+- The bot says when it cannot read a message: a sticker, a poll, an encrypted message (once in 10 minutes in each chat) or another kind. Before, it was silent.
+- A message or a command in a thread goes to the agent of the thread's first message. Before, after the first message of the thread, it went to the attached agent. Answers come outside the thread.
 - `!screen abc` is an error, not a screen.
 - The chat of an agent with settings in `agents` stays while the agent is in the configuration, also while the agent is not running. It follows the agent to a new pane when the bot starts the agent (`!new`, `autostart`); after a start by hand, `!dm <agent>` continues the same chat. It ends at the first start of the bot after you remove the settings.
 - When the owner changes, the own chats of the old owner end.

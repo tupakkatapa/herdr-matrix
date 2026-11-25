@@ -513,6 +513,7 @@ fn old_files_are_removed_hourly() {
             state: t.dir.path().join("state/nora/claude"),
             uploads: t.uploads().join("nora"),
             files: sandbox.clone(),
+            reactions: None,
         }),
         ..herdr_matrix::bot::AgentSettings::default()
     }];

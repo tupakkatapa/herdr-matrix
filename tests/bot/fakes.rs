@@ -219,7 +219,10 @@ pub struct MatrixState {
     pub creators: HashMap<String, String>,
     /// How a room is joined; by invite by default
     pub join_rules: HashMap<String, String>,
+    /// The messages the bot sent, by event id
     pub ids: Vec<String>,
+    /// The reactions the bot put, by event id
+    pub reacted: Vec<String>,
     pub uploads: Vec<Vec<u8>>,
     pub mimes: Vec<String>,
     /// The largest upload, as the homeserver says it
@@ -228,6 +231,65 @@ pub struct MatrixState {
     /// Sends the homeserver stores but whose answer is lost
     pub lose_reply: usize,
     pub refuse: Vec<String>,
+    /// The status a refused request answers with; none for a transport
+    /// failure
+    pub refuse_status: Option<u16>,
+    /// Events the homeserver hands out, by room and id
+    pub events: HashMap<(String, String), Value>,
+}
+
+impl MatrixState {
+    /// The failure of a request the test refuses.
+    fn refused(&self, path: &str) -> Option<Error> {
+        if !self.refuse.iter().any(|part| path.contains(part.as_str())) {
+            return None;
+        }
+        Some(match self.refuse_status {
+            Some(status) => Error::Http {
+                status,
+                code: "M_UNKNOWN".into(),
+                body: Vec::new(),
+            },
+            None => Error::Transport(format!("{path} failed")),
+        })
+    }
+
+    /// A message the bot sends, which the homeserver then hands out; its
+    /// event id.
+    fn keep_sent(&mut self, path: &str, sender: &str, content: Option<&Value>) -> String {
+        let id = format!("$e{}", self.ids.len() + self.reacted.len());
+        if path.contains("/m.reaction/") {
+            self.reacted.push(id.clone());
+        } else {
+            self.ids.push(id.clone());
+        }
+        let room = unquote(path.split('/').nth(2).unwrap_or_default());
+        let ev = json!({"type": "m.room.message", "sender": sender, "event_id": id,
+            "room_id": room, "content": content.cloned().unwrap_or_default()});
+        self.events.insert((room, id.clone()), ev);
+        id
+    }
+
+    /// The answer to a request for an event: one of a room the test
+    /// stored, else not found. None for another request.
+    fn event(&self, method: &str, path: &str) -> Option<Result<Value>> {
+        let ["", "rooms", room, "event", id] = path.split('/').collect::<Vec<_>>()[..] else {
+            return None;
+        };
+        if method != "GET" {
+            return None;
+        }
+        Some(
+            self.events
+                .get(&(unquote(room), unquote(id)))
+                .cloned()
+                .ok_or_else(|| Error::Http {
+                    status: 404,
+                    code: "M_NOT_FOUND".into(),
+                    body: br#"{"errcode": "M_NOT_FOUND"}"#.to_vec(),
+                }),
+        )
+    }
 }
 
 #[derive(Clone, Default)]
@@ -254,10 +316,47 @@ impl FakeMatrix {
         );
         self.calls()
             .into_iter()
-            .filter(|c| c.0 == "PUT" && c.1.contains(&inside))
+            .filter(|c| c.0 == "PUT" && c.1.contains(&inside) && !c.1.contains("/m.reaction/"))
             .map(|c| {
                 c.2.and_then(|b| b.get(key).and_then(Value::as_str).map(str::to_owned))
                     .unwrap_or_default()
+            })
+            .collect()
+    }
+
+    /// The reactions sent: room, who, target and key.
+    pub fn reactions(&self) -> Vec<(String, String, String, String)> {
+        self.calls()
+            .into_iter()
+            .filter(|c| c.0 == "PUT" && c.1.contains("/send/m.reaction/"))
+            .map(|c| {
+                let relates = &c.2.expect("a body")["m.relates_to"];
+                let who =
+                    c.3.iter()
+                        .find(|(k, _)| k == "user_id")
+                        .map_or(BOT.to_owned(), |(_, v)| v.clone());
+                (
+                    unquote(c.1.split('/').nth(2).unwrap_or_default()),
+                    who,
+                    relates["event_id"].as_str().unwrap_or_default().to_owned(),
+                    relates["key"].as_str().unwrap_or_default().to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    /// The events redacted: room, who and event.
+    pub fn redactions(&self) -> Vec<(String, String, String)> {
+        self.calls()
+            .into_iter()
+            .filter(|c| c.0 == "PUT" && c.1.contains("/redact/"))
+            .map(|c| {
+                let who =
+                    c.3.iter()
+                        .find(|(k, _)| k == "user_id")
+                        .map_or(BOT.to_owned(), |(_, v)| v.clone());
+                let parts: Vec<&str> = c.1.split('/').collect();
+                (unquote(parts[2]), who, unquote(parts[4]))
             })
             .collect()
     }
@@ -321,8 +420,8 @@ impl Matrix for FakeMatrix {
             .map(|(_, v)| v.clone());
         s.calls
             .push((method.into(), path.into(), body.cloned(), query));
-        if s.refuse.iter().any(|part| path.contains(part.as_str())) {
-            return Err(Error::Transport(format!("{path} failed")));
+        if let Some(err) = s.refused(path) {
+            return Err(err);
         }
         if path == "/createRoom" {
             s.rooms += 1;
@@ -388,6 +487,9 @@ impl Matrix for FakeMatrix {
             }));
             return Ok(Value::Array(events));
         }
+        if let Some(event) = s.event(method, path) {
+            return event;
+        }
         if path == "/upload" {
             return Ok(json!({"content_uri": "mxc://example.org/pic"}));
         }
@@ -397,8 +499,7 @@ impl Matrix for FakeMatrix {
             return Err(Error::Transport("send failed".into()));
         }
         if path.contains("/send/") {
-            let id = format!("$e{}", s.ids.len());
-            s.ids.push(id.clone());
+            let id = s.keep_sent(path, user.as_deref().unwrap_or(BOT), body);
             if s.lose_reply > 0 {
                 s.lose_reply -= 1;
                 return Err(Error::Transport("reply lost".into()));
@@ -494,6 +595,38 @@ pub fn reply_to(event: &str) -> Value {
     json!({"m.relates_to": {"m.in_reply_to": {"event_id": event}}})
 }
 
+/// A text of the owner with its own event id.
+pub fn text_ev(id: &str, body: &str, extra: &Value) -> Value {
+    let mut ev = json!({"type": "m.room.message", "event_id": id,
+        "content": {"msgtype": "m.text", "body": body}});
+    if let Some(extra) = extra.as_object() {
+        for (k, v) in extra {
+            ev["content"][k] = v.clone();
+        }
+    }
+    ev
+}
+
+/// An edit of the owner that gives `target` a new text.
+pub fn edit_ev(target: &str, text: &str) -> Value {
+    json!({"type": "m.room.message", "event_id": format!("$edit-{target}"),
+        "content": {"msgtype": "m.text", "body": format!("* {text}"),
+            "m.new_content": {"msgtype": "m.text", "body": text},
+            "m.relates_to": {"rel_type": "m.replace", "event_id": target}}})
+}
+
+/// A reaction of the owner with its own event id.
+pub fn reaction_ev(id: &str, target: &str, key: &str) -> Value {
+    json!({"type": "m.reaction", "event_id": id,
+        "content": {"m.relates_to": {"rel_type": "m.annotation", "event_id": target, "key": key}}})
+}
+
+/// A deletion of the owner.
+pub fn redaction_ev(target: &str) -> Value {
+    json!({"type": "m.room.redaction", "event_id": format!("$del-{target}"), "redacts": target,
+        "content": {"redacts": target}})
+}
+
 /// The bot as the tests drive it: a clock, presence, answers, voice and
 /// the journal all in hand.
 pub struct T {
@@ -580,6 +713,7 @@ impl T {
                 spawn_prefix: true,
                 inbox: Some(self.inbox()),
                 uploads: Some(self.uploads()),
+                reactions: Some(self.reactions()),
                 agents: Vec::new(),
             },
         )
@@ -735,6 +869,21 @@ impl T {
         herdr_matrix::inbox::queue_upload(&self.uploads(), &upload, &mut file).expect("queued");
     }
 
+    pub fn reactions(&self) -> std::path::PathBuf {
+        self.dir.path().join("reactions")
+    }
+
+    /// Queues a reaction as `herdr-matrix react` does in `pane`.
+    pub fn react_as(&self, pane: &str, key: Option<&str>, to: Option<&str>) {
+        let reaction = herdr_matrix::inbox::Reaction {
+            pane: pane.into(),
+            key: key.map(str::to_owned),
+            to: to.map(str::to_owned),
+            at: self.now(),
+        };
+        herdr_matrix::inbox::queue_reaction(&self.reactions(), &reaction).expect("queued");
+    }
+
     /// The events with a file the bot sent, in one room or in all.
     pub fn files_sent(&self, room: Option<&str>) -> Vec<Value> {
         let inside = room.map_or_else(
@@ -819,6 +968,67 @@ impl T {
             .or_default()
             .push(batch);
         self.sync();
+    }
+
+    /// One event in the main chat, or in an agent's own chat; from the
+    /// owner, now, unless it says otherwise. The homeserver hands it out.
+    pub fn event_in(&mut self, chat: Option<&herdr_matrix::state::Chat>, ev: Value) {
+        self.events_in(chat, vec![ev]);
+    }
+
+    /// Events in one sync, as `event_in` sends one.
+    pub fn events_in(&mut self, chat: Option<&herdr_matrix::state::Chat>, mut evs: Vec<Value>) {
+        let room = chat.map_or_else(|| self.room.clone(), |c| c.room.clone());
+        for ev in &mut evs {
+            if ev.get("sender").is_none() {
+                ev["sender"] = json!(OWNER);
+            }
+            if ev.get("origin_server_ts").is_none() {
+                ev["origin_server_ts"] = json!(self.ts());
+            }
+            if let Some(id) = ev["event_id"].as_str() {
+                let mut held = ev.clone();
+                held["room_id"] = json!(room);
+                self.matrix
+                    .0
+                    .borrow_mut()
+                    .events
+                    .insert((room.clone(), id.to_owned()), held);
+            }
+        }
+        let batch =
+            json!({"next_batch": "n5", "rooms": {"join": {room: {"timeline": {"events": evs}}}}});
+        match chat {
+            Some(chat) => self
+                .matrix
+                .0
+                .borrow_mut()
+                .user_syncs
+                .entry(chat.user.clone())
+                .or_default()
+                .push(batch),
+            None => self.queue(batch),
+        }
+        self.sync();
+    }
+
+    /// An event the homeserver hands out as event `id` of `room`, with its
+    /// content; a deleted one has none.
+    pub fn stored(&self, room: &str, id: &str, sender: &str, content: &Value) {
+        self.matrix.0.borrow_mut().events.insert(
+            (room.into(), id.into()),
+            json!({"type": "m.room.message", "sender": sender, "event_id": id,
+                   "room_id": room, "content": content.clone()}),
+        );
+    }
+
+    /// The prompts herdr got, without the bot's marker.
+    pub fn prompts(&self) -> Vec<String> {
+        self.herdr
+            .did("prompt")
+            .into_iter()
+            .map(|c| c[3].clone())
+            .collect()
     }
 
     /// A turn from an agent's own chat, under way.

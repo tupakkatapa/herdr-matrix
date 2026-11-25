@@ -119,6 +119,11 @@ let
           default = true;
           description = "`herdr-matrix send`: the agent posts files in its chat with the owner, who already gets every text of the agent. The bot takes the agent from the directory of the queue, `$XDG_CACHE_HOME/herdr-matrix/uploads/<name>`.";
         };
+        react = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+          description = "`herdr-matrix react`: the agent puts an emoji on a message of the owner that it got, in its chat with the owner. The bot takes the agent from the directory of the queue, `$XDG_CACHE_HOME/herdr-matrix/reactions/<name>`.";
+        };
       };
     };
   };
@@ -207,6 +212,7 @@ let
   confined = id: kind: {
     state = "${config.xdg.stateHome}/herdr-matrix/agents/${id}/${kind}";
     uploads = "${config.xdg.cacheHome}/herdr-matrix/uploads/${id}";
+    reactions = "${config.xdg.cacheHome}/herdr-matrix/reactions/${id}";
     files = "${config.xdg.cacheHome}/herdr-matrix/agents/${id}";
     gate = "/run/herdr-matrix-gate/${config.home.username}.${id}";
   };
@@ -246,7 +252,8 @@ let
     ++ lib.optional s.allow.chats.read "sandbox.allow.chats.read"
     ++ lib.optional s.allow.chats.send "sandbox.allow.chats.send"
     ++ lib.optional (s.allow.chats.rooms != [ ]) "sandbox.allow.chats.rooms"
-    ++ lib.optional (!s.allow.sendFiles) "sandbox.allow.sendFiles";
+    ++ lib.optional (!s.allow.sendFiles) "sandbox.allow.sendFiles"
+    ++ lib.optional (!s.allow.react) "sandbox.allow.react";
   # For the messages of the assertions
   show = lib.generators.toPretty { multiline = false; };
   agentOption = id: "programs.herdr.matrix.agents.${lib.strings.escapeNixIdentifier id}";
@@ -281,6 +288,7 @@ let
         ++ lib.concatLists (lib.mapAttrsToList (key: file: [ "--ro-bind" "${file}" "${p.state}/${key}" ]) s.files)
         ++ bind "--ro-bind" p.files
         ++ lib.optionals s.allow.sendFiles (bind "--bind" p.uploads)
+        ++ lib.optionals s.allow.react (bind "--bind" p.reactions)
         ++ lib.optionals (chats s) (bind "--bind" p.gate)
         ++ lib.concatMap (bind "--ro-bind") s.allow.readPaths
         ++ [ "--chdir" a.cwd ]
@@ -288,14 +296,15 @@ let
         ++ setenv stateVariable.${a.kind} p.state
         ++ setenv "HERDR_AGENT" a.kind
         ++ lib.optionals (chats s) (setenv "HERDR_MATRIX_GATE_SOCKET" "${p.gate}/socket")
-        ++ lib.optionals s.allow.sendFiles (setenv "HERDR_MATRIX_UPLOADS" p.uploads);
+        ++ lib.optionals s.allow.sendFiles (setenv "HERDR_MATRIX_UPLOADS" p.uploads)
+        ++ lib.optionals s.allow.react (setenv "HERDR_MATRIX_REACTIONS" p.reactions);
       run = lib.optionalString ported ''--ro-bind "$ports" "$ports" ''
         + lib.escapeShellArgs (lib.concatLists (lib.mapAttrsToList setenv s.environment) ++ [ "--" ] ++ lib.optional ported "${listeners id s}")
         + lib.optionalString ported " \"$ports\""
         + " ${lib.escapeShellArgs s.program}";
     in
     pkgs.writeShellScriptBin "herdr-matrix-agent-${id}" (''
-      (umask 077 && mkdir -p -- ${lib.escapeShellArgs ([ p.state p.files ] ++ lib.optional s.allow.sendFiles p.uploads)})
+      (umask 077 && mkdir -p -- ${lib.escapeShellArgs ([ p.state p.files ] ++ lib.optional s.allow.sendFiles p.uploads ++ lib.optional s.allow.react p.reactions)})
     '' + lib.optionalString ported ''
       if [ -z "''${XDG_RUNTIME_DIR-}" ]; then
         echo "herdr-matrix-agent-${id}: XDG_RUNTIME_DIR is not set; allow.ports needs it" >&2
@@ -326,7 +335,8 @@ let
     } // lib.optionalAttrs (a.kind != "claude") {
       inherit (a) kind;
     } // lib.optionalAttrs a.sandbox.enable {
-      sandbox = { inherit id; inherit (confined id a.kind) state uploads files; };
+      sandbox = { inherit id; inherit (confined id a.kind) state uploads files; }
+        // lib.optionalAttrs a.sandbox.allow.react { inherit (confined id a.kind) reactions; };
     })
     cfg.matrix.agents));
   prompts = lib.concatLists (lib.mapAttrsToList

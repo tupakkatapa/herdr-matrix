@@ -1,7 +1,7 @@
 mod server;
 
 use herdr_matrix::Error;
-use herdr_matrix::matrix::{Http, Matrix as _};
+use herdr_matrix::matrix::{Api as _, As, Http, Matrix as _};
 use serde_json::json;
 use server::Server;
 use std::io::Cursor;
@@ -60,6 +60,116 @@ fn client_api() {
     assert_ne!(matrix.next_txn(), matrix.next_txn());
     matrix.call("GET", "/sync", None, &[], T).expect("GET");
     assert_eq!(server.last().method, "GET");
+}
+
+#[test]
+fn event_is_fetched_from_its_room() {
+    let server = answering(200, "application/json", br#"{"event_id": "$e"}"#);
+    let mut matrix = Http::new(&server.url, "tok");
+    assert_eq!(
+        matrix
+            .event("!r:e.org", As::User("@c:e.org"), "$e/1")
+            .expect("event"),
+        json!({"event_id": "$e"})
+    );
+    let got = server.last();
+    assert_eq!(
+        (got.method.as_str(), got.path.as_str()),
+        (
+            "GET",
+            "/_matrix/client/v3/rooms/%21r%3Ae.org/event/%24e%2F1?user_id=%40c%3Ae.org"
+        )
+    );
+}
+
+#[test]
+fn event_of_another_room_is_an_error() {
+    let server = answering(
+        200,
+        "application/json",
+        br#"{"event_id": "$e", "room_id": "!other:e.org"}"#,
+    );
+    let mut matrix = Http::new(&server.url, "tok");
+    assert!(matrix.event("!r:e.org", As::Bot, "$e").is_err());
+    assert!(matrix.event("!other:e.org", As::Bot, "$e").is_ok());
+}
+
+#[test]
+fn event_id_without_a_dollar_is_not_asked_for() {
+    let server = answering(200, "application/json", br#"{"event_id": "$e"}"#);
+    let mut matrix = Http::new(&server.url, "tok");
+    for id in ["e", "../../account/whoami", ""] {
+        assert!(matrix.event("!r:e.org", As::Bot, id).is_err(), "{id}");
+    }
+    assert!(server.requests.lock().expect("lock").is_empty());
+}
+
+#[test]
+fn reaction_is_an_annotation_of_its_event() {
+    let server = answering(200, "application/json", br#"{"event_id": "$r"}"#);
+    let mut matrix = Http::new(&server.url, "tok");
+    assert_eq!(
+        matrix
+            .react("!r:e.org", As::User("@c:e.org"), "7", "$e/1", "\u{1F440}")
+            .expect("react"),
+        "$r"
+    );
+    let got = server.last();
+    assert_eq!(
+        (
+            got.method.as_str(),
+            got.path.as_str(),
+            serde_json::from_slice::<serde_json::Value>(&got.body).expect("JSON")
+        ),
+        (
+            "PUT",
+            "/_matrix/client/v3/rooms/%21r%3Ae.org/send/m.reaction/7?user_id=%40c%3Ae.org",
+            json!({"m.relates_to": {"rel_type": "m.annotation", "event_id": "$e/1",
+                                     "key": "\u{1F440}"}})
+        )
+    );
+    matrix
+        .redact("!r:e.org", As::Bot, "8", "$r/2")
+        .expect("redact");
+    let got = server.last();
+    assert_eq!(
+        (
+            got.method.as_str(),
+            got.path.as_str(),
+            serde_json::from_slice::<serde_json::Value>(&got.body).expect("JSON")
+        ),
+        (
+            "PUT",
+            "/_matrix/client/v3/rooms/%21r%3Ae.org/redact/%24r%2F2/8",
+            json!({})
+        )
+    );
+}
+
+#[test]
+fn reaction_without_an_event_id_is_malformed() {
+    let server = answering(200, "application/json", b"{}");
+    let mut matrix = Http::new(&server.url, "tok");
+    let err = matrix
+        .react("!r:e.org", As::Bot, "1", "$e", "\u{1F440}")
+        .expect_err("no id");
+    assert!(matches!(err, Error::Malformed(_)), "{err:?}");
+}
+
+#[test]
+fn reaction_and_redaction_need_an_event_id() {
+    let server = answering(200, "application/json", br#"{"event_id": "$r"}"#);
+    let mut matrix = Http::new(&server.url, "tok");
+    for id in ["e", "../../account/whoami", ""] {
+        assert!(
+            matrix
+                .react("!r:e.org", As::Bot, "1", id, "\u{1F440}")
+                .is_err(),
+            "{id}"
+        );
+        assert!(matrix.redact("!r:e.org", As::Bot, "1", id).is_err(), "{id}");
+    }
+    assert!(server.requests.lock().expect("lock").is_empty());
 }
 
 #[test]

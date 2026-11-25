@@ -1,5 +1,5 @@
-//! Prompts and files from the machine for the running bot: one JSON file
-//! each in a private directory, taken in the order they came.
+//! Prompts, files and reactions from the machine for the running bot: one
+//! JSON file each in a private directory, taken in the order they came.
 
 use std::ffi::OsString;
 use std::fs;
@@ -17,6 +17,8 @@ use crate::files::{FILE_TTL, open_inside, private_dir, purge, random_name};
 const ENTRY_MAX: u64 = 1 << 20;
 /// Files taken from a queue at once; the rest wait for the next take
 const UPLOADS_TAKEN: usize = 5;
+/// Reactions taken from a queue at once; the rest wait for the next take
+const REACTIONS_TAKEN: usize = 5;
 /// Bytes of a file's name at most; the rest of a longer one is cut
 const NAME_MAX: usize = 255;
 
@@ -42,14 +44,40 @@ pub struct Upload {
     pub at: f64,
 }
 
+/// A reaction of the agent in `pane` on a message of the owner it got:
+/// `key`, else none to clear it; on the newest such message, else on the
+/// newest whose text holds the words `to`. `at` is in seconds since the
+/// epoch.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Reaction {
+    pub pane: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    pub at: f64,
+}
+
 /// Queues a prompt in `dir`, a private directory; the path of its file.
 ///
 /// # Errors
 /// When `dir` is not private or the file cannot be written.
 pub fn queue(dir: &Path, prompt: &Prompt) -> Result<PathBuf> {
+    enqueue(dir, prompt.at, prompt)
+}
+
+/// Queues a reaction in `dir`, a private directory; the path of its file.
+///
+/// # Errors
+/// When `dir` is not private or the file cannot be written.
+pub fn queue_reaction(dir: &Path, reaction: &Reaction) -> Result<PathBuf> {
+    enqueue(dir, reaction.at, reaction)
+}
+
+fn enqueue(dir: &Path, at: f64, entry: &impl Serialize) -> Result<PathBuf> {
     private_dir(dir)?;
-    let path = dir.join(format!("{}.json", stem(prompt.at)));
-    place(dir, &path, prompt).map(|()| path)
+    let path = dir.join(format!("{}.json", stem(at)));
+    place(dir, &path, entry).map(|()| path)
 }
 
 /// Queues a file in `dir`, a private directory: a copy of `source` beside
@@ -132,6 +160,22 @@ pub fn take_uploads(dir: &Path, now: f64, log: &dyn Fn(&str)) -> Result<Vec<(Upl
             upload.name.truncate(cut);
             upload.at = upload.at.min(now);
             (upload, path.with_extension("data"))
+        })
+        .collect())
+}
+
+/// The oldest `REACTIONS_TAKEN` reactions queued in `dir`, oldest first,
+/// each with its time no later than `now`, and removed before it is
+/// returned. `now` is in seconds since the epoch.
+///
+/// # Errors
+/// When `dir` is not private or cannot be read.
+pub fn take_reactions(dir: &Path, now: f64, log: &dyn Fn(&str)) -> Result<Vec<Reaction>> {
+    Ok(take_all(dir, "reaction", REACTIONS_TAKEN, log)?
+        .into_iter()
+        .map(|(mut reaction, _): (Reaction, PathBuf)| {
+            reaction.at = reaction.at.min(now);
+            reaction
         })
         .collect())
 }
@@ -374,6 +418,55 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(fs::read_dir(&uploads).expect("list").count(), 0);
+    }
+
+    #[test]
+    fn queued_reactions_are_taken_five_at_a_time() {
+        let dir = TempDir::new();
+        let queue = dir.path().join("reactions");
+        let reaction = |at: f64, key: Option<&str>| Reaction {
+            pane: "w1:p1".into(),
+            key: key.map(str::to_owned),
+            to: (at > 1004.0).then(|| "the plan".into()),
+            at,
+        };
+        for i in 0..7 {
+            let key = (i != 3).then_some("\u{1F440}");
+            queue_reaction(&queue, &reaction(1000.0 + f64::from(i), key)).expect("queue");
+        }
+        fs::write(queue.join("0000000000001-x.json"), "{").expect("write");
+        let lines = RefCell::new(Vec::new());
+        let log = |line: &str| lines.borrow_mut().push(line.to_owned());
+        let first = take_reactions(&queue, 1002.5, &log).expect("take");
+        assert_eq!(
+            first,
+            [
+                reaction(1000.0, Some("\u{1F440}")),
+                reaction(1001.0, Some("\u{1F440}")),
+                reaction(1002.0, Some("\u{1F440}")),
+                reaction(1002.5, None),
+                reaction(1002.5, Some("\u{1F440}")),
+            ]
+        );
+        assert!(
+            lines.borrow()[0].starts_with("error: reaction 0000000000001-x.json: "),
+            "{lines:?}"
+        );
+        let rest = take_reactions(&queue, 2000.0, &log).expect("take");
+        assert_eq!(
+            rest,
+            [
+                reaction(1005.0, Some("\u{1F440}")),
+                reaction(1006.0, Some("\u{1F440}"))
+            ]
+        );
+        assert_eq!(fs::read_dir(&queue).expect("list").count(), 0);
+        let none = dir.path().join("none");
+        assert!(
+            take_reactions(&none, 1000.0, &log)
+                .expect("take")
+                .is_empty()
+        );
     }
 
     #[test]

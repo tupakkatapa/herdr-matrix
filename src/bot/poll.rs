@@ -92,6 +92,7 @@ impl Bot {
         let afk = self.away();
         let began = afk && !self.was_afk;
         self.forget(&current, now)?;
+        self.release_notes(agents);
         let mut seen = current.clone();
         for a in agents {
             let pane = &a.pane_id;
@@ -134,7 +135,7 @@ impl Bot {
         let changed = prev != Some(status)
             && status.notifies()
             && (prev == Some(&Status::Working) || *status == Status::Blocked);
-        if *status != Status::Blocked && self.state.asked.shift_remove(pane).is_some() {
+        if *status != Status::Blocked && self.end_choice(pane) {
             self.save()?;
         }
         // An agent that waits when away begins still waits on the owner
@@ -415,7 +416,7 @@ impl Bot {
                 .map(|(p, _)| p.clone()),
         );
         for pane in &gone {
-            self.state.asked.shift_remove(pane);
+            self.end_choice(pane);
             self.state.pending.shift_remove(pane);
         }
         self.reported.retain(|p, _| current.contains_key(p));

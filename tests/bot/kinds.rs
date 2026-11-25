@@ -146,6 +146,7 @@ fn confine(t: &mut T) -> PathBuf {
             state: state.clone(),
             uploads: t.uploads().join("nora"),
             files: t.files().join("agents/nora"),
+            reactions: None,
         }),
         ..AgentSettings::default()
     }];

@@ -29,7 +29,7 @@ pub const HELP: &str = concat!(
      write your own answer. When it waits on another choice, answer with one \
      key: ",
     key_hint!(),
-    ". A \u{1F44D} on the message that shows the choice picks the first option.\n\n\
+    ". A tap on a number under the choice picks that option; a \u{1F44D} picks the first.\n\n\
      After !away, every agent that stops or asks posts here under its \
      name, until !here. Reply to such a message to answer that agent without \
      switching. A command acts on the agent of the message you reply to, \
@@ -245,10 +245,51 @@ pub fn helps(place: Place) -> String {
         .join("\n")
 }
 
-/// The key a reaction stands for: a thumbs-up, the first option.
+/// Characters of a reaction key at most
+pub const KEY_MAX: usize = 32;
+
+/// True for a character that turns the direction of the text around it:
+/// an embedding, override or isolate.
+#[must_use]
+pub fn direction_control(c: char) -> bool {
+    matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// True for a reaction key that is an emoji, not text: at most `KEY_MAX`
+/// characters, no control character, no direction control, no whitespace,
+/// no letter of any script, and at least one character beyond ASCII.
+#[must_use]
+pub fn emoji(key: &str) -> bool {
+    key.chars().count() <= KEY_MAX
+        && !key.is_ascii()
+        && !key.chars().any(|c| {
+            c.is_control() || direction_control(c) || c.is_whitespace() || c.is_alphabetic()
+        })
+}
+
+/// The reaction that stands for the number `n`, 1 to 9: its keycap.
+#[must_use]
+pub fn keycap(n: usize) -> String {
+    format!("{n}\u{fe0f}\u{20e3}")
+}
+
+/// The number a keycap reaction stands for, with or without U+FE0F.
+#[must_use]
+pub fn number(key: &str) -> Option<&'static str> {
+    let digit = key.strip_suffix('\u{20e3}')?;
+    let digit = digit.strip_suffix('\u{fe0f}').unwrap_or(digit);
+    KEYS[..9].iter().find(|k| **k == digit).copied()
+}
+
+/// The key a reaction stands for: a keycap its number, a thumbs-up of any
+/// skin tone the first option.
 #[must_use]
 pub fn reaction(key: &str) -> Option<&'static str> {
-    (key.replace('\u{fe0f}', "") == THUMBS_UP).then_some("1")
+    let bare: String = key
+        .chars()
+        .filter(|c| *c != '\u{fe0f}' && !('\u{1F3FB}'..='\u{1F3FF}').contains(c))
+        .collect();
+    (bare == THUMBS_UP).then_some("1").or_else(|| number(key))
 }
 
 fn spoken_key(word: &str) -> Option<&'static str> {
@@ -354,6 +395,69 @@ mod tests {
             ("...", None),
         ] {
             assert_eq!(typed_key(typed), key, "{typed}");
+        }
+    }
+
+    #[test]
+    fn emoji_is_not_text() {
+        for key in [
+            "\u{1F440}",
+            "\u{2705}",
+            "\u{2764}\u{fe0f}",
+            "1\u{fe0f}\u{20e3}",
+            "\u{1F1EB}\u{1F1EE}",
+            "\u{1F468}\u{200d}\u{1F469}\u{200d}\u{1F467}",
+            "\u{1F44D}\u{1F3FD}",
+        ] {
+            assert!(emoji(key), "{key}");
+        }
+        for key in [
+            "",
+            "LGTM",
+            "+1",
+            "\u{1F440}x",
+            "\u{1F440} ",
+            "\u{1F440}\u{a0}",
+            "\u{1b}\u{1F440}",
+            "\u{1F440}\n",
+            &"\u{1F440}".repeat(33),
+            "\u{434}\u{430}",
+            "\u{597d}\u{7684}",
+            "\u{e9}",
+            "\u{202e}\u{1F440}",
+            "\u{2066}\u{1F440}",
+        ] {
+            assert!(!emoji(key), "{key:?}");
+        }
+        assert!(emoji(&"\u{1F440}".repeat(32)));
+    }
+
+    #[test]
+    fn thumbs_up_of_any_skin_tone_picks() {
+        for tone in '\u{1F3FB}'..='\u{1F3FF}' {
+            assert_eq!(reaction(&format!("{THUMBS_UP}{tone}")), Some("1"));
+        }
+        assert_eq!(reaction("\u{1F44D}\u{fe0f}"), Some("1"));
+        assert_eq!(reaction("\u{1F44E}\u{1F3FD}"), None);
+        assert_eq!(reaction("\u{1F3FD}"), None);
+    }
+
+    #[test]
+    fn keycap_picks_its_number() {
+        for n in 1..=9 {
+            assert_eq!(reaction(&keycap(n)), Some(KEYS[n - 1]));
+            assert_eq!(reaction(&format!("{n}\u{20e3}")), Some(KEYS[n - 1]));
+        }
+        for key in [
+            "0\u{fe0f}\u{20e3}",
+            "#\u{fe0f}\u{20e3}",
+            "2",
+            "2\u{fe0f}",
+            "\u{20e3}",
+            "22\u{20e3}",
+            "2\u{fe0f}\u{fe0f}\u{20e3}",
+        ] {
+            assert_eq!(reaction(key), None, "{key:?}");
         }
     }
 
