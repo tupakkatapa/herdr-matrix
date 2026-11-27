@@ -91,6 +91,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The last message of a turn comes also when herdr still reports the agent as waiting right after your answer to a choice. Before, the bot showed the choice again at once and dropped the turn, so its last message never came. A choice that stays after an answer shows again after 2 s.
 - The bot takes nothing from the queues of `herdr-matrix prompt` and `send` while herdr cannot list the agents.
 - A prompt that herdr fails to take goes back to the queue, and the bot drops it after 10 minutes.
 - A file that the homeserver fails to take (no connection, or a 5xx answer) is tried 3 times, one minute apart, within 10 minutes. Then one `Could not send <name>: …` notice says why.

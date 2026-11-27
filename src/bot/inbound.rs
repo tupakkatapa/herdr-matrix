@@ -661,6 +661,7 @@ impl Bot {
         }
         self.log(&format!("{pane} reaction {key}"));
         self.end_choice(&pane);
+        self.answered.insert(pane.clone(), self.now());
         self.owner_reacted(
             id,
             OwnerReaction {
@@ -2248,6 +2249,9 @@ impl Bot {
         // it as shown, a reaction on its message no longer does
         let walked = self.state.asked.get(pane).map(|asked| asked.shown.clone());
         self.end_choice(pane);
+        if a.status == Status::Blocked {
+            self.answered.insert(pane.to_owned(), self.now());
+        }
         if matches!(kind, Delivery::Key | Delivery::Answer) {
             self.answers.extend(events.iter().map(|(id, _)| id.clone()));
             while self.answers.len() > SENT_MAX {

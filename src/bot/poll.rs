@@ -6,6 +6,8 @@ use std::fmt::Write as _;
 
 use indexmap::IndexMap;
 
+use std::time::Duration;
+
 use super::contacts::Why;
 use super::{Bot, FOLLOW_UP, HOLD, PENDING_TTL, Post, To, due, silent};
 use crate::Result;
@@ -19,6 +21,9 @@ const GONE_AFTER: std::time::Duration = std::time::Duration::from_mins(1);
 /// Characters of an answer that went out quietly that go out again, to
 /// notify; a longer one is pointed to
 const AGAIN_MAX: usize = 500;
+/// How long after an answer to a choice an agent that still waits is taken
+/// to wait on that same choice
+const ANSWERED: Duration = Duration::from_secs(2);
 
 /// Where a poll stands: away is on, and it began with this poll.
 #[derive(Clone, Copy)]
@@ -155,6 +160,7 @@ impl Bot {
         } else if *status == Status::Blocked
             && prev == Some(&Status::Blocked)
             && self.state.asked.contains_key(pane)
+            && !self.answered_now(pane)
         {
             let turn = self.turn(a);
             let shown = self.shown(a, &turn)?;
@@ -163,6 +169,15 @@ impl Bot {
             }
         }
         Ok(())
+    }
+
+    /// True for a moment after the owner's answer to a choice went to the
+    /// agent in `pane`: herdr may not have seen the answer yet.
+    fn answered_now(&self, pane: &str) -> bool {
+        let now = self.now();
+        self.answered
+            .get(pane)
+            .is_some_and(|at| !due(now, *at, ANSWERED))
     }
 
     /// Forgets the panes the bot started that are missing from the list for
@@ -473,6 +488,10 @@ impl Bot {
                 return Ok(false);
             }
             Status::Blocked => {
+                // Right after an answer, herdr may not have seen it yet
+                if self.answered_now(pane) {
+                    return Ok(false);
+                }
                 self.flush(a, agents, chat)?;
                 self.ask(a, &turn, Post::new(agents, chat).no_hint())?;
                 self.done(pane)?;

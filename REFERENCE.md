@@ -81,7 +81,7 @@ home.file.".pi/agent/AGENTS.md".source = pkgs.concatText "AGENTS.md" [ ./AGENTS.
 
 [How it works](README.md#how-it-works) says how a question or a permission prompt comes to the chat.
 
-- A question with several parts, or with options to tick, takes one key at a time (`up`, `down`, `space`, `enter`); `!screen` shows where you are.
+- A question with several parts, or with options to tick, takes one key at a time (`up`, `down`, `space`, `enter`); `!screen` shows where you are. When the agent still waits 2 s after a key or an answer, the bot shows the choice again.
 - The message that shows a choice mentions you, so your client marks it. No other message of the bot mentions you.
 - A choice with a numbered list gets the reactions 1️⃣ to 9️⃣, one for each option, 9 at most. They come from the sender of the message: the bot in the main chat, the agent's contact in its own chat. A question with several parts, or with options to tick, and a choice with no numbered list get none.
 - Tap a number to pick that option. A number that the choice has no option for makes the bot say quietly `That choice has no option <n>.`

@@ -368,6 +368,9 @@ pub struct Bot {
     /// The owner's events in this run that were a key or an answer to a
     /// choice, oldest first
     answers: IndexSet<String>,
+    /// When the owner's answer to a choice went to an agent, by pane: herdr
+    /// may still report the agent as waiting on that choice for a moment
+    answered: HashMap<String, f64>,
     /// Reactions of the agents the homeserver failed to take
     failed_reactions: Vec<inbound::Put>,
     /// Replaced reactions of the agents the homeserver failed to redact
@@ -424,6 +427,7 @@ impl Bot {
             numbers: IndexMap::new(),
             parts: HashMap::new(),
             answers: IndexSet::new(),
+            answered: HashMap::new(),
             failed_reactions: Vec::new(),
             failed_redactions: Vec::new(),
             reacted_by_owner: IndexMap::new(),

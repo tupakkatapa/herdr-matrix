@@ -864,6 +864,9 @@ fn keys_walk_a_question_of_several_parts() {
         ]
     );
     t.poll();
+    assert_eq!(t.matrix.last_id(), shown);
+    t.advance(2.0);
+    t.poll();
     assert!(t.last_msg().contains("Several answers are needed"));
     assert_ne!(t.matrix.last_id(), shown);
     t.tell("enter");
@@ -958,4 +961,53 @@ fn each_number_is_a_new_transaction() {
     assert_eq!((paths.len(), distinct.len()), (6, 6));
     assert_eq!(put(&t).len(), 6);
     assert_eq!(numbers_on(&t, &second), by_bot(&t, &[1, 2, 3]));
+}
+
+#[test]
+fn last_message_after_an_answer_is_posted_when_herdr_is_late() {
+    for tap in [true, false] {
+        for answered in [true, false] {
+            let mut t = T::new();
+            let id = asked(&mut t, fruit());
+            if tap {
+                t.react(&id, &cap(1));
+            } else {
+                t.tell("1");
+            }
+            let before = t.new_msgs().len();
+            if answered {
+                t.said("wA:p1", &[("u1", "old answer")], None);
+            }
+            t.poll();
+            assert_eq!(t.new_msgs().len(), before, "tap {tap}, answered {answered}");
+            t.said(
+                "wA:p1",
+                &[("u1", "old answer"), ("u2", "Apple it is.")],
+                None,
+            );
+            t.set("wA:p1", "working");
+            t.poll();
+            t.set("wA:p1", "idle");
+            t.poll();
+            t.poll();
+            assert_eq!(
+                t.new_msgs()[before..],
+                ["Apple it is."],
+                "tap {tap}, answered {answered}"
+            );
+        }
+    }
+}
+
+#[test]
+fn choice_that_stays_after_an_answer_shows_again() {
+    let mut t = T::new();
+    let id = asked(&mut t, fruit());
+    t.react(&id, &cap(1));
+    t.poll();
+    assert_eq!(t.matrix.last_id(), id);
+    t.advance(2.0);
+    t.poll();
+    assert_ne!(t.matrix.last_id(), id);
+    assert!(t.last_msg().contains("Pick a fruit?"));
 }
