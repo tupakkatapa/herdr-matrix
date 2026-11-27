@@ -796,7 +796,13 @@ fn help_lists_the_commands_of_the_main_chat() {
     for (i, action) in actions.iter().enumerate() {
         assert!(!actions[i + 1..].contains(action), "{action:?} twice");
     }
-    assert!(help.ends_with("else on the attached one."), "{help}");
+    assert!(
+        help.ends_with(
+            "else on the attached one.\n\n\
+             An edit, a deletion or a reaction of yours on a message reaches its agent."
+        ),
+        "{help}"
+    );
     let html = t.matrix.sent_key("formatted_body", None);
     assert!(!html.last().expect("one").contains("<pre>"));
 }
@@ -1806,7 +1812,10 @@ fn chat_texts_name_the_agent_and_what_to_do() {
     let choice = t.matrix.last_id();
     t.herdr.remove("wB:p1");
     t.react(&choice, "\u{1F44D}");
-    assert_eq!(t.last_msg(), "That agent no longer waits on that choice.");
+    assert_eq!(
+        t.last_msg(),
+        "That choice is no longer open. Nothing was sent."
+    );
 }
 
 #[test]

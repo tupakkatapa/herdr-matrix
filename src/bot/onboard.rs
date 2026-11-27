@@ -29,6 +29,7 @@ impl Bot {
             self.state.delivered_rooms.clear();
             self.state.reactions.clear();
             self.state.choices.clear();
+            self.state.earlier.clear();
             self.state.left.clear();
             self.state.owner = Some(self.deps.owner.clone());
             self.state.control = None;

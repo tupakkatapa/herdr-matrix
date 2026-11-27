@@ -12,6 +12,7 @@ rustPlatform.buildRustPackage {
     "^Cargo.toml$"
     "^Cargo.lock$"
     "^guide.md$"
+    "^REFERENCE.md$"
     "^src.*$"
     "^tests.*$"
   ];

@@ -697,6 +697,7 @@ fn help_is_printed_on_stdout() {
 }
 
 const GUIDE: &str = include_str!("../guide.md");
+const REFERENCE: &str = include_str!("../REFERENCE.md");
 
 #[test]
 fn guide_is_printed_without_settings() {
@@ -739,4 +740,22 @@ fn bare_start_without_settings_prints_the_usage() {
             "herdr-matrix: HERDR_MATRIX_HOMESERVER is not set\n"
         )
     );
+}
+
+#[test]
+fn reference_shows_the_usage() {
+    let _serial = serial();
+    let (_, usage, _) = run(&["help"], &[], "");
+    let usage: Vec<&str> = usage
+        .strip_prefix("usage: ")
+        .expect("the usage")
+        .lines()
+        .map(|line| line.strip_prefix("       ").unwrap_or(line))
+        .collect();
+    let block = REFERENCE
+        .split_once("## Command line\n\n```text\n")
+        .and_then(|(_, rest)| rest.split_once("\n```"))
+        .map(|(block, _)| block)
+        .expect("the block of the usage");
+    assert_eq!(block.lines().collect::<Vec<_>>(), usage);
 }

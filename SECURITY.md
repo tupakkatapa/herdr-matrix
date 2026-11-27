@@ -131,3 +131,5 @@ The agent in the sandbox starts with a state directory of its own that holds onl
 - The sandbox runs as your user. The namespaces are the boundary: no other mount, process or IPC view.
 - herdr takes a pane's directory from what the pane's terminal reports. A confined agent can report the folder of another agent: its chat user then takes that agent's name and picture, and a prompt for that folder is dropped or reaches the wrong agent. It gains no file, socket or chat. For this reason the bot binds an own chat without your command only to a pane it started.
 - What a confined agent writes in its folder is untrusted: do not run its Git hooks or scripts, and tell agents that read the folder so.
+- The bot knows an agent by herdr's pane id. An agent that starts in the pane id of an earlier agent, as after a restart of herdr, gets the replies, quotes, corrections and notes that belong to messages of the earlier one. It can react to your messages to the earlier one.
+- A confined pi agent can drop its guide: it can write an instruction file of its own in its state directory, and the next start leaves the guide out.

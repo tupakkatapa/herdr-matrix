@@ -13,7 +13,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -68,7 +68,7 @@ pub type Answer = Box<dyn Fn(&Agent) -> Option<Turn>>;
 
 /// How the own chat of the agent working in `cwd` looks; each unset part
 /// is as for any agent.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct AgentSettings {
     pub cwd: String,
@@ -83,21 +83,6 @@ pub struct AgentSettings {
     pub chat: bool,
     /// Started once when the bot comes up and it does not run
     pub autostart: bool,
-}
-
-impl Default for AgentSettings {
-    fn default() -> Self {
-        Self {
-            cwd: String::new(),
-            kind: Kind::default(),
-            name: None,
-            prefix: None,
-            avatar: None,
-            sandbox: None,
-            chat: true,
-            autostart: false,
-        }
-    }
 }
 
 /// The places of a confined agent, which `herdr-matrix-agent-<id>` binds
@@ -331,6 +316,10 @@ pub struct Bot {
     /// The prompts from the machine that went back to the queue in the
     /// last take, as their agent was busy
     waiting_prompts: Vec<crate::inbox::Prompt>,
+    /// When the prompts from the machine were last taken
+    prompts_taken: Option<f64>,
+    /// The prompts from the machine that could not go back to the queue
+    unqueued: Vec<crate::inbox::Prompt>,
     /// The agents herdr listed last
     listed: Vec<Agent>,
     /// Steps that failed, by what the journal calls them
@@ -373,6 +362,12 @@ pub struct Bot {
     encrypted_said: BTreeMap<String, f64>,
     /// The number reactions of the open choices, by choice message
     numbers: IndexMap<String, choice::Numbers>,
+    /// The messages before the last of each open choice shown in several,
+    /// by pane
+    parts: HashMap<String, Vec<String>>,
+    /// The owner's events in this run that were a key or an answer to a
+    /// choice, oldest first
+    answers: IndexSet<String>,
     /// Reactions of the agents the homeserver failed to take
     failed_reactions: Vec<inbound::Put>,
     /// Replaced reactions of the agents the homeserver failed to redact
@@ -380,9 +375,9 @@ pub struct Bot {
     /// The owner's reactions that reached an agent in this run, oldest
     /// first: event id → what it did
     reacted_by_owner: IndexMap<String, inbound::OwnerReaction>,
-    /// When the owner's newest event the bot handled in this run came, by
+    /// The owner's events the bot handled in this run, oldest first, by
     /// room
-    newest: HashMap<String, f64>,
+    handled: HashMap<String, IndexSet<String>>,
 }
 
 impl Bot {
@@ -406,6 +401,8 @@ impl Bot {
             held_files: Vec::new(),
             held_notes: Vec::new(),
             waiting_prompts: Vec::new(),
+            prompts_taken: None,
+            unqueued: Vec::new(),
             listed: Vec::new(),
             retries: IndexMap::new(),
             nicked: None,
@@ -425,10 +422,12 @@ impl Bot {
             words: IndexMap::new(),
             encrypted_said: BTreeMap::new(),
             numbers: IndexMap::new(),
+            parts: HashMap::new(),
+            answers: IndexSet::new(),
             failed_reactions: Vec::new(),
             failed_redactions: Vec::new(),
             reacted_by_owner: IndexMap::new(),
-            newest: HashMap::new(),
+            handled: HashMap::new(),
             state,
         }
     }
@@ -675,15 +674,10 @@ impl Bot {
         max: Duration,
         step: impl FnOnce(&mut Self) -> Result<()>,
     ) -> bool {
-        let now = self.now();
-        if let Some(r) = self.retries.get(label) {
-            let wait = RETRY_FIRST
-                .saturating_mul(1 << r.failures.saturating_sub(1).min(20))
-                .min(max);
-            if !due(now, r.at, wait) {
-                return false;
-            }
+        if self.waits(label, max) {
+            return false;
         }
+        let now = self.now();
         let err = match step(self) {
             Ok(()) => {
                 if self.retries.shift_remove(label).is_some() {
@@ -702,6 +696,16 @@ impl Bot {
             self.log(&format!("error: {label}: {err}"));
         }
         false
+    }
+
+    /// True while the step `label` waits after it failed, as `retry` waits.
+    fn waits(&self, label: &str, max: Duration) -> bool {
+        self.retries.get(label).is_some_and(|r| {
+            let wait = RETRY_FIRST
+                .saturating_mul(1 << r.failures.saturating_sub(1).min(20))
+                .min(max);
+            !due(self.now(), r.at, wait)
+        })
     }
 
     /// Removes the files from the chat older than `FILE_TTL`, the confined

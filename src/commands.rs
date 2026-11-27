@@ -33,7 +33,8 @@ pub const HELP: &str = concat!(
      After !away, every agent that stops or asks posts here under its \
      name, until !here. Reply to such a message to answer that agent without \
      switching. A command acts on the agent of the message you reply to, \
-     else on the attached one."
+     else on the attached one.\n\n\
+     An edit, a deletion or a reaction of yours on a message reaches its agent."
 );
 
 /// The help of an agent's own chat, after its name.
@@ -372,6 +373,13 @@ mod tests {
     }
 
     #[test]
+    fn help_says_that_edits_and_reactions_reach_the_agent() {
+        assert!(HELP.ends_with(
+            "\n\nAn edit, a deletion or a reaction of yours on a message reaches its agent."
+        ));
+    }
+
+    #[test]
     fn spoken_new_and_attach_take_one_word() {
         assert_eq!(spoken("New tests, please."), "New tests, please.");
         assert_eq!(spoken("Attach the parser one."), "Attach the parser one.");
@@ -450,6 +458,8 @@ mod tests {
         }
         for key in [
             "0\u{fe0f}\u{20e3}",
+            "0\u{20e3}",
+            "y\u{20e3}",
             "#\u{fe0f}\u{20e3}",
             "2",
             "2\u{fe0f}",

@@ -174,8 +174,14 @@ fn gap_of_more_pages_than_read_is_said_in_its_chat() {
 #[test]
 fn sync_that_is_not_limited_reads_no_gap() {
     let mut t = idle();
-    t.tell("hello");
-    assert_eq!(t.prompts(), ["hello"]);
+    let evs = texts(&t, 1);
+    let room = t.room.clone();
+    t.queue(
+        json!({"next_batch": "n6", "rooms": {"join": {room: {"timeline":
+        {"events": evs, "limited": false, "prev_batch": "p0"}}}}}),
+    );
+    t.sync();
+    assert_eq!(t.prompts(), ["m0"]);
     assert!(reads(&t).is_empty(), "{:?}", reads(&t));
 }
 
@@ -229,4 +235,60 @@ fn gap_of_a_batch_that_failed_to_save_comes_again_whole() {
     std::fs::remove_dir(&tmp).expect("rmdir");
     burst(&mut t, None, &evs, 3, 100);
     assert_eq!(t.prompts(), words(0, 12));
+}
+
+#[test]
+fn empty_page_that_has_an_end_is_read_past() {
+    let mut t = idle();
+    let evs = texts(&t, 12);
+    let older: Vec<Value> = evs[..9].iter().rev().cloned().collect();
+    t.matrix
+        .0
+        .borrow_mut()
+        .pages
+        .extend([json!({"chunk": [], "end": "p1"}), json!({"chunk": older})]);
+    limited(&mut t, None, &evs[9..]);
+    assert_eq!(t.prompts(), words(0, 12));
+    assert_eq!(reads(&t).len(), 2);
+    assert!(!t.main().contains(&LOST.to_owned()), "{:?}", t.main());
+}
+
+#[test]
+fn late_event_of_the_owner_in_a_gap_is_not_taken_as_handled() {
+    let mut t = idle();
+    let mut seen = text_ev("$seen", "seen", &json!({}));
+    seen["origin_server_ts"] = json!(t.ts());
+    t.event_in(None, seen.clone());
+    t.advance(2.0);
+    let mut late = text_ev("$late", "late", &json!({}));
+    late["sender"] = json!(OWNER);
+    late["origin_server_ts"] = json!(t.ts() - 3000);
+    seen["sender"] = json!(OWNER);
+    let evs = texts(&t, 2);
+    let page = json!({"chunk": [late, seen], "end": "p1"});
+    t.matrix.0.borrow_mut().pages.push(page);
+    limited(&mut t, None, &evs);
+    assert_eq!(t.prompts(), ["seen", "late", "m0", "m1"]);
+    assert_eq!(reads(&t).len(), 1);
+}
+
+#[test]
+fn gap_of_a_chat_the_bot_left_is_not_said() {
+    let mut t = idle();
+    t.matrix.0.borrow_mut().refuse.push("/messages".into());
+    let room = t.room.clone();
+    let stranger = json!({"type": "m.room.member", "sender": "@x:evil", "state_key": "@x:evil",
+        "content": {"membership": "join"}, "origin_server_ts": t.ts()});
+    t.queue(
+        json!({"next_batch": "n6", "rooms": {"join": {room: {"timeline":
+        {"events": [stranger], "limited": true, "prev_batch": "p0"}}}}}),
+    );
+    t.sync();
+    assert!(t.bot.state().control.is_none());
+    assert!(!t.matrix.sent().contains(&LOST.to_owned()));
+    assert!(
+        !t.log_lines().iter().any(|l| l.starts_with("error: notice")),
+        "{:?}",
+        t.log_lines()
+    );
 }

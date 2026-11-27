@@ -80,8 +80,7 @@ fn reply_routing_survives_a_restart() {
 #[test]
 fn reaction_survives_a_restart() {
     let mut t = T::new();
-    t.working_then("blocked", "wA:p1");
-    let choice = t.matrix.last_id();
+    let choice = t.permission("wA:p1");
     t.bot = t.make();
     t.react(&choice, "\u{1F44D}");
     assert_eq!(
@@ -157,6 +156,7 @@ fn state_file_with_every_key_round_trips() {
         "spawned": {"wG:p1": {"user": "@herdr_a:example.org", "room": "!u:example.org", "since": "46240",
                                "agent": "/w/g"}},
         "avatars": {"c81e": "mxc://example.org/pic"},
+        "version": 1, "earlier": ["$e0"],
         "rooms": {}, "target": {"!m:example.org": "wF:p1"}
     });
     fs::write(t.state_path(), file.to_string()).expect("write");

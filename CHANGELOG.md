@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Tap answers: a choice with a numbered list gets the reactions 1️⃣ to 9️⃣ from the sender of its message. A tap on one picks that option. The bot removes the numbers when the choice ends.
+- Tap answers: a choice with a numbered list gets the reactions 1️⃣ to 9️⃣ from the sender of its message. A tap on one picks that option. The bot removes the numbers when the choice ends, also after a key or an answer from the chat; a tap after it says `That choice is no longer open. Nothing was sent.` For a choice in several messages, a reaction on an earlier message counts as on the last.
 - The message that shows a choice mentions the owner (`m.mentions`), so the client marks it.
 - Silent turns: a turn whose last message is `NOOP` posts nothing, also as an away notice.
 - The agent guide, `guide.md`: how the chat works, written to the agent. `herdr-matrix guide` prints it, and the read-only option `guide` is its path in the package. The option `agents.<id>.sandbox.guide`, on by default, binds it read-only as the instructions of a confined agent: `CLAUDE.md` for Claude Code, `AGENTS.md` for pi, unless `sandbox.files` or the state directory holds an instruction file of the agent's kind.
@@ -26,19 +26,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The option `tokenFile`: the file with the appservice token, passed to the bot as a systemd credential. Set it or `environmentFile`, not both.
 - The option `workspace`: the folder whose folders `!new` lists and starts agents in. The default is `~/Workspace`.
 - The option `ownChat.avatar`: the picture of the user of an agent's own chat.
-- The option `agents.<id>.chat`: the bot opens the agent's own chat when it starts the agent (`!new`, `autostart`). After `!leave`, the chat stays closed until `!dm`.
+- The option `agents.<id>.chat`: the bot opens the agent's own chat when it starts the agent (`!new`, `autostart`). After `!leave`, the chat stays closed until `!chat`.
 - The option `agents.<id>.autostart`: the bot starts the agent once when it comes up and the agent is not running, as `!new` does.
 - Evaluation checks with a message that names the option and the fix: herdr's module missing or disabled, `homeserver`, `owner`, `tokenFile` and `environmentFile`, `cwd`, unit names, and the settings of a confined agent (`sandbox.files` keys, `allow.ports`, `allow.chats`). Two agents with one `cwd`, and a confined agent with no network and no `allow.ports`, give a warning.
 - `!new` and a start through `autostart` follow the pane until the agent is ready. The bot says `<name> is ready.` quietly when the agent is idle, after its first choice if it starts on one, and says when the pane stops while it starts.
 - With no agent attached, the bot keeps what you send, files and texts together as one bundle, for 2 minutes after the last item. It lists the agents once, answers later items quietly with `Kept with the rest; !attach an agent and I send it.`, and sends the bundle after `!attach` or when a `!new` agent is ready. When an agent started with `!new` still waits on a choice after the 2 minutes, the bot says `**<name>** still waits on a choice; your message was not sent.`
 - Away is shown: the name of the main chat ends in `· away`, and `!agents` starts with `Agents (away is on):`.
-- `!agents` numbers the agents, and `!attach`, `!dm` and `!leave` take the number from the last list. A number that is not in it answers `No agent 2 in the last list.` and shows the list. A reply to a message of an agent names it for these commands.
+- `!agents` numbers the agents, and `!attach`, `!chat` and `!leave` take the number from the last list. A number that is not in it answers `No agent 2 in the last list.` and shows the list. A reply to a message of an agent names it for these commands.
 - The bot says when the attached agent ends, and detaches. A message to it meanwhile is not sent, and the bot says so.
 - A turn that ends without text says `Done.`, except a turn that came from `herdr-matrix prompt`, which posts nothing. A long last answer that already went out as progress is pointed to, not posted twice.
 - A choice on the screen takes typed `yes`, `no`, `one` to `nine`, `enter` and `cancel` as keys; capitals, spaces and a closing punctuation mark do not matter.
 - An unknown command gets the nearest command as a hint. Slips such as `!stop.`, `! stop` and `!Stop` work.
 - `!help`, the first message of the main chat and the first message of an own chat list the commands that work there.
-- `herdr-matrix help` and `herdr-matrix --help` print the usage with a line on each command. After `send` and `prompt`, only `-h` and `--help` print it; `herdr-matrix send help` posts a file named `help`. `chats --help` prints the usage of `chats`.
+- `herdr-matrix help` and `herdr-matrix --help` print the usage with a line on each command. After `send`, `prompt`, `react` and `guide`, only `-h` and `--help` print it; `herdr-matrix send help` posts a file named `help`. `chats --help` prints the usage of `chats`.
 - A reply carries the start of the message it replies to, 5 lines and 500 characters at most, quoted as data, when the agent has that message: a message of that agent, or one of the owner's that it got. Control characters are left out. A command, a slash command, a key, an answer to a choice and a file go without it.
 - Deletions: the bot drops a deleted message that it still holds, a kept message or a file that waits for more, and says so. The agent that got the message is told; after a restart, without the text.
 - The state keeps which agent got each of the owner's last 200 messages (`delivered`), so that a correction or a deletion reaches only that agent, also after a restart.
@@ -46,7 +46,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `herdr-matrix react <emoji> [--to <words>]` and `herdr-matrix react --clear`: in an agent's pane, put an emoji on the owner's newest message that the agent got, or on the newest whose text holds the words, or remove it. A new emoji replaces the agent's old one. The reaction shows from the agent's contact in its own chat, else from the bot. Text such as `LGTM` is refused with exit code 1.
 - The option `agents.<id>.sandbox.allow.react`, on by default: a confined agent reacts through its own queue, `$XDG_CACHE_HOME/herdr-matrix/reactions/<id>`, which names the agent.
 - The owner's removal of a reaction reaches the agent that got the note. Removing a 👍 that picked an option says that the choice stays answered.
-- The state keeps the room of each delivered message (`delivered_rooms`), the agents' reactions (`reactions`) and the messages that showed a choice (`choices`). A state file of an older version loads, and an older version reads the new file.
+- The state keeps the room of each delivered message (`delivered_rooms`), the agents' reactions (`reactions`), the messages that showed a choice (`choices`), and its `version`. A state file of an older version loads, and an older version reads the new file. The messages that a file without `version` holds in `sent` go to `earlier`: a reaction on one gets no note, and a 👍 there picks the first numbered option of an open choice, as in version 0.1.0.
+- An edit of a key or an answer to a choice says quietly `That answer to a choice is sent. The edit does not change it.` and sends no correction.
+- `!help` says that an edit, a deletion or a reaction of yours on a message reaches its agent.
+- A queue of `herdr-matrix prompt`, `send` or `react` with more than 1000 entries is emptied, and the journal says `queue <dir> emptied: more than 1000 entries`.
 - The journal shows when the bot starts (contacts, attached agent, away), why an own chat ended (`chat ended: <reason>`), when it moved to a new pane (`chat moved to`) and when a failed step works again (`ok again`).
 
 ### Changed
@@ -58,25 +61,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** spoken `new` and `attach` take one word at most, as in "new beta"; "new tests, please" is a prompt. `auto` is not a spoken command.
 - **Breaking:** an agent's own chat ends when another user joins it or is invited, as the main chat does.
 - **Breaking:** evaluation fails for a relative `cwd`, a confined `cwd` with a `.` or `..` part, an `owner` that is not `@local:server`, and a `homeserver` that is not `https://` (or `http://` to the same machine).
+- **Breaking:** `herdr-matrix prompt` for an agent that works or waits on a choice waits in the queue, and goes when the agent is idle and the answer to a prompt from the chat is posted, up to 10 minutes after it was queued. Prompts with the same text for one agent that wait together go as one. Migration: a prompt can come late, within 10 minutes; a timer that sends the same prompt often gets one turn for them.
+- **Breaking:** a reaction of the owner on a message of an agent goes to that agent as a note, marked as feedback, and an edit as a correction. Each starts a turn of the agent. A 👍 is a note too, except on a choice. Before, the bot ignored both. Migration: react or edit only when the agent should see it. The agent guide tells an agent to answer `NOOP` when a note asks for nothing.
+- **Breaking:** `agents.<id>.sandbox.guide`, on by default, binds the agent guide read-only as the instruction file of a confined agent. Migration: an existing confined agent gets a read-only `CLAUDE.md` or `AGENTS.md`, and Claude Code cannot write its user memory there. Set `sandbox.guide = false`, or keep an instruction file of your own and import the guide in it.
+- **Breaking:** a 👍 answers only a choice with numbered options, and picks the first. On another choice, the bot says `That choice has no numbered options. Answer with one key: …` and sends nothing. Migration: answer such a choice with a key.
 - **Breaking:** `agents.<id>.chat` is `true` by default. An agent with settings in `agents` gets its own chat when the bot starts it (`!new`, `autostart`), and a turn started there posts there. Migration: set `chat = false` to reach the agent through the main chat only.
 - `!help` names the command for an agent's own chat `!chat`. `!dm` and `!spawn` still work.
 - The documents are split: `README.md` is a short guide, `REFERENCE.md` holds the detailed rules, and `SECURITY.md` holds the trust model, the chat gate and the confined agents.
 - The line under a choice with numbered options reads `Tap a number, or write your answer.` Another reaction on an open choice makes the bot say `Only a number or a 👍 answers a choice by reaction.`
+- In a settings file of `HERDR_MATRIX_AGENTS`, an agent without `chat` gets no own chat. The module always writes `chat`.
 - The name of the main chat shows the agent that `!attach` or `!new` attached, as `herdr → repo`, then `· away` while away is on. With no agent attached, it is `herdr` alone, also when only one agent runs. It follows the agent when herdr renames it. Before, the separator was `·`, and a rename did not show.
 - The old names `spawnAvatar`, `spawnPrefix` and `agents.<id>.name` still work, with a warning. They are `ownChat.avatar`, `ownChat.prefix` and `agents.<id>.displayName`.
 - The last message of a turn arrives within about 1 s after herdr reports the agent idle; before, up to 6 s. While a turn is under way, the bot polls herdr every 0.5 s.
 - The plain text of a message, which notifications show, has no Markdown marks.
-- A reaction on a message of an agent goes to that agent as a note, marked as feedback. A 👍 is a note too, except on a choice. Before, a reaction did nothing.
-- A reaction on a choice that ended says `That choice is over. Send your answer as a message.` Before, a 👍 did nothing. A 👍 of any skin tone picks the first option of an open choice. Another reaction on an open choice says `Only a 👍 answers a choice by reaction.`
+- A reaction on a choice that ended, or on a choice of an agent that no longer waits, says quietly `That choice is no longer open. Nothing was sent.` Before, a 👍 did nothing. A 👍 of any skin tone picks the first numbered option of an open choice.
 - A reaction for an agent that is not running says so quietly. Before, the bot was silent.
-- A correction, a reaction note and the note of a removed reaction for an agent that waits on a choice go to it when it no longer waits, in the order they came. The bot says so quietly. A deletion note waits too, silently. A held note is dropped after 10 minutes, and a held reaction note when you remove the reaction; for a correction, the bot says `<name> did not take your correction.` Held notes do not survive a restart.
-- `herdr-matrix prompt` for an agent that works or waits on a choice waits in the queue, and goes when the agent is idle, up to 10 minutes after it was queued. Prompts with the same text for one agent that wait together go as one.
-- An edit changes what the agent gets. Before, the bot ignored edits. A kept message changes before the bot sends it; the agent that got the message gets a correction, and no other agent. When the message reached no agent, or that agent is not running, the bot sends nothing and says so. An edited command does not run.
+- A correction, a reaction note and the note of a removed reaction for an agent that waits on a choice go to it when it no longer waits, in the order they came, and so do notes behind them. The bot says so quietly. A deletion note waits too, silently. A held note is dropped after 10 minutes, and a held reaction note when you remove the reaction. The bot says quietly `<name> did not get your reaction.` or `<name> did not get the removal of your reaction.`, and for a correction `<name> did not get your correction. Send it as a new message.` Held notes do not survive a restart.
+- An edit changes what the agent gets. A kept message changes before the bot sends it; the agent that got the message gets a correction, and no other agent. When the message reached no agent, or that agent is not running, the bot sends nothing and says so; when it reached no agent, and for an edited command, which does not run, it says so as a normal message.
 - An emote and a location of the owner go to the agent as text. Before, the bot ignored them.
 - The bot says when it cannot read a message: a sticker, a poll, an encrypted message (once in 10 minutes in each chat) or another kind. Before, it was silent.
 - A message or a command in a thread goes to the agent of the thread's first message. Before, after the first message of the thread, it went to the attached agent. Answers come outside the thread.
 - `!screen abc` is an error, not a screen.
-- The chat of an agent with settings in `agents` stays while the agent is in the configuration, also while the agent is not running. It follows the agent to a new pane when the bot starts the agent (`!new`, `autostart`); after a start by hand, `!dm <agent>` continues the same chat. It ends at the first start of the bot after you remove the settings.
+- The chat of an agent with settings in `agents` stays while the agent is in the configuration, also while the agent is not running. It follows the agent to a new pane when the bot starts the agent (`!new`, `autostart`); after a start by hand, `!chat <agent>` continues the same chat. It ends at the first start of the bot after you remove the settings.
 - When the owner changes, the own chats of the old owner end.
 - `herdr-matrix` errors start with `herdr-matrix:`. `herdr-matrix send` outside a pane says that `HERDR_PANE_ID` is not set.
 - Files of the owner wait 5 s for more for the same agent. Files that come within 5 s of each other go as one prompt: the captions, then one path a line. A text or voice message hands the waiting files over first.
@@ -104,7 +110,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The gate counts the events it walks, so a room of encrypted events is not walked to its end: 5000 at most.
 - A failing profile or own chat step is tried again at growing intervals, not every 0.5 s.
 - Files of the chat are removed after 30 days within the hour, not only when a new file comes.
-- No message is lost when more messages come between two syncs than the homeserver sends at once. The bot reads the rest, up to 1000 per chat. When it cannot, it says so in that chat: `Some of your messages did not reach me. Send them again.`
+- No message is lost when more messages come between two syncs than the homeserver sends at once. The bot reads the rest, up to 1000 per chat, 10 s at most a page, back to a message of the owner that it handled. When it cannot, it says so in that chat: `Some of your messages did not reach me. Send them again.`
+- A prompt from the machine does not take the place of the last message of a turn from the chat: it waits until that message is posted.
+- A number reaction on a choice, and a reaction or a removal of an agent, that the homeserver fails to take is tried again at growing intervals, not at each poll.
+- A waiting prompt that cannot go back to its queue waits in memory. While prompts wait, the bot takes the queue once per poll, not every 0.5 s.
+- The old reaction of an agent is removed also when the state cannot be saved.
 
 ### Security
 
@@ -114,6 +124,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The gate checks its room list before it asks the homeserver about a room.
 - A confined agent's `cwd` with a `.` or `..` part is refused.
 - The bot does not read the sessions of a confined agent behind a symlink.
+- A 👍 does not answer a choice that the bot cannot read: such choices look the same to it, so a 👍 on an old message could answer a later, different one.
+- A key or an answer from the chat ends the choice for reactions, so a tap after it types no second key.
+- A symlink at the instruction file of a confined agent does not stop its start: the command leaves the guide out.
 - A Markdown link whose text is not its address shows the host after it: `label (host)`.
 - `ffmpeg` opens local files only, so a recording cannot make it open an address.
 - `allow.network = true` shares the host's network namespace: a confined agent reaches loopback services and an X server that trusts local users. Use `allow.network = false` with `allow.ports` for local services.

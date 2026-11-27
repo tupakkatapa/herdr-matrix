@@ -238,6 +238,10 @@ pub struct MatrixState {
     pub events: HashMap<(String, String), Value>,
     /// The answers to `/messages`, in order; then an empty page
     pub pages: Vec<Value>,
+    /// The answer to each send by its path, which holds its transaction id
+    pub answered: HashMap<String, Value>,
+    /// Who made a room the bot made, or the user of an agent's own chat
+    pub made: HashMap<String, String>,
 }
 
 impl MatrixState {
@@ -291,6 +295,54 @@ impl MatrixState {
                     body: br#"{"errcode": "M_NOT_FOUND"}"#.to_vec(),
                 }),
         )
+    }
+
+    /// A redaction by `user` of an event it may not redact: one of another
+    /// sender, in a room `user` did not make.
+    fn forbidden(&self, path: &str, user: &str) -> Option<Error> {
+        let ["", "rooms", room, "redact", id, _] = path.split('/').collect::<Vec<_>>()[..] else {
+            return None;
+        };
+        let room = unquote(room);
+        let sender = self.events.get(&(room.clone(), unquote(id)))?["sender"].as_str()?;
+        if sender == user || self.made.get(&room).is_some_and(|by| by == user) {
+            return None;
+        }
+        Some(Error::Http {
+            status: 403,
+            code: "M_FORBIDDEN".into(),
+            body: br#"{"errcode": "M_FORBIDDEN"}"#.to_vec(),
+        })
+    }
+
+    /// The answer to a send or a redaction of `user`, else `{}`. A send
+    /// again under the same transaction id answers as the first did, and
+    /// stores nothing.
+    fn put(&mut self, path: &str, user: &str, body: Option<&Value>) -> Result<Value> {
+        if path.contains("/send/") && self.fail_send > 0 {
+            self.fail_send -= 1;
+            self.calls.pop();
+            return Err(Error::Transport("send failed".into()));
+        }
+        if let Some(answer) = self.answered.get(path) {
+            return Ok(answer.clone());
+        }
+        if let Some(err) = self.forbidden(path, user) {
+            return Err(err);
+        }
+        if path.contains("/send/") {
+            let id = self.keep_sent(path, user, body);
+            self.answered.insert(path.into(), json!({"event_id": id}));
+            if self.lose_reply > 0 {
+                self.lose_reply -= 1;
+                return Err(Error::Transport("reply lost".into()));
+            }
+            return Ok(json!({"event_id": id}));
+        }
+        if path.contains("/redact/") {
+            self.answered.insert(path.into(), json!({}));
+        }
+        Ok(json!({}))
     }
 
     /// The answer to `/messages`: the next page the test queued, else an
@@ -440,7 +492,10 @@ impl Matrix for FakeMatrix {
         }
         if path == "/createRoom" {
             s.rooms += 1;
-            return Ok(json!({"room_id": format!("!r{}:example.org", s.rooms)}));
+            let room = format!("!r{}:example.org", s.rooms);
+            s.made
+                .insert(room.clone(), user.unwrap_or_else(|| BOT.into()));
+            return Ok(json!({"room_id": room}));
         }
         if path == "/sync" {
             if let Some(user) = user {
@@ -508,20 +563,7 @@ impl Matrix for FakeMatrix {
         if path == "/upload" {
             return Ok(json!({"content_uri": "mxc://example.org/pic"}));
         }
-        if path.contains("/send/") && s.fail_send > 0 {
-            s.fail_send -= 1;
-            s.calls.pop();
-            return Err(Error::Transport("send failed".into()));
-        }
-        if path.contains("/send/") {
-            let id = s.keep_sent(path, user.as_deref().unwrap_or(BOT), body);
-            if s.lose_reply > 0 {
-                s.lose_reply -= 1;
-                return Err(Error::Transport("reply lost".into()));
-            }
-            return Ok(json!({"event_id": id}));
-        }
-        Ok(json!({}))
+        s.put(path, user.as_deref().unwrap_or(BOT), body)
     }
 
     fn upload(&mut self, data: &mut dyn Source, len: u64, content_type: &str) -> Result<String> {
@@ -581,13 +623,13 @@ pub fn msg(room: &str, body: &str, sender: &str, ts: i64, extra: &Value) -> Valu
             content[k] = v.clone();
         }
     }
-    json!({"next_batch": "n2", "rooms": {"join": {room: {"timeline": {"events": [
+    json!({"next_batch": "n2", "rooms": {"join": {room: {"timeline": {"prev_batch": "p0", "events": [
         {"type": "m.room.message", "sender": sender, "event_id": "$mine",
          "origin_server_ts": ts, "content": content}]}}}}})
 }
 
 pub fn react(room: &str, target: &str, key: &str, sender: &str, ts: i64) -> Value {
-    json!({"next_batch": "n4", "rooms": {"join": {room: {"timeline": {"events": [
+    json!({"next_batch": "n4", "rooms": {"join": {room: {"timeline": {"prev_batch": "p0", "events": [
         {"type": "m.reaction", "sender": sender, "origin_server_ts": ts,
          "content": {"m.relates_to": {"rel_type": "m.annotation", "event_id": target, "key": key}}}]}}}}})
 }
@@ -819,6 +861,18 @@ impl T {
         self.poll();
     }
 
+    /// The agent in `pane` waits on the permission prompt, which the chat
+    /// shows with numbered options; the event that shows it.
+    pub fn permission(&mut self, pane: &str) -> String {
+        self.herdr
+            .0
+            .borrow_mut()
+            .screens
+            .insert(pane.into(), PERMISSION.into());
+        self.working_then("blocked", pane);
+        self.matrix.last_id()
+    }
+
     pub fn speak_with(&mut self, transcript: &str, extra: &Value) {
         *self.transcript.borrow_mut() = transcript.into();
         let mut extra = extra.clone();
@@ -1011,8 +1065,8 @@ impl T {
                     .insert((room.clone(), id.to_owned()), held);
             }
         }
-        let batch =
-            json!({"next_batch": "n5", "rooms": {"join": {room: {"timeline": {"events": evs}}}}});
+        let batch = json!({"next_batch": "n5", "rooms": {"join": {room: {"timeline":
+            {"prev_batch": "p0", "events": evs}}}}});
         match chat {
             Some(chat) => self
                 .matrix

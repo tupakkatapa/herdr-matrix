@@ -1,10 +1,12 @@
 //! Choices an agent waits on: questions, permission prompts, keys and
 //! reactions.
 
-use crate::fakes::{BOT, OWNER, PERMISSION, T, c, fruit, push, react};
+use crate::fakes::{BOT, OWNER, PERMISSION, T, c, fruit, push, react, reaction_ev, text_ev};
+use herdr_matrix::commands::KEY_HINT;
 use serde_json::json;
 
 const THUMB: &str = "\u{1F44D}";
+const CLOSED: &str = "That choice is no longer open. Nothing was sent.";
 
 #[test]
 fn permission_prompt_is_listed() {
@@ -63,8 +65,7 @@ fn only_a_thumbs_up_answers() {
 #[test]
 fn reaction_answers_a_choice_once() {
     let mut t = T::new();
-    t.working_then("blocked", "wA:p1");
-    let notice = t.matrix.last_id();
+    let notice = t.permission("wA:p1");
     t.react(&notice, THUMB);
     t.react(&notice, THUMB);
     assert_eq!(
@@ -79,6 +80,11 @@ fn reaction_only_answers_the_choice_it_was_posted_for() {
     t.said("wA:p1", &[("u1", "All tests pass.")], None);
     t.working_then("idle", "wA:p1");
     let answer = t.matrix.last_id();
+    t.herdr
+        .0
+        .borrow_mut()
+        .screens
+        .insert("wA:p1".into(), PERMISSION.into());
     t.set("wA:p1", "working");
     t.poll();
     t.set("wA:p1", "blocked");
@@ -542,10 +548,7 @@ fn tap_on_a_choice_without_numbers_is_refused() {
     assert!(t.herdr.did("send-keys").is_empty());
     assert_eq!(t.last_msg(), "That choice has no option 1.");
     t.react(&id, THUMB);
-    assert_eq!(
-        t.herdr.did("send-keys"),
-        vec![c(&["agent", "send-keys", "wA:p1", "1"])]
-    );
+    assert!(t.herdr.did("send-keys").is_empty());
 }
 
 #[test]
@@ -566,10 +569,7 @@ fn tap_on_a_choice_that_changed_shows_the_new_one() {
     assert_eq!(redacted(&t), old);
     t.react(&id, &cap(1));
     assert!(t.herdr.did("send-keys").is_empty());
-    assert_eq!(
-        t.last_msg(),
-        "That choice is over. Send your answer as a message."
-    );
+    assert_eq!(t.last_msg(), CLOSED);
 }
 
 #[test]
@@ -613,7 +613,7 @@ fn numbers_go_when_a_written_answer_answers() {
 fn numbers_go_when_the_terminal_answers() {
     let mut t = T::new();
     blocked_on(&mut t, PERMISSION);
-    t.tell("2");
+    t.poll();
     assert!(redacted(&t).is_empty());
     t.set("wA:p1", "working");
     t.poll();
@@ -759,6 +759,9 @@ fn failed_number_is_put_again_while_the_choice_is_open() {
     assert_eq!(errors(&t), 1);
     t.matrix.0.borrow_mut().refuse.clear();
     t.bot.local().expect("local");
+    assert!(put(&t).is_empty());
+    t.advance(3.0);
+    t.bot.local().expect("local");
     assert_eq!(put(&t).len(), 3);
     let taken: Vec<(String, String, String)> = numbers_on(&t, &id)[2..].to_vec();
     assert_eq!(taken, by_bot(&t, &[1, 2, 3]));
@@ -798,4 +801,161 @@ fn question_shown_on_attach_is_a_choice_with_numbers() {
         vec![c(&["agent", "send-keys", "wB:p1", "2"])]
     );
     assert_eq!(redacted(&t), put(&t));
+}
+
+fn last_msgtype(t: &T) -> String {
+    t.matrix
+        .sent_key("msgtype", None)
+        .last()
+        .cloned()
+        .unwrap_or_default()
+}
+
+#[test]
+fn tap_after_a_typed_key_in_one_batch_sends_nothing() {
+    let mut t = T::new();
+    let id = blocked_on(&mut t, PERMISSION);
+    t.events_in(
+        None,
+        vec![
+            text_ev("$k", "2", &json!({})),
+            reaction_ev("$r", &id, &cap(1)),
+        ],
+    );
+    assert_eq!(
+        t.herdr.did("send-keys"),
+        vec![c(&["agent", "send-keys", "wA:p1", "2"])]
+    );
+    assert_eq!(t.last_msg(), CLOSED);
+    assert_eq!(last_msgtype(&t), "m.notice");
+    assert_eq!(redacted(&t), put(&t));
+}
+
+#[test]
+fn tap_after_a_typed_key_before_the_next_poll_sends_nothing() {
+    let mut t = T::new();
+    let id = blocked_on(&mut t, PERMISSION);
+    t.tell("2");
+    t.react(&id, &cap(1));
+    assert_eq!(
+        t.herdr.did("send-keys"),
+        vec![c(&["agent", "send-keys", "wA:p1", "2"])]
+    );
+    assert_eq!(t.last_msg(), CLOSED);
+}
+
+#[test]
+fn keys_walk_a_question_of_several_parts() {
+    let mut t = T::new();
+    t.prompted("Hello");
+    let mut two = fruit();
+    two.as_array_mut().expect("list").push(fruit()[0].clone());
+    t.said("wA:p1", &[], Some(two));
+    t.set("wA:p1", "blocked");
+    t.poll();
+    let shown = t.matrix.last_id();
+    t.tell("down");
+    t.tell("space");
+    assert_eq!(
+        t.herdr.did("send-keys"),
+        vec![
+            c(&["agent", "send-keys", "wA:p1", "down"]),
+            c(&["agent", "send-keys", "wA:p1", "space"]),
+        ]
+    );
+    t.poll();
+    assert!(t.last_msg().contains("Several answers are needed"));
+    assert_ne!(t.matrix.last_id(), shown);
+    t.tell("enter");
+    assert_eq!(
+        t.herdr.did("send-keys").last().expect("a key"),
+        &c(&["agent", "send-keys", "wA:p1", "enter"])
+    );
+}
+
+#[test]
+fn thumbs_up_on_a_choice_without_numbered_options_sends_nothing() {
+    let mut t = T::new();
+    t.working_then("blocked", "wA:p1");
+    let id = t.matrix.last_id();
+    t.react(&id, THUMB);
+    assert!(t.herdr.did("send-keys").is_empty());
+    assert_eq!(
+        t.last_msg(),
+        format!("That choice has no numbered options. Answer with one key: {KEY_HINT}.")
+    );
+    assert_eq!(last_msgtype(&t), "m.notice");
+}
+
+#[test]
+fn thumbs_up_on_an_unreadable_choice_does_not_answer_the_next() {
+    let mut t = T::new();
+    let id = blocked_on(&mut t, "some unknown dialog A\n> proceed");
+    t.herdr
+        .0
+        .borrow_mut()
+        .screens
+        .insert("wA:p1".into(), "a different dialog B: delete all?".into());
+    t.poll();
+    t.react(&id, THUMB);
+    assert!(t.herdr.did("send-keys").is_empty());
+}
+
+#[test]
+fn thumbs_up_on_an_old_choice_does_not_answer_an_equal_new_one() {
+    let mut t = T::new();
+    let id = blocked_on(&mut t, PERMISSION);
+    t.tell("1");
+    t.react(&id, THUMB);
+    assert_eq!(t.herdr.did("send-keys").len(), 1);
+    assert_eq!(t.last_msg(), CLOSED);
+}
+
+#[test]
+fn failed_numbers_are_put_again_further_apart() {
+    let mut t = T::new();
+    {
+        let mut m = t.matrix.0.borrow_mut();
+        m.refuse.push("/send/m.reaction/".into());
+        m.refuse_status = Some(502);
+    }
+    blocked_on(&mut t, PERMISSION);
+    let tries = |t: &T| {
+        t.matrix
+            .calls()
+            .iter()
+            .filter(|c| c.1.contains("/send/m.reaction/"))
+            .count()
+    };
+    let first = tries(&t);
+    for _ in 0..20 {
+        t.advance(0.5);
+        t.bot.local().expect("local");
+    }
+    assert_eq!(tries(&t), first + 3);
+}
+
+#[test]
+fn each_number_is_a_new_transaction() {
+    let mut t = T::new();
+    let first = blocked_on(&mut t, PERMISSION);
+    t.herdr
+        .0
+        .borrow_mut()
+        .screens
+        .insert("wA:p1".into(), push());
+    t.poll();
+    let second = t.matrix.last_id();
+    assert_ne!(first, second);
+    let paths: Vec<String> = t
+        .matrix
+        .calls()
+        .into_iter()
+        .filter(|c| c.1.contains("/send/m.reaction/"))
+        .map(|c| c.1)
+        .collect();
+    let distinct: std::collections::HashSet<&String> = paths.iter().collect();
+    assert_eq!((paths.len(), distinct.len()), (6, 6));
+    assert_eq!(put(&t).len(), 6);
+    assert_eq!(numbers_on(&t, &second), by_bot(&t, &[1, 2, 3]));
 }

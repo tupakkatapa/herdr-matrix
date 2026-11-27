@@ -1126,6 +1126,7 @@ fn beta(t: &mut T) -> String {
     drop(herdr);
     t.bot.deps_mut().agents = vec![AgentSettings {
         cwd: beta.clone(),
+        chat: true,
         ..AgentSettings::default()
     }];
     beta
@@ -1458,7 +1459,7 @@ fn configured_agent_gets_its_own_chat_once() {
 }
 
 #[test]
-fn configured_agent_without_the_chat_setting_gets_its_own_chat() {
+fn configured_agent_without_the_chat_setting_gets_none() {
     let mut t = T::new();
     let beta = beta(&mut t);
     t.bot.deps_mut().agents = vec![serde_json::from_value(json!({"cwd": beta})).expect("settings")];
@@ -1468,8 +1469,8 @@ fn configured_agent_without_the_chat_setting_gets_its_own_chat() {
     for _ in 0..3 {
         t.poll();
     }
-    assert_eq!(rooms_made(&t), before + 1);
-    assert!(t.bot.state().spawned.contains_key("wN:p1"));
+    assert_eq!(rooms_made(&t), before);
+    assert!(t.bot.state().spawned.is_empty());
 }
 
 #[test]

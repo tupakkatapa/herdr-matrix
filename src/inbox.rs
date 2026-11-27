@@ -21,6 +21,8 @@ const UPLOADS_TAKEN: usize = 5;
 const REACTIONS_TAKEN: usize = 5;
 /// Bytes of a file's name at most; the rest of a longer one is cut
 const NAME_MAX: usize = 255;
+/// Entries of a queue at most; a queue with more is emptied
+const QUEUE_MAX: usize = 1000;
 
 /// A prompt for the agent `agent` names, or with `cwd`, for the agent
 /// working there; `at` is in seconds since the epoch.
@@ -209,7 +211,8 @@ pub fn requeue(upload: &Upload, data: &Path) -> Result<()> {
 
 /// The oldest `max` entries queued in `dir`, oldest first, with their
 /// paths, each removed before it is returned; one that cannot be read is
-/// removed and logged as a `what`.
+/// removed and logged as a `what`. A queue of more than `QUEUE_MAX`
+/// entries is emptied, with the copies of its files, and gives none.
 fn take_all<T: DeserializeOwned>(
     dir: &Path,
     what: &str,
@@ -226,6 +229,18 @@ fn take_all<T: DeserializeOwned>(
         .map(|e| e.file_name())
         .filter(|n| n.to_string_lossy().ends_with(".json"))
         .collect();
+    if names.len() > QUEUE_MAX {
+        for name in names {
+            let entry = dir.join(name);
+            let _ = fs::remove_file(entry.with_extension("data"));
+            let _ = fs::remove_file(entry);
+        }
+        log(&format!(
+            "queue {} emptied: more than {QUEUE_MAX} entries",
+            dir.display()
+        ));
+        return Ok(Vec::new());
+    }
     names.sort();
     let mut entries = Vec::new();
     for name in names {
@@ -467,6 +482,45 @@ mod tests {
                 .expect("take")
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn queue_of_more_than_a_thousand_entries_is_emptied() {
+        let dir = TempDir::new();
+        for name in ["prompts", "uploads", "reactions"] {
+            let queue = dir.path().join(name);
+            private_dir(&queue).expect("mkdir");
+            for i in 0..1001 {
+                fs::write(queue.join(format!("{i:013}-x.json")), "{}").expect("write");
+                fs::write(queue.join(format!("{i:013}-x.data")), "data").expect("write");
+            }
+        }
+        let lines = RefCell::new(Vec::new());
+        let log = |line: &str| lines.borrow_mut().push(line.to_owned());
+        assert!(
+            take(&dir.path().join("prompts"), &log)
+                .expect("take")
+                .is_empty()
+        );
+        assert!(
+            take_uploads(&dir.path().join("uploads"), 1000.0, &log)
+                .expect("take")
+                .is_empty()
+        );
+        assert!(
+            take_reactions(&dir.path().join("reactions"), 1000.0, &log)
+                .expect("take")
+                .is_empty()
+        );
+        for name in ["prompts", "uploads", "reactions"] {
+            let queue = dir.path().join(name);
+            assert_eq!(fs::read_dir(&queue).expect("list").count(), 0, "{name}");
+            assert!(lines.borrow().contains(&format!(
+                "queue {} emptied: more than 1000 entries",
+                queue.display()
+            )));
+        }
+        assert_eq!(lines.borrow().len(), 3, "{:?}", lines.borrow());
     }
 
     #[test]

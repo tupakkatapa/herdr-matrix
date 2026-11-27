@@ -564,6 +564,7 @@ mod tests {
                 },
                 AgentSettings {
                     cwd: "/w/b".into(),
+                    chat: false,
                     ..AgentSettings::default()
                 },
             ]

@@ -4,7 +4,7 @@
 use serde_json::{Value, json};
 
 use super::inbound::transient;
-use super::{Bot, CHOICE_LINES, Post, SENT_MAX, To};
+use super::{Bot, CHOICE_LINES, Post, RETRY_MAX, SENT_MAX, To};
 use crate::Result;
 use crate::commands::{KEY_HINT, keycap};
 use crate::herdr::{Agent, Choice, Questions, Turn, choice};
@@ -124,7 +124,8 @@ impl Bot {
 
     /// Keeps that the agent in `pane` waits on the choice `shown`, which
     /// the messages `events` in `chat` showed, in place of the one before;
-    /// then puts its numbers on the last of them.
+    /// then puts its numbers on the last of them. While the bot runs, a
+    /// reaction on one before the last counts as on the last.
     pub(super) fn show_choice(
         &mut self,
         pane: &str,
@@ -134,6 +135,11 @@ impl Bot {
     ) -> Result<()> {
         self.end_choice(pane);
         let event = events.last().cloned();
+        if let [before @ .., _] = events.as_slice()
+            && !before.is_empty()
+        {
+            self.parts.insert(pane.to_owned(), before.to_vec());
+        }
         for event in events {
             self.keep_choice(event);
         }
@@ -159,18 +165,21 @@ impl Bot {
                 failed: false,
             };
             self.numbers.insert(event.clone(), numbers);
-            self.put_numbers(&event);
+            // A failure is logged, and the numbers are put again later
+            let _ = self.put_numbers(&event);
         }
         Ok(())
     }
 
     /// Puts the numbers still to put on the choice message `event`, in
     /// order. One the homeserver fails to take for a while waits, with
-    /// those after it, for the next try; the first failure is logged.
-    fn put_numbers(&mut self, event: &str) {
+    /// those after it, for the next try, and is the error; the first
+    /// failure is logged.
+    fn put_numbers(&mut self, event: &str) -> Result<()> {
         let Some(mut numbers) = self.numbers.shift_remove(event) else {
-            return;
+            return Ok(());
         };
+        let mut failed = Ok(());
         while let Some(key) = numbers.todo.first().cloned() {
             let label = format!("react {event} {key}");
             let txn = self.txn(&label);
@@ -183,6 +192,7 @@ impl Bot {
                     }
                     if transient(&err) {
                         numbers.failed = true;
+                        failed = Err(err);
                         break;
                     }
                 }
@@ -191,10 +201,11 @@ impl Bot {
             numbers.todo.remove(0);
         }
         self.numbers.insert(event.to_owned(), numbers);
+        failed
     }
 
     /// Puts again the numbers the homeserver failed to take, of the
-    /// choices still open.
+    /// choices still open, as `retry` tries a step again.
     pub(super) fn put_numbers_again(&mut self) {
         let due: Vec<String> = self
             .numbers
@@ -202,15 +213,23 @@ impl Bot {
             .filter(|(_, n)| !n.todo.is_empty())
             .map(|(event, _)| event.clone())
             .collect();
-        for event in due {
-            self.put_numbers(&event);
+        if due.is_empty() {
+            return;
         }
+        self.retry("numbers", RETRY_MAX, |bot| {
+            let mut done = Ok(());
+            for event in &due {
+                done = done.and(bot.put_numbers(event));
+            }
+            done
+        });
     }
 
     /// Forgets the choice the agent in `pane` waits on, and removes its
     /// numbers; a reaction on the message that showed it is then late.
     /// True when there was one.
     pub(super) fn end_choice(&mut self, pane: &str) -> bool {
+        self.parts.remove(pane);
         let Some(asked) = self.state.asked.shift_remove(pane) else {
             return false;
         };

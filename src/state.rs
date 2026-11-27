@@ -72,9 +72,18 @@ pub struct State {
     /// the bot opens it again only on `!chat`
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub left: BTreeSet<String>,
+    /// `VERSION`; 0 in a file of a version before it
+    pub version: u64,
+    /// The messages in `sent` of a file of version 0, which did not keep
+    /// `choices`: a reaction on one does what that version did
+    #[serde(skip_serializing_if = "IndexSet::is_empty")]
+    pub earlier: IndexSet<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
+
+/// The version of the state this bot writes
+const VERSION: u64 = 1;
 
 /// A reaction of an agent: its key, and its event.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -250,11 +259,22 @@ impl Store {
     }
 
     /// The saved state; a broken file is moved aside, and the bot starts
-    /// afresh with a new chat.
+    /// afresh with a new chat. The messages a file of version 0 sent are
+    /// kept as `earlier`.
     ///
     /// # Errors
     /// When the file is there but cannot be read.
     pub fn load(&self, log: &dyn Fn(&str)) -> Result<State> {
+        let mut state = self.read(log)?;
+        if state.version == 0 {
+            let sent = state.sent.keys().rev().take(crate::bot::SENT_MAX);
+            state.earlier = sent.rev().cloned().collect();
+            state.version = VERSION;
+        }
+        Ok(state)
+    }
+
+    fn read(&self, log: &dyn Fn(&str)) -> Result<State> {
         let path = self.path.display().to_string();
         let data = match fs::read(&self.path) {
             Ok(data) => data,
@@ -370,6 +390,52 @@ mod tests {
         assert!(state.choices.contains("$c"));
         let again = serde_json::to_value(&state).expect("JSON");
         for key in ["delivered", "delivered_rooms", "reactions", "choices"] {
+            assert_eq!(again[key], saved[key], "{key}");
+        }
+    }
+
+    #[test]
+    fn file_without_a_version_keeps_what_it_sent_as_earlier() {
+        let dir = crate::testutil::TempDir::new();
+        let path = dir.path().join("state.json");
+        let saved = serde_json::json!({"since": "s", "override": "auto",
+            "sent": {"$a": "wA:p1", "$b": "wA:p2"}, "asked": {}, "spawned": {}, "avatars": {}});
+        fs::write(&path, saved.to_string()).expect("write");
+        let store = Store::new(path.clone());
+        let mut state = store.load(&|line| panic!("{line}")).expect("a state");
+        assert_eq!(state.version, 1);
+        assert_eq!(state.earlier.iter().collect::<Vec<_>>(), ["$a", "$b"]);
+        state.sent.insert("$c".into(), "wA:p1".into());
+        store.save(&state).expect("save");
+        let again: Value = serde_json::from_slice(&fs::read(&path).expect("read")).expect("JSON");
+        assert_eq!(again["version"], 1);
+        assert_eq!(again["earlier"], serde_json::json!(["$a", "$b"]));
+        assert_eq!(again["since"], saved["since"]);
+        assert_eq!(again["override"], saved["override"]);
+        let state = store.load(&|line| panic!("{line}")).expect("a state");
+        assert_eq!(state.earlier.iter().collect::<Vec<_>>(), ["$a", "$b"]);
+    }
+
+    #[test]
+    fn new_file_has_a_version_and_no_earlier() {
+        let dir = crate::testutil::TempDir::new();
+        let store = Store::new(dir.path().join("state.json"));
+        let state = store.load(&|line| panic!("{line}")).expect("a state");
+        assert_eq!(state.version, 1);
+        let saved = serde_json::to_value(&state).expect("JSON");
+        assert_eq!(saved["version"], 1);
+        assert!(saved.get("earlier").is_none(), "{saved}");
+    }
+
+    #[test]
+    fn keys_of_a_later_version_are_kept() {
+        let saved = serde_json::json!({"version": 1, "earlier": ["$a"], "later": 7,
+            "sent": {}, "asked": {}, "spawned": {}, "avatars": {}});
+        let state: State = serde_json::from_value(saved.clone()).expect("a state");
+        assert!(state.earlier.contains("$a"));
+        assert_eq!(state.extra.keys().collect::<Vec<_>>(), ["later"]);
+        let again = serde_json::to_value(&state).expect("JSON");
+        for key in ["version", "earlier", "later"] {
             assert_eq!(again[key], saved[key], "{key}");
         }
     }

@@ -231,8 +231,7 @@ fn journal_never_holds_what_the_owner_wrote() {
 fn journal_records_a_reaction() {
     let mut t = T::new();
     t.clear_log();
-    t.working_then("blocked", "wA:p1");
-    let id = t.matrix.last_id();
+    let id = t.permission("wA:p1");
     t.react(&id, "\u{1F44D}");
     assert_eq!(t.log_lines(), ["wA:p1 reaction 1"]);
 }
@@ -514,8 +513,7 @@ fn broken(t: &T, a: &str, b: &str) {
 #[test]
 fn failed_key_of_a_reaction_is_said() {
     let mut t = T::new();
-    t.working_then("blocked", "wA:p1");
-    let id = t.matrix.last_id();
+    let id = t.permission("wA:p1");
     broken(&t, "agent", "send-keys");
     t.react(&id, "\u{1F44D}");
     assert_eq!(
@@ -742,4 +740,31 @@ fn failed_nick_does_not_fail_exit_or_new() {
         t.last_msg()
     );
     assert_eq!(t.bot.state().attached.as_deref(), Some("wN:p1"));
+}
+
+#[test]
+fn delivered_messages_and_owner_reactions_are_bounded() {
+    let mut t = T::new();
+    t.set("wA:p1", "idle");
+    let evs: Vec<Value> = (0..=SENT_MAX)
+        .map(|i| crate::fakes::text_ev(&format!("$m{i}"), &format!("m{i}"), &json!({})))
+        .collect();
+    t.events_in(None, evs);
+    let state = t.bot.state();
+    assert_eq!(state.delivered.len(), SENT_MAX);
+    assert_eq!(state.delivered_rooms.len(), SENT_MAX);
+    let answer = t
+        .bot
+        .say("All tests pass.", To::default().pane("wA:p1"))
+        .expect("say")
+        .expect("an id");
+    let hearts: Vec<Value> = (0..=SENT_MAX)
+        .map(|i| crate::fakes::reaction_ev(&format!("$r{i}"), &answer, "\u{2764}\u{fe0f}"))
+        .collect();
+    t.events_in(None, hearts);
+    let prompts = t.prompts().len();
+    t.event_in(None, crate::fakes::redaction_ev("$r0"));
+    assert_eq!(t.prompts().len(), prompts);
+    t.event_in(None, crate::fakes::redaction_ev(&format!("$r{SENT_MAX}")));
+    assert_eq!(t.prompts().len(), prompts + 1);
 }

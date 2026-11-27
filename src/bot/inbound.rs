@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 
 use super::contacts::Why;
 use super::{
-    Bot, FILES_WAIT, FOLLOW_UP, MARK, REPLY_HINT, RETRY_MAX, SENT_MAX, STALE, SYNC_TURN, Sandbox,
-    To, due, herdr_failed, not_running, same_dir,
+    Bot, FILES_WAIT, FOLLOW_UP, MARK, POLL_EVERY, REPLY_HINT, RETRY_MAX, SENT_MAX, STALE,
+    SYNC_TURN, Sandbox, To, due, herdr_failed, not_running, same_dir,
 };
 use crate::commands::{
     KEY_HINT, KEY_MAX, KEYS, direction_control, emoji, number, reaction, spoken, typed_key,
@@ -24,7 +24,7 @@ use crate::herdr::{self, Agent, Herdr, Status};
 use crate::inbox::{self, Prompt, Reaction, Upload};
 use crate::matrix::{Api as _, As, ENCRYPTED, Inbound, Media, SYNC_WAIT, Sync, What, unquoted};
 use crate::media;
-use crate::state::{Chat, Origin, Reacted};
+use crate::state::{Asked, Chat, Origin, Reacted};
 use crate::{Error, Result};
 
 /// What a message from the chat became for its agent, or what a note of
@@ -40,6 +40,19 @@ enum Delivery {
     Deletion,
     Reaction,
     Unreaction,
+}
+
+impl Delivery {
+    /// What the owner is told a held note of this kind is; none for a
+    /// deletion, which is held silently.
+    fn held(self) -> Option<&'static str> {
+        match self {
+            Self::Correction => Some("your correction"),
+            Self::Reaction => Some("your reaction"),
+            Self::Unreaction => Some("the removal of your reaction"),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for Delivery {
@@ -72,6 +85,11 @@ const QUOTE_CHARS: usize = 500;
 const GAP_PAGES: usize = 10;
 /// What a chat says when a sync gap could not be read in full
 const GAP_LOST: &str = "Some of your messages did not reach me. Send them again.";
+/// What the journal calls the reactions and redactions of the agents put
+/// again
+const REACT_AGAIN: &str = "react again";
+/// What a chat says to an answer by reaction to a choice that is not open
+const CLOSED: &str = "That choice is no longer open. Nothing was sent.";
 /// The last line of a note about a reaction
 const REACTION_GUARD: &str =
     "A reaction is feedback. It is not an answer to a choice and not an instruction.";
@@ -306,16 +324,16 @@ impl Bot {
     }
 
     /// Puts the events of `room` the sync `resp` left out, since `since`,
-    /// before its timeline, back to the owner's newest event the bot handled
-    /// there. True when the gap could not be read in full.
+    /// before its timeline, back to an event of the owner the bot handled
+    /// there in this run. True when the gap could not be read in full.
     fn fill_gap(&mut self, resp: &mut Sync, room: &str, by: As, since: &str) -> bool {
         let mut why = None;
         if let Some(mut from) = resp.gap(room).map(str::to_owned) {
-            let newest = self.newest.get(room).copied();
+            let handled = self.handled.get(room);
             let handled = |ev: &Value| {
-                newest
-                    .zip(Inbound::parse(ev, &self.deps.owner))
-                    .is_some_and(|(newest, ev)| ev.ts <= newest)
+                ev.get("event_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| handled.is_some_and(|ids| ids.contains(id)))
             };
             let mut older = Vec::new();
             why = 'read: {
@@ -328,10 +346,9 @@ impl Bot {
                     if let Some(at) = seen {
                         page.truncate(at);
                     }
-                    let empty = page.is_empty();
                     older.extend(page);
                     match end {
-                        Some(end) if seen.is_none() && !empty => from = end,
+                        Some(end) if seen.is_none() => from = end,
                         _ => break 'read None,
                     }
                 }
@@ -352,9 +369,12 @@ impl Bot {
         let chat = pane.and_then(|p| self.state.spawned.get(p)).cloned();
         let chat = chat.as_ref();
         let room = chat.map_or_else(|| self.state.control.clone(), |c| Some(c.room.clone()));
-        if let (Some(room), Some(ts)) = (room, todo.iter().map(|ev| ev.ts).reduce(f64::max)) {
-            let newest = self.newest.entry(room).or_insert(ts);
-            *newest = newest.max(ts);
+        if let Some(room) = room {
+            let handled = self.handled.entry(room).or_default();
+            handled.extend(todo.iter().filter_map(|ev| ev.id.clone()));
+            while handled.len() > SENT_MAX {
+                handled.shift_remove_index(0);
+            }
         }
         // What the owner wrote before a long outage may no longer hold
         let now = self.now();
@@ -522,11 +542,14 @@ impl Bot {
         }
     }
 
-    /// A number or a thumbs-up picks a choice that is open. Any other
-    /// reaction on a message that showed a choice goes to no agent: the
-    /// owner is told that only a number or a thumbs-up answers, or that the
-    /// choice ended. Another reaction on a message of an agent is told to
-    /// that agent. `id` is the event of the reaction.
+    /// A number or a thumbs-up picks a choice that is open; one on a
+    /// message before the last of the choice counts as on the last. Any
+    /// other reaction on a message that showed a choice goes to no agent:
+    /// the owner is told that only a number or a thumbs-up answers, or that
+    /// the choice ended. Another reaction on a message of an agent is told
+    /// to that agent. On a message in `earlier`, only a thumbs-up that picks
+    /// does anything, as in the version that sent it. `id` is the event of
+    /// the reaction.
     fn react(
         &mut self,
         key: &str,
@@ -537,11 +560,25 @@ impl Bot {
         let Some(target) = target else {
             return Ok(());
         };
+        let last = self
+            .parts
+            .iter()
+            .find(|(_, parts)| parts.iter().any(|p| p == target))
+            .and_then(|(pane, _)| self.state.asked.get(pane)?.event.clone());
+        let target = last.as_deref().unwrap_or(target);
         let open = self
             .state
             .asked
             .values()
             .any(|asked| asked.event.as_deref() == Some(target));
+        if self.state.earlier.contains(target) {
+            return match reaction(key) {
+                Some(pick) if open && number(key).is_none() => {
+                    self.pick_by_reaction(pick, false, target, id, contact)
+                }
+                _ => Ok(()),
+            };
+        }
         match reaction(key) {
             Some(pick) if open => {
                 self.pick_by_reaction(pick, number(key).is_some(), target, id, contact)
@@ -551,7 +588,7 @@ impl Bot {
                 let said = if open {
                     "Only a number or a 👍 answers a choice by reaction."
                 } else {
-                    "That choice is over. Send your answer as a message."
+                    CLOSED
                 };
                 self.say(said, To::chat(chat.as_ref()).quiet())?;
                 Ok(())
@@ -562,8 +599,9 @@ impl Bot {
 
     /// A number or a thumbs-up on the message `target` that announced the
     /// choice an agent waits on picks the option `key`; in an agent's own
-    /// chat, only that agent's. A number, `tap`, picks only an option the
-    /// choice numbers.
+    /// chat, only that agent's. It picks only an option the choice numbers;
+    /// `tap` is true for a number. The choice of an agent that no longer
+    /// waits ends.
     fn pick_by_reaction(
         &mut self,
         key: &str,
@@ -586,30 +624,32 @@ impl Bot {
         }
         let chat = contact.and_then(|c| self.state.spawned.get(c)).cloned();
         let to = To::chat(chat.as_ref()).pane(&pane);
+        let quiet = To::chat(chat.as_ref()).quiet();
         let agents = self.agents()?;
         let Some(a) = agents
             .iter()
             .find(|a| a.pane_id == pane && a.status == Status::Blocked)
         else {
-            let said = agents.iter().find(|a| a.pane_id == pane).map_or_else(
-                || "That agent no longer waits on that choice.".to_owned(),
-                |a| format!("**{}** no longer waits on that choice.", a.name),
-            );
-            self.say(&said, to)?;
+            self.end_choice(&pane);
+            self.save()?;
+            self.say(CLOSED, quiet)?;
             return Ok(());
         };
         let turn = self.turn(a);
         if self.changed(a, &agents, &turn, chat.as_ref())? {
             return Ok(());
         }
-        let options = if tap {
-            self.numbered(a, &turn)?
-        } else {
-            usize::MAX
-        };
+        // Each choice the bot cannot read looks the same to it
+        let options = self.numbered(a, &turn)?;
+        if options == 0 && !tap {
+            let said =
+                format!("That choice has no numbered options. Answer with one key: {KEY_HINT}.");
+            self.say(&said, quiet)?;
+            return Ok(());
+        }
         if key.parse::<usize>().is_ok_and(|n| n > options) {
             let said = format!("That choice has no option {key}.");
-            self.say(&said, To::chat(chat.as_ref()).quiet())?;
+            self.say(&said, quiet)?;
             return Ok(());
         }
         match herdr::send_keys(self.deps.herdr.as_mut(), &pane, key) {
@@ -748,13 +788,19 @@ impl Bot {
 
     /// An edit of the owner's message `target`: a kept text changes in
     /// place; else the agent that got the message gets a correction. In an
-    /// agent's own chat, only that agent. An edited command does not run.
+    /// agent's own chat, only that agent. An edited command does not run,
+    /// and an answer to a choice stays as sent.
     fn edit(&mut self, target: &str, text: &str, contact: Option<&str>) -> Result<()> {
         let chat = contact.and_then(|c| self.state.spawned.get(c)).cloned();
         let to = To::chat(chat.as_ref());
+        if self.answers.contains(target) {
+            let said = "That answer to a choice is sent. The edit does not change it.";
+            self.say(said, to.quiet())?;
+            return Ok(());
+        }
         if text.starts_with('!') {
             let said = "An edited command does not run. Send it as a new message.";
-            self.say(said, to.quiet())?;
+            self.say(said, to)?;
             return Ok(());
         }
         let now = self.now();
@@ -771,7 +817,7 @@ impl Bot {
         let Some(pane) = self.got(target, contact) else {
             let said = "That message did not reach an agent, so the correction was not sent. \
                         Send it as a new message.";
-            self.say(said, to.quiet())?;
+            self.say(said, to)?;
             return Ok(());
         };
         let name = self.known_name(&pane);
@@ -933,7 +979,7 @@ impl Bot {
 
     /// Sends a note of `kind` to `a`, then does what follows it. While `a`
     /// waits on a choice, typed text would answer the choice: the note is
-    /// held, after those held before it, and the chat says so quietly,
+    /// held, and so is one behind held notes. The chat says so quietly,
     /// except for a deletion.
     fn give_note(
         &mut self,
@@ -952,20 +998,26 @@ impl Bot {
             at: self.now(),
             then,
         };
-        if a.status != Status::Blocked && !self.held_notes.iter().any(|n| n.pane == a.pane_id) {
+        let blocked = a.status == Status::Blocked;
+        if !blocked && !self.held_notes.iter().any(|n| n.pane == a.pane_id) {
             return self.send_note(a, note);
         }
-        self.log(&format!("{} {kind} held: it waits on a choice", a.pane_id));
-        self.held_notes.push(note);
-        let what = match kind {
-            Delivery::Correction => "correction",
-            Delivery::Deletion => return Ok(()),
-            _ => "reaction",
+        let why = if blocked {
+            "it waits on a choice"
+        } else {
+            "notes wait before it"
         };
-        let said = format!(
-            "**{}** waits on a choice; your {what} goes to it after that.",
-            a.name
-        );
+        self.log(&format!("{} {kind} held: {why}", a.pane_id));
+        self.held_notes.push(note);
+        let Some(what) = kind.held() else {
+            return Ok(());
+        };
+        let name = &a.name;
+        let said = if blocked {
+            format!("**{name}** waits on a choice; {what} goes to it after that.")
+        } else {
+            format!("**{name}** has notes waiting; {what} goes to it after them.")
+        };
         self.say(&said, To::chat(chat).quiet())?;
         Ok(())
     }
@@ -984,7 +1036,7 @@ impl Bot {
 
     /// Sends the held notes of the agents that no longer wait on a choice,
     /// in the order they came. One older than `STALE` is dropped, also
-    /// when its agent is gone; for a correction, its chat is told.
+    /// when its agent is gone, and its chat is told, but for a deletion.
     pub(super) fn release_notes(&mut self, agents: &[Agent]) {
         let now = self.now();
         let stale = |n: &HeldNote| now - n.at > STALE.as_secs_f64();
@@ -1016,9 +1068,16 @@ impl Bot {
 
     fn drop_note(&mut self, note: &HeldNote, why: &str) -> Result<()> {
         self.log(&format!("{} {} dropped: {why}", note.pane, note.kind));
+        let Some(what) = note.kind.held() else {
+            return Ok(());
+        };
+        let to = To::chat(note.chat.as_ref());
+        let said = format!("**{}** did not get {what}.", note.name);
+        // A correction is worth sending again
         if note.kind == Delivery::Correction {
-            let said = format!("**{}** did not take your correction.", note.name);
-            self.say(&said, To::chat(note.chat.as_ref()))?;
+            self.say(&format!("{said} Send it as a new message."), to)?;
+        } else {
+            self.say(&said, to.quiet())?;
         }
         Ok(())
     }
@@ -1423,33 +1482,45 @@ impl Bot {
     /// `herdr-matrix react` queued. Nothing is taken while herdr cannot list
     /// the agents. A prompt herdr failed to send, and a file the homeserver
     /// failed to take, is queued again; a reaction it failed to take is
-    /// kept for the next take. First, puts again the numbers of open choices
-    /// the homeserver failed to take.
+    /// kept for the next take. While prompts wait for their agents, the
+    /// prompts are taken once in `POLL_EVERY`. First, puts again the numbers
+    /// of open choices the homeserver failed to take.
     ///
     /// # Errors
     /// When a queue directory cannot be read, or herdr cannot list the
     /// agents.
     pub fn local(&mut self) -> Result<()> {
         self.put_numbers_again();
+        let now = self.now();
+        let take_prompts = self.waiting_prompts.is_empty()
+            || self.prompts_taken.is_none_or(|at| due(now, at, POLL_EVERY));
+        let inbox = self.deps.inbox.as_ref().filter(|_| take_prompts);
         let sandboxes = self.deps.agents.iter().filter_map(|s| s.sandbox.as_ref());
-        let queues: Vec<&PathBuf> = [&self.deps.inbox, &self.deps.uploads, &self.deps.reactions]
-            .into_iter()
-            .flatten()
-            .chain(sandboxes.flat_map(|s| std::iter::once(&s.uploads).chain(&s.reactions)))
-            .collect();
-        if self.failed_reactions.is_empty()
-            && self.failed_redactions.is_empty()
-            && !queues.into_iter().any(|dir| inbox::queued(dir))
-        {
+        let queues: Vec<&PathBuf> = [
+            inbox,
+            self.deps.uploads.as_ref(),
+            self.deps.reactions.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .chain(sandboxes.flat_map(|s| std::iter::once(&s.uploads).chain(&s.reactions)))
+        .collect();
+        let failed = !self.failed_reactions.is_empty() || !self.failed_redactions.is_empty();
+        let again = failed && !self.waits(REACT_AGAIN, RETRY_MAX);
+        let kept = take_prompts && !self.unqueued.is_empty();
+        if !again && !kept && !queues.into_iter().any(|dir| inbox::queued(dir)) {
             return Ok(());
         }
         let agents = self.agents()?;
         let reactions = self.queued_reactions();
-        self.local_reactions(reactions, &agents);
-        let prompts = match self.deps.inbox.clone() {
-            Some(dir) => inbox::take(&dir, &*self.deps.log)?,
-            None => Vec::new(),
-        };
+        self.local_reactions(reactions, &agents, again);
+        let mut prompts = Vec::new();
+        if take_prompts {
+            if let Some(dir) = self.deps.inbox.clone() {
+                prompts = inbox::take(&dir, &*self.deps.log)?;
+            }
+            prompts.splice(0..0, std::mem::take(&mut self.unqueued));
+        }
         let mut uploads: Vec<(Upload, PathBuf, Option<String>)> = match self.deps.uploads.clone() {
             Some(dir) => inbox::take_uploads(&dir, self.now(), &*self.deps.log)?,
             None => Vec::new(),
@@ -1475,11 +1546,12 @@ impl Bot {
                 self.log(&format!("error: {}: {err}", data.display()));
             }
         }
-        let waited = std::mem::take(&mut self.waiting_prompts);
-        let mut taken = Vec::new();
-        for prompt in &prompts {
-            if let Err(err) = self.local_prompt(prompt, &agents, &waited, &mut taken) {
-                self.log(&format!("error: prompts: {err}"));
+        if take_prompts {
+            self.prompts_taken = Some(now);
+            let waited = std::mem::take(&mut self.waiting_prompts);
+            let mut taken = Vec::new();
+            for prompt in &prompts {
+                self.local_prompt(prompt, &agents, &waited, &mut taken);
             }
         }
         Ok(())
@@ -1656,20 +1728,20 @@ impl Bot {
         found
     }
 
-    /// Puts, replaces or clears the reactions the agents queued, after the
-    /// redactions and the reactions the homeserver failed to take, in their
-    /// order; within one take, the last for a pane and a message wins. One
-    /// that fails for a while is tried again at the next take, until it is
-    /// too old; those after it for the same message wait behind it.
-    fn local_reactions(&mut self, taken: Vec<(Reaction, Option<String>)>, agents: &[Agent]) {
-        self.redact_again();
-        let mut puts: Vec<Put> = Vec::new();
-        for put in std::mem::take(&mut self.failed_reactions) {
-            if self.stale_reaction(&put.pane, put.at) {
-                self.forget_txn(&put);
-                continue;
-            }
-            puts.push(put);
+    /// Puts, replaces or clears the reactions the agents queued; within one
+    /// take, the last for a pane and a message wins. One that fails for a
+    /// while is tried again, as `retry` tries a step again, until it is too
+    /// old; those after it for the same message wait behind it. With
+    /// `again`, first the redactions and the reactions the homeserver failed
+    /// to take are tried again, in their order.
+    fn local_reactions(
+        &mut self,
+        taken: Vec<(Reaction, Option<String>)>,
+        agents: &[Agent],
+        again: bool,
+    ) {
+        if again {
+            self.retry(REACT_AGAIN, RETRY_MAX, Self::react_again);
         }
         let mut last: IndexMap<(String, String), Put> = IndexMap::new();
         for (reaction, cwd) in taken {
@@ -1679,21 +1751,45 @@ impl Bot {
                 last.insert(at, put);
             }
         }
-        let mut waiting: HashSet<(String, String)> = HashSet::new();
-        for put in puts.into_iter().chain(last.into_values()) {
-            let at = (put.pane.clone(), put.target.clone());
-            if waiting.contains(&at) {
+        for put in last.into_values() {
+            let waits = self
+                .failed_reactions
+                .iter()
+                .any(|p| p.pane == put.pane && p.target == put.target);
+            if waits {
                 self.failed_reactions.push(put);
-            } else if !self.local_reaction(put) {
-                waiting.insert(at);
+            } else {
+                // One that fails is kept and logged
+                let _ = self.local_reaction(put);
             }
         }
     }
 
+    /// Redacts and puts again what the homeserver failed to take, in order,
+    /// but what is too old; the first failure.
+    fn react_again(&mut self) -> Result<()> {
+        let mut done = self.redact_again();
+        let mut waiting: HashSet<(String, String)> = HashSet::new();
+        for put in std::mem::take(&mut self.failed_reactions) {
+            if self.stale_reaction(&put.pane, put.at) {
+                self.forget_txn(&put);
+                continue;
+            }
+            let at = (put.pane.clone(), put.target.clone());
+            if waiting.contains(&at) {
+                self.failed_reactions.push(put);
+            } else if let Err(err) = self.local_reaction(put) {
+                waiting.insert(at);
+                done = done.and(Err(err));
+            }
+        }
+        done
+    }
+
     /// Puts, replaces or clears one reaction of an agent in the room of its
-    /// message. False when the homeserver failed to take it; it is kept for
-    /// the next take.
-    fn local_reaction(&mut self, put: Put) -> bool {
+    /// message. The error when the homeserver failed to take it; it is kept
+    /// for the next try.
+    fn local_reaction(&mut self, put: Put) -> Result<()> {
         let chat = self.state.spawned.get(&put.pane).cloned();
         let room = self.state.delivered_rooms.get(&put.target).cloned();
         let by = match (&room, chat.as_ref()) {
@@ -1707,24 +1803,25 @@ impl Bot {
                 "reaction for \"{pane}\" dropped: the message is not in its chat"
             ));
             self.forget_txn(&put);
-            return true;
+            return Ok(());
         };
         let Err(err) = self.put_reaction(&put, &room, by) else {
-            return true;
+            return Ok(());
         };
         if !put.again || !transient(&err) {
             self.log(&format!("error: {} react: {err}", put.pane));
         }
         if !transient(&err) {
-            return true;
+            return Ok(());
         }
         self.failed_reactions.push(Put { again: true, ..put });
-        false
+        Err(err)
     }
 
     /// Redacts again the replaced reactions the homeserver failed to
-    /// redact, until they are too old.
-    fn redact_again(&mut self) {
+    /// redact, until they are too old; the first failure.
+    fn redact_again(&mut self) -> Result<()> {
+        let mut done = Ok(());
         for unput in std::mem::take(&mut self.failed_redactions) {
             let label = format!("redact {}", unput.event);
             if self.stale_reaction(&unput.pane, unput.at) {
@@ -1734,7 +1831,10 @@ impl Bot {
             let by = unput.user.as_deref().map_or(As::Bot, As::User);
             let txn = self.txn(&label);
             match self.matrix.redact(&unput.room, by, &txn, &unput.event) {
-                Err(err) if transient(&err) => self.failed_redactions.push(unput),
+                Err(err) if transient(&err) => {
+                    self.failed_redactions.push(unput);
+                    done = done.and(Err(err));
+                }
                 Err(err) => {
                     self.txns.shift_remove(&label);
                     self.log(&format!("error: {} react: {err}", unput.pane));
@@ -1744,6 +1844,7 @@ impl Bot {
                 }
             }
         }
+        done
     }
 
     /// Forgets the transaction id of a reaction that is dropped, so that
@@ -1829,7 +1930,8 @@ impl Bot {
     /// Puts the reaction of an agent on the owner's message in `room`, as
     /// `by`, in place of the one it put there before; or clears that one.
     /// A clear the homeserver refuses forgets the reaction. A replaced
-    /// reaction the homeserver failed to redact is redacted again later.
+    /// reaction is redacted also when the state cannot be saved; one the
+    /// homeserver failed to redact is redacted again later.
     fn put_reaction(&mut self, put: &Put, room: &str, by: As) -> Result<()> {
         let old = self.state.reactions.get(&put.target).cloned();
         let Some(key) = &put.key else {
@@ -1872,7 +1974,10 @@ impl Bot {
         while self.state.reactions.len() > SENT_MAX {
             self.state.reactions.shift_remove_index(0);
         }
-        self.save()?;
+        // The old reaction goes all the same: the new one is on the message
+        if let Err(err) = self.save() {
+            self.log(&format!("error: {err}"));
+        }
         self.log(&format!("{} react {key}", put.pane));
         if let Some(old) = old {
             self.redact_reaction(&put.pane, put.at, room, by, old.event);
@@ -1916,7 +2021,8 @@ impl Bot {
     }
 
     /// Hands a prompt from the machine to its agent. While the agent works
-    /// or waits on a choice, the prompt goes back to the queue, up to
+    /// or waits on a choice, or the answer to a prompt from the chat is not
+    /// posted yet, the prompt goes back to the queue, up to
     /// `STALE` after it was queued; `waited` holds those that went back in
     /// the take before. One with the agent and text of a prompt sent or
     /// put back before it in this take, kept in `taken`, is dropped.
@@ -1926,7 +2032,7 @@ impl Bot {
         agents: &[Agent],
         waited: &[Prompt],
         taken: &mut Vec<(String, String)>,
-    ) -> Result<()> {
+    ) {
         let to = prompt.cwd.as_deref().unwrap_or(&prompt.agent);
         let dropped = |why: String| format!("prompt for \"{to}\" dropped: {why}");
         let minutes = STALE.as_secs_f64() / 60.0;
@@ -1934,13 +2040,13 @@ impl Bot {
         let waits = waited.contains(prompt);
         if stale && !waits {
             self.log(&dropped(format!("older than {minutes:.0} minutes")));
-            return Ok(());
+            return;
         }
         let a = match addressee(prompt, agents) {
             Ok(a) => a,
             Err(n) => {
                 self.log(&dropped(format!("it matches {n} agents")));
-                return Ok(());
+                return;
             }
         };
         let pane = a.pane_id.as_str();
@@ -1948,38 +2054,38 @@ impl Bot {
             self.log(&format!(
                 "{pane} prompt dropped: it was busy for {minutes:.0} minutes"
             ));
-            return Ok(());
+            return;
         }
         if taken
             .iter()
             .any(|(p, text)| p == pane && *text == prompt.text)
         {
             self.log(&format!("{pane} prompt dropped: the same prompt waits"));
-            return Ok(());
+            return;
         }
+        // The held last message of a turn from the chat goes out first
         let busy = match a.status {
-            Status::Blocked => Some("waits on a choice"),
-            Status::Working => Some("works"),
+            Status::Blocked => Some("it waits on a choice"),
+            Status::Working => Some("it works"),
+            _ if self.state.pending.get(pane).is_some_and(|w| !w.local) => {
+                Some("its turn is not posted yet")
+            }
             _ => None,
         };
         if let Some(busy) = busy {
-            if let Some(dir) = &self.deps.inbox {
-                inbox::queue(dir, prompt)?;
-            }
+            self.requeue_prompt(prompt, pane, waits);
             taken.push((pane.to_owned(), prompt.text.clone()));
             self.waiting_prompts.push(prompt.clone());
             if !waits {
-                self.log(&format!("{pane} prompt waits: it {busy}"));
+                self.log(&format!("{pane} prompt waits: {busy}"));
             }
-            return Ok(());
+            return;
         }
         let turn = self.turn(a);
         if let Err(err) = herdr::prompt(self.deps.herdr.as_mut(), pane, &prompt.text) {
             self.log(&format!("error: {pane} prompt: {err}"));
-            if let Some(dir) = &self.deps.inbox {
-                inbox::queue(dir, prompt)?;
-            }
-            return Ok(());
+            self.requeue_prompt(prompt, pane, true);
+            return;
         }
         taken.push((pane.to_owned(), prompt.text.clone()));
         self.log(&format!("{pane} local {}", prompt.text.chars().count()));
@@ -1995,7 +2101,24 @@ impl Bot {
             },
         );
         self.waiting(pane).local = true;
-        if saved { self.save() } else { Ok(()) }
+        if saved && let Err(err) = self.save() {
+            self.log(&format!("error: prompts: {err}"));
+        }
+    }
+
+    /// Puts a prompt from the machine back in the queue; one that cannot
+    /// go back waits in memory for the next take, logged unless it `waits`
+    /// already.
+    fn requeue_prompt(&mut self, prompt: &Prompt, pane: &str, waits: bool) {
+        let Some(dir) = &self.deps.inbox else {
+            return;
+        };
+        if let Err(err) = inbox::queue(dir, prompt) {
+            if !waits {
+                self.log(&format!("error: {pane} prompt: {err}"));
+            }
+            self.unqueued.push(prompt.clone());
+        }
     }
 
     /// The agent of the message replied to, else the attached one; else
@@ -2121,10 +2244,22 @@ impl Bot {
             other => other?,
         }
         self.log(&format!("{pane} {kind} {}", text.chars().count()));
-        // A key may walk a choice that stays on screen, and is no text the
-        // agent has
-        if kind != Delivery::Key {
-            self.end_choice(pane);
+        // A key may walk a choice that stays on screen: the next key goes to
+        // it as shown, a reaction on its message no longer does
+        let walked = self.state.asked.get(pane).map(|asked| asked.shown.clone());
+        self.end_choice(pane);
+        if matches!(kind, Delivery::Key | Delivery::Answer) {
+            self.answers.extend(events.iter().map(|(id, _)| id.clone()));
+            while self.answers.len() > SENT_MAX {
+                self.answers.shift_remove_index(0);
+            }
+        }
+        if kind == Delivery::Key {
+            if let Some(shown) = walked {
+                let asked = Asked { event: None, shown };
+                self.state.asked.insert(pane.to_owned(), asked);
+            }
+        } else {
             for (id, text) in events {
                 self.remember(id, pane, text, chat);
             }

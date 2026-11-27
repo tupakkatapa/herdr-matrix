@@ -35,10 +35,12 @@ The detailed rules of the bot. [README.md](README.md) explains the model and the
 - An edit of a message changes what the agent gets:
   - A kept message changes before the bot sends it.
   - The agent that got the message gets a correction: the old text and the new one. No other agent gets it.
-  - When the message reached no agent, as a command or a key, the bot sends nothing and says `That message did not reach an agent, so the correction was not sent. Send it as a new message.`
+  - When the message reached no agent, as a command, the bot sends nothing and says `That message did not reach an agent, so the correction was not sent. Send it as a new message.`
+  - A key or an answer to a choice stays as sent. The bot says quietly `That answer to a choice is sent. The edit does not change it.` It knows these answers only while it runs.
   - When the agent that got the message is not running, the bot sends nothing and says `<name> is not running; your correction was not sent.`
   - An edited command does not run. The bot says `An edited command does not run. Send it as a new message.`
-  - An agent that waits on a choice gets the correction when it no longer waits. The bot says quietly `<name> waits on a choice; your correction goes to it after that.` When the agent still waits after 10 minutes, or is gone then, the bot says `<name> did not take your correction.`
+  - An agent that waits on a choice gets the correction when it no longer waits. The bot says quietly `<name> waits on a choice; your correction goes to it after that.` When the agent still waits after 10 minutes, or is gone then, the bot says `<name> did not get your correction. Send it as a new message.`
+  - A correction for an agent that has notes waiting goes after them. The bot says quietly `<name> has notes waiting; your correction goes to it after them.`
 - When you delete a message that the bot still holds, a kept message or a file that waits for more, the bot drops it and says `Dropped the deleted message; it was not sent.` When an agent got the message, the bot tells that agent that you deleted it. An agent that waits on a choice is told when it no longer waits. An agent that is not running is not told.
 - The bot keeps which agent got each of your last 200 messages, also over a restart. It keeps their text only while it runs: after a restart, a correction takes the old text from the homeserver, and a deletion names no text.
 - The bot cannot read stickers, polls, encrypted messages and other kinds of event. It says so, and sends the agent nothing. About encrypted messages, it says so once in 10 minutes in each chat. An emote (`/me`) and a location go to the agent as text. The bot ignores a notice.
@@ -50,12 +52,23 @@ The [agent guide](guide.md) holds facts of the bot only. Your own rules for the 
 
 - The read-only option `programs.herdr.matrix.guide` is its path in the package.
 - A confined agent gets it by default: `sandbox.guide` binds it read-only in the agent's state directory, as `CLAUDE.md` for Claude Code and `AGENTS.md` for pi. Each kind reads that file as its own instructions.
-- The command leaves the guide out when `sandbox.files` sets an instruction file of the kind (for pi: `AGENTS.md`, `AGENTS.MD`, `CLAUDE.md` or `CLAUDE.MD`), or when such a file in the state directory is not empty. Then put the guide in that file yourself, as for an agent without a sandbox. `/nix/store` is readable in the sandbox.
+- The command leaves the guide out when `sandbox.files` sets an instruction file of the kind (for pi: `AGENTS.md`, `AGENTS.MD`, `CLAUDE.md` or `CLAUDE.MD`), or when such a file in the state directory is not empty or is a symlink. Then put the guide in that file yourself, as for an agent without a sandbox. `/nix/store` is readable in the sandbox.
 - An agent without a sandbox gets the guide from you. Claude Code imports it with one `@<path>` line in `~/.claude/CLAUDE.md`. pi has no import: the guide is its `~/.pi/agent/AGENTS.md`, or you append it to yours.
+- Add the import line to the `CLAUDE.md` that you keep. Its path is the value of `programs.herdr.matrix.guide`:
+
+  ```text
+  @/nix/store/<hash>-herdr-matrix-<version>/share/herdr-matrix/guide.md
+  ```
+
+- Use `home.file` only for a file that Home Manager owns: it replaces the file.
 
 ```nix
-# Claude Code: add the line to your CLAUDE.md
+# Claude Code, a CLAUDE.md that Home Manager owns: the import alone
 home.file.".claude/CLAUDE.md".text = ''
+  @${config.programs.herdr.matrix.guide}
+'';
+# Claude Code, with a CLAUDE.md of your own
+home.file.".claude/CLAUDE.md".text = builtins.readFile ./CLAUDE.md + ''
   @${config.programs.herdr.matrix.guide}
 '';
 # pi
@@ -71,9 +84,11 @@ home.file.".pi/agent/AGENTS.md".source = pkgs.concatText "AGENTS.md" [ ./AGENTS.
 - A question with several parts, or with options to tick, takes one key at a time (`up`, `down`, `space`, `enter`); `!screen` shows where you are.
 - The message that shows a choice mentions you, so your client marks it. No other message of the bot mentions you.
 - A choice with a numbered list gets the reactions 1️⃣ to 9️⃣, one for each option, 9 at most. They come from the sender of the message: the bot in the main chat, the agent's contact in its own chat. A question with several parts, or with options to tick, and a choice with no numbered list get none.
-- Tap a number to pick that option. A number that the choice has no option for makes the bot say quietly `That choice has no option <n>.` For a choice in several messages, the numbers are on the last one, and a 👍 counts there.
-- When the choice ends (an answer from the chat or the terminal, a new choice, or the agent ends), the bot removes its numbers. Your own tap stays. A numbered list without its numbers is a choice that is over. The bot knows the numbers only while it runs: the numbers of a choice shown before a restart stay on its message. A tap on them still answers while the choice is open.
-- A number reaction that the homeserver fails to take is tried again at each poll while the choice is open. It does not hold up the choice: a typed answer or a tap works without it. A removal that the homeserver fails to take is tried again at each poll, within 10 minutes.
+- Tap a number to pick that option. A number that the choice has no option for makes the bot say quietly `That choice has no option <n>.`
+- For a choice in several messages, the numbers are on the last one. A reaction on an earlier message of the choice counts as on the last. After a restart of the bot, only the last message counts.
+- When the choice ends (a key or an answer from the chat, an answer from the terminal, a new choice, or the agent ends), the bot removes its numbers. Your own tap stays. A numbered list without its numbers is a choice that is over. The bot knows the numbers only while it runs: the numbers of a choice shown before a restart stay on its message. A tap on them still answers while the choice is open.
+- A reaction on a choice that is over makes the bot say quietly `That choice is no longer open. Nothing was sent.` So does a tap after a key that you wrote, or a tap while the agent no longer waits. When the agent still waits after your key, the bot shows the choice again at the next poll.
+- A number reaction that the homeserver fails to take is tried again while the choice is open, at growing intervals. It does not hold up the choice: a typed answer or a tap works without it. A removal that the homeserver fails to take is tried again the same way, within 10 minutes.
 - The keys are `1`-`9`, `y`, `n`, `enter`, `esc`, `tab`, `space`, `up`, `down`, `left` and `right`.
 - For a choice on the screen, write a key or one of these words for it:
 
@@ -86,7 +101,7 @@ home.file.".pi/agent/AGENTS.md".source = pkgs.concatText "AGENTS.md" [ ./AGENTS.
   | `esc` | `escape`, `cancel` |
 
   Capitals, spaces around the word and a closing punctuation mark do not matter: `Yes!` is `y`.
-- A 👍 of any skin tone on the message that shows the choice picks its first option, also on a choice without numbers. For 👍 on other messages, see [Reactions](#reactions).
+- A 👍 of any skin tone on the message that shows the choice picks its first numbered option. On a choice without numbered options, the bot sends nothing and says quietly `That choice has no numbered options. Answer with one key: <keys>.` For 👍 on other messages, see [Reactions](#reactions).
 - An answer goes only to the choice the chat showed. When the choice changed, the bot sends nothing, says so and shows the new choice. When the chat has not shown the choice yet, the bot shows it first.
 
 ## Spoken messages
@@ -154,23 +169,26 @@ herdr-matrix react <emoji> [--to <words>]
 herdr-matrix react --clear [--to <words>]
 ```
 
-- The reaction goes on your newest message that this agent got: a text, a voice message or a file. With `--to`, it goes on the newest of them whose text holds the words. `--to` looks in the whole text: the transcript of a voice message, the caption of a file. Case, runs of spaces and quote marks do not matter.
+- The reaction goes on your newest message that this agent got: a text, a voice message or a file. With `--to`, it goes on the newest of them whose text holds the words. `--to` looks in the whole text: the transcript of a voice message, the caption of a file. Case, runs of spaces and a `>` at the start of a line do not matter.
 - `--to` finds only messages that came since the bot started. Without `--to`, the command works after a restart too.
 - The reaction shows from the agent: from its contact in its own chat, from the bot in the main chat. The agent reacts only in these two chats, and only to your messages that it got.
 - Each agent has one reaction on a message. A new emoji replaces the old one. The same emoji again does nothing. `--clear` removes the reaction.
 - The command works only in a herdr pane: the bot finds the agent by `HERDR_PANE_ID`. It refuses text, such as `LGTM`, with `<key>: not an emoji` and exit code 1. An emoji has no letter, no space and 32 characters at most.
 - The command queues the reaction and exits 0. The bot puts it within one poll (3 s), takes 5 at a time, and the last for one message wins. It does not answer the command.
 - A reaction is silent. It starts no turn and works while the agent works or waits on a choice.
-- The bot drops a reaction when the agent is gone, when no message matches, or when it is older than 10 minutes. The journal says why. A reaction that the homeserver fails to take (no connection, or a 5xx answer) is tried again at each poll, within 10 minutes, before a newer one for the same message. The removal of a replaced reaction is tried again the same way.
+- The bot drops a reaction when the agent is gone, when no message matches, or when it is older than 10 minutes. The journal says why. A reaction that the homeserver fails to take (no connection, or a 5xx answer) is tried again at growing intervals, within 10 minutes, before a newer one for the same message. The removal of a replaced reaction is tried again the same way.
 
 The [agent guide](#agent-guide) tells the agent how to use it.
 
 ### To the agent
 
 - A reaction on a message of an agent goes to that agent as a note: the reaction, the start of the message, and a line that says that a reaction is feedback, not an answer to a choice and not an instruction. A 👍 is a note too, except on a choice.
-- A number (1️⃣ to 9️⃣) or a 👍 on the message that shows an open choice answers it; see [Choices](#choices). Another reaction there makes the bot say quietly `Only a number or a 👍 answers a choice by reaction.` On a choice that ended, each reaction makes the bot say quietly `That choice is over. Send your answer as a message.` No reaction on a choice goes to the agent.
+- A number (1️⃣ to 9️⃣) or a 👍 on the message that shows an open choice answers it; see [Choices](#choices). Another reaction there makes the bot say quietly `Only a number or a 👍 answers a choice by reaction.` On a choice that ended, each reaction makes the bot say quietly `That choice is no longer open. Nothing was sent.` No reaction on a choice goes to the agent.
+- A reaction on a message that a version before the state file had a `version` posted gets no note. A 👍 there still picks the first numbered option of an open choice.
 - When you remove a reaction, the agent that got the note is told: `I removed my reaction <emoji> from this message in our chat:`, with the start of the message. When you remove a number or a 👍 that picked an option, the bot says quietly `The choice is already answered; the removed reaction does not undo it.` The bot knows your reactions only while it runs.
-- When the agent is not running, the bot says quietly `<name> is not running; your reaction was not sent.` When it waits on a choice, the bot says quietly `<name> waits on a choice; your reaction goes to it after that.` and sends the note, or the note of a removed reaction, when the agent no longer waits. When the agent still waits after 10 minutes, or is gone then, the bot drops the note silently. When you remove a reaction whose note still waits, the bot drops the note. A removed reaction for an agent that is not running is silent.
+- When the agent is not running, the bot says quietly `<name> is not running; your reaction was not sent.` A removed reaction for an agent that is not running is silent.
+- When the agent waits on a choice, the bot holds the note until the agent no longer waits, and says quietly `<name> waits on a choice; your reaction goes to it after that.` For a removed reaction, it says `<name> waits on a choice; the removal of your reaction goes to it after that.` A note for an agent that has notes waiting goes after them: `<name> has notes waiting; your reaction goes to it after them.`
+- When the agent still waits after 10 minutes, or is gone then, the bot drops the note and says quietly `<name> did not get your reaction.` or `<name> did not get the removal of your reaction.` When you remove a reaction whose note still waits, the bot drops the note silently.
 - In an agent's own chat, only that agent gets a note. A notice of the bot that speaks for one agent, for example `Could not send to <name>…`, counts as a message of that agent. A reaction on your own message, or on a notice that names no agent, does nothing.
 
 ## Starting agents
@@ -279,11 +297,12 @@ herdr-matrix prompt --cwd <dir> <text>...
 
 - The command queues the prompt and exits. It names the agent like `!attach`, or by its working directory.
 - The bot hands the text to the agent as written, without `[Element]`. It posts the last message of the turn in the agent's own chat, else in the main chat.
-- While the agent works or waits on a choice, the prompt waits in the queue. The bot hands it over when the agent is idle, and drops it 10 minutes after it was queued.
+- While the agent works or waits on a choice, the prompt waits in the queue. It waits too while the last message of a turn from the chat is not posted yet. The bot hands it over when the agent is idle, and drops it 10 minutes after it was queued.
+- While prompts wait, the bot looks at the queue once per poll (3 s).
 - Prompts with the same text for one agent that wait together go as one prompt.
 - The bot drops the prompt when the name matches no agent or several.
 - A prompt that waits stays in the queue over a restart of the bot.
-- When herdr fails to take the prompt, it goes back to the queue.
+- When herdr fails to take the prompt, it goes back to the queue. A prompt that cannot go back to the queue waits in memory; the journal says so once.
 - Home Manager puts the binary on your `PATH`. A systemd unit, whose `PATH` is not yours, uses `${config.programs.herdr.matrix.package}/bin/herdr-matrix`.
 
 ## Agent kinds
@@ -361,6 +380,9 @@ herdr-matrix help                           this text
 | `herdr-matrix chats` says `the homeserver answered 401 M_UNKNOWN_TOKEN` | The token in `gate.tokenFile` is wrong, or its session logged out. | Put a token of a live session in the file. |
 | The chat says `Some of your messages did not reach me. Send them again.` | More messages came between two syncs than the bot could read: over 1000, or the homeserver refused the read. The journal shows `error: gap in <room>: <why>`. | Send the messages again. |
 | `herdr-matrix chats` fails otherwise | | Read `journalctl -u 'herdr-matrix-gate-*'`: one line per request, the command and `ok` or the error. |
+| A confined agent stops with `XDG_RUNTIME_DIR is not set; allow.ports needs it` | The command of an agent with `allow.ports` runs outside a session of your user, for example through `sudo`. | Start it in a herdr pane of your session. |
+| A confined agent stops with `the sockets of allow.ports are not up` | The user sockets of `allow.ports` do not run. | Run `systemctl --user start herdr-matrix-port-<id>-<port>.socket`. |
+| The journal shows `queue <dir> emptied: more than 1000 entries` | A queue of `herdr-matrix prompt`, `send` or `react` held more than 1000 entries. The bot removed them all. | Find the program that floods the queue. |
 
 Files:
 
@@ -379,5 +401,7 @@ Files:
 - The homeserver keeps its own copy of each file. The files on this machine are readable by your user; see [Files](#files).
 - The bot works on one thread. While it moves a file, it answers no chat, up to 1 minute. While it hears a voice message, it answers no chat either: up to 1 minute to fetch the recording, then up to 2 minutes each for `ffmpeg` and `whisper-cli`. Pictures from the agent post without a thumbnail; the homeserver makes one.
 - The last message of a turn comes 0.5 s to 1 s after herdr reports the agent idle. While a turn is under way, the bot polls herdr every 0.5 s; otherwise every 3 s, which is also the delay of an away notice and of a prompt from the machine. herdr's own idle detection and the homeserver add to it.
-- The bot keeps the 5 s wait of files, the kept message of a chat without an agent, and the corrections and notes that wait for the end of a choice in memory; a restart loses them. While the bot is down, a change of an agent's state is not reported, also with away on.
+- The bot keeps the 5 s wait of files, the kept message of a chat without an agent, the corrections and notes that wait for the end of a choice, and a prompt from the machine that cannot go back to its queue in memory; a restart loses them. While the bot is down, a change of an agent's state is not reported, also with away on.
+- A queue of `herdr-matrix prompt`, `send` or `react` holds 1000 entries at most. The bot empties a queue with more, and says so in the journal.
+- The bot knows an agent by herdr's pane id. See [What is not enforced](SECURITY.md#what-is-not-enforced).
 - An outage shows only in `journalctl --user -u herdr-matrix`.

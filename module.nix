@@ -79,7 +79,7 @@ let
         default = true;
         description = ''
           Give the agent {option}`programs.herdr.matrix.guide`, how the chat works, as its instructions: `CLAUDE.md` in the state directory for Claude Code, `AGENTS.md` for pi. The command binds it read-only at each start.
-          The command leaves it out when {option}`programs.herdr.matrix.agents.<name>.sandbox.files` sets an instruction file of the kind (`CLAUDE.md` for Claude Code; `AGENTS.md`, `AGENTS.MD`, `CLAUDE.md` or `CLAUDE.MD` for pi), and when such a file in the state directory is not empty. Then import or append the guide in that file.
+          The command leaves it out when {option}`programs.herdr.matrix.agents.<name>.sandbox.files` sets an instruction file of the kind (`CLAUDE.md` for Claude Code; `AGENTS.md`, `AGENTS.MD`, `CLAUDE.md` or `CLAUDE.MD` for pi), and when such a file in the state directory is not empty or is a symlink. Then import or append the guide in that file.
         '';
       };
       allow = {
@@ -331,9 +331,10 @@ let
       fi
     '' + lib.optionalString guided ''
       # An empty file is the mount point of an earlier start; another file
-      # there is the owner's or the agent's own, and stays
+      # there is the owner's or the agent's own, and stays. So does a
+      # symlink, which the agent can make: a bind onto it stops the start.
       guide=()
-      if ${lib.concatMapStringsSep " && " (path: "[ ! -s ${lib.escapeShellArg path} ]") instructions}; then
+      if ${lib.concatMapStringsSep " && " (path: "[ ! -L ${lib.escapeShellArg path} ] && [ ! -s ${lib.escapeShellArg path} ]") instructions}; then
         guide=(--ro-bind ${lib.escapeShellArgs [ "${cfg.matrix.guide}" (lib.head instructions) ]})
       fi
     '' + ''
@@ -404,7 +405,7 @@ in
         type = lib.types.str;
         example = "@alice:example.org";
         description = ''
-          The only Matrix user the bot listens to and invites. The bot takes the owner's prompts, files, voice messages and answers. While away is on (`!away`), it posts each agent that stops or waits.
+          The only Matrix user the bot listens to and invites. The bot takes the owner's prompts, files, voice messages, answers, replies, edits, deletions and reactions. While away is on (`!away`), it posts each agent that stops or waits.
           To replace a lost chat, invite the bot to a new direct chat with only this user.
         '';
       };

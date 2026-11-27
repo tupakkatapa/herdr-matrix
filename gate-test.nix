@@ -21,6 +21,12 @@ let
     }
     online() { (exec 3<>/dev/tcp/127.0.0.1/8008) 2>/dev/null; }
 
+    # A start beside a symlink at the instruction file, as `linked`
+    if [ "$me" = linked ]; then
+      [ -L "$CLAUDE_CONFIG_DIR/CLAUDE.md" ] || fail "no symlink"
+      echo "probed $me"
+      exit 0
+    fi
     absent $home/secret $home/.config /run/agenix /nix/var
     [ "$(cat /proc/$PPID/comm)" = bwrap ] || fail "started by $(cat /proc/$PPID/comm)"
     for agent in bare nora mia; do
@@ -29,8 +35,8 @@ let
     [ "$PWD" = "$home/$me" ] || fail "in $PWD"
     touch "$home/$me/made"
     case $me in
-      bare) kind=pi state=''${PI_CODING_AGENT_DIR-} other=''${CLAUDE_CONFIG_DIR-} ;;
-      *) kind=claude state=''${CLAUDE_CONFIG_DIR-} other=''${PI_CODING_AGENT_DIR-} ;;
+      bare) kind=pi state=''${PI_CODING_AGENT_DIR-} other=''${CLAUDE_CONFIG_DIR-} instructions=AGENTS.md ;;
+      *) kind=claude state=''${CLAUDE_CONFIG_DIR-} other=''${PI_CODING_AGENT_DIR-} instructions=CLAUDE.md ;;
     esac
     [ "$state" = "$home/.local/state/herdr-matrix/agents/$me/$kind" ] || fail "state $state"
     [ -z "$other" ] || fail "state of another kind: $other"
@@ -42,10 +48,21 @@ let
     [ -z "''${HERDR_PANE_ID-}''${XDG_RUNTIME_DIR-}" ] || fail "environment of the pane"
     never grep -qsx sleep /proc/[0-9]*/comm
     echo data > /tmp/shot.png
+    if [ "$me" = nora ]; then
+      [ "$(cat "$state/CLAUDE.md")" = "nora's own" ] || fail "own instructions"
+    else
+      [ "$(cat "$state/$instructions")" = "$(herdr-matrix guide)" ] || fail "guide at $instructions"
+    fi
+    never tee -a "$state/$instructions" </dev/null
+    reactions=$home/.cache/herdr-matrix/reactions
 
     case $me in
       bare)
-        absent /run/herdr-matrix-gate $home/.cache/herdr-matrix/uploads
+        absent /run/herdr-matrix-gate $home/.cache/herdr-matrix/uploads "$reactions"
+        [ -z "''${HERDR_MATRIX_REACTIONS-}" ] || fail "HERDR_MATRIX_REACTIONS ''${HERDR_MATRIX_REACTIONS-}"
+        code=0
+        herdr-matrix react 👀 >/dev/null 2>&1 || code=$?
+        [ "$code" = 1 ] || fail "react without the grant: exit $code"
         refused "herdr-matrix: the gate is not set up for this user" herdr-matrix chats rooms
         refused "herdr-matrix: send works only in a herdr pane: HERDR_PANE_ID is not set" herdr-matrix send /tmp/shot.png
         never online
@@ -73,6 +90,7 @@ let
         absent /run/user
         [ "$(ls /run/herdr-matrix-gate)" = alice.nora ] || fail "gate sockets"
         absent $home/.cache/herdr-matrix/uploads
+        [ "$(ls "$reactions")" = nora ] || fail "reaction queues of others"
         rooms=$(herdr-matrix chats rooms)
         grep -qF '!bridged:x' <<<"$rooms" || fail "$rooms"
         never grep -qF '!other:x' <<<"$rooms"
@@ -94,6 +112,11 @@ let
         herdr-matrix chats send '!other:x' hi
         refused "herdr-matrix: not a bridged chat" herdr-matrix chats send '!herdr:x' hi
         herdr-matrix send /tmp/shot.png Look
+        [ "$(ls "$reactions")" = mia ] || fail "reaction queues of others"
+        herdr-matrix react 👀
+        queued=("$reactions"/mia/*.json)
+        [ "''${#queued[@]}" = 1 ] || fail "reactions: ''${queued[*]}"
+        [ -f "''${queued[0]}" ] || fail "no reaction queued"
         online
         ;;
     esac
@@ -190,7 +213,7 @@ pkgs.testers.runNixOSTest {
               enable = true;
               program = [ "${probe}" ];
               files."models.json" = pkgs.writeText "models.json" (builtins.toJSON { providers = { }; });
-              allow = { network = false; sendFiles = false; ports."11434" = "127.0.0.1:8080"; };
+              allow = { network = false; sendFiles = false; react = false; ports."11434" = "127.0.0.1:8080"; };
             };
           };
           nora = {
@@ -198,6 +221,7 @@ pkgs.testers.runNixOSTest {
             sandbox = {
               enable = true;
               program = [ "${probe}" ];
+              files."CLAUDE.md" = pkgs.writeText "CLAUDE.md" "nora's own";
               allow = { network = false; sendFiles = false; chats = { read = true; rooms = [ "!bridged:x" ]; }; };
             };
           };
@@ -301,6 +325,15 @@ pkgs.testers.runNixOSTest {
     machine.succeed("test \"$(stat -c %a /run/user/1000/herdr-matrix/ports/bare/11434)\" = 600")
     machine.succeed("test -f /home/alice/.local/state/herdr-matrix/agents/bare/pi/models.json")
     machine.succeed("test ! -s /home/alice/.local/state/herdr-matrix/agents/bare/pi/models.json")
+    entry = json.loads(machine.succeed("cat /home/alice/.cache/herdr-matrix/reactions/mia/*.json"))
+    assert (entry["pane"], entry["key"]) == ("", "👀"), entry
+    machine.succeed(
+        "sudo -u alice sh -c 'cd ~/.local/state/herdr-matrix/agents/mia/claude && rm -f CLAUDE.md && ln -s /nowhere CLAUDE.md'"
+    )
+    linked = machine.succeed(
+        "sudo -u alice env XDG_RUNTIME_DIR=/run/user/1000 /etc/profiles/per-user/alice/bin/herdr-matrix-agent-mia linked 2>&1"
+    )
+    assert linked.strip().endswith("probed linked"), linked
     machine.succeed("systemctl cat herdr-matrix-gate-alice.nora.socket herdr-matrix-gate-alice.mia.socket")
     machine.fail("systemctl cat herdr-matrix-gate-alice.bare.socket")
   '';

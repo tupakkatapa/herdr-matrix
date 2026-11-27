@@ -19,6 +19,8 @@ pub const TRANSFER_TIMEOUT: Duration = Duration::from_mins(1);
 pub const SYNC_WAIT: Duration = Duration::from_secs(3);
 /// How long the fetch of one event may take
 const EVENT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the read of one page of missed events may take
+const PAGE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a typing notice lasts unless renewed
 pub const TYPING_TIMEOUT: Duration = Duration::from_secs(10);
 /// The wait after a rate limit that names none, and the longest one
@@ -854,7 +856,7 @@ pub trait Api: Matrix {
             &format!("/rooms/{}/messages", quote(room)),
             None,
             &query,
-            DEFAULT_TIMEOUT,
+            PAGE_TIMEOUT,
         )?;
         let end = resp.get("end").and_then(Value::as_str).map(str::to_owned);
         match resp.get_mut("chunk").map(Value::take) {
@@ -921,6 +923,13 @@ mod tests {
         fn next_txn(&mut self) -> String {
             String::new()
         }
+    }
+
+    #[test]
+    fn page_of_a_gap_waits_ten_seconds_at_most() {
+        let mut matrix = Timed(Vec::new());
+        assert!(matrix.messages("!r:e.org", As::Bot, "p0", "n").is_err());
+        assert_eq!(matrix.0, [Duration::from_secs(10)]);
     }
 
     #[test]

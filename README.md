@@ -9,15 +9,16 @@ A Matrix chat with the coding agents that [herdr](https://github.com/ogulcanceli
 - **One chat, one agent at a time**: what you write goes to the attached agent, and what it says comes back as it works
 - **Away notices**: after `!away`, every agent that stops or waits on a choice posts in the chat
 - **Choices**: questions and permission prompts come as numbered lists; tap a number to answer
-- **Files and voice**: pictures and files go to the agent; voice messages are transcribed and count as written
+- **Files and voice**: pictures and files go to the agent; voice messages are transcribed and count as written, once you set [`transcribe.model`](REFERENCE.md#voice-model)
+- **Replies, edits and deletions**: a reply goes to the agent of its message; an edit or a deletion of your message reaches the agent that got it
 - **Files from the agent**: `herdr-matrix send` posts a file in the agent's chat
 - **Reactions**: in both directions; `herdr-matrix react` is the agent's side
 - **Own chats**: an agent can have a direct chat of its own, as a user named after the agent
 - **Silent turns**: an agent that answers `NOOP` posts nothing, so a routine check can stay quiet
 - **Prompts from the machine**: `herdr-matrix prompt` prompts an agent, for example on a schedule
 - **Settings per agent**: the name, picture, own chat and start of the agent that works in a folder
-- **Chats for the agents**: agents read, search and send in your bridged chats, through a gate that alone holds your token
-- **Confined agents**: an agent in a bubblewrap sandbox gets only what you grant
+- **Chats for the agents**: agents read, search and send in your bridged chats, through a gate that alone holds your token; see [SECURITY.md](SECURITY.md#chats-for-the-agents)
+- **Confined agents**: an agent in a bubblewrap sandbox gets only what you grant; see [SECURITY.md](SECURITY.md#confined-agents)
 - **Agent kinds**: full support for Claude Code and pi; the screen of each other agent that herdr knows
 - **Agent guide**: `herdr-matrix guide` tells an agent how the chat works
 
@@ -109,6 +110,8 @@ A Matrix chat with the coding agents that [herdr](https://github.com/ogulcanceli
    systemctl --user status herdr-matrix
    journalctl --user -u herdr-matrix -f
    ```
+
+   When it does not start, see [Troubleshooting](REFERENCE.md#troubleshooting).
 
 6. **Accept the invite.** At its first start, the bot invites `owner` to a direct chat. Accept it, then send `!help`.
 

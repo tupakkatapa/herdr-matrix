@@ -187,6 +187,7 @@ fn dropped_local_prompts() {
         .insert(("agent".into(), "prompt".into()));
     local(&t, "repo-wA", "s3cret", now - 1.0);
     local(&t, "wA:p1", "s3cret", now);
+    t.advance(3.0);
     t.bot.local().expect("local");
     assert_eq!(t.herdr.did("prompt").len(), 2);
     assert_eq!(
@@ -200,6 +201,7 @@ fn dropped_local_prompts() {
 
     t.clear_log();
     fs::set_permissions(t.inbox(), fs::Permissions::from_mode(0o755)).expect("chmod");
+    t.advance(3.0);
     t.bot.tick().expect("tick");
     let lines = t.log_lines();
     assert!(
@@ -270,6 +272,7 @@ fn local_prompt_for_a_working_agent_waits() {
     assert_eq!(fs::read_dir(t.inbox()).expect("list").count(), 1);
     assert!(t.bot.state().pending.is_empty());
     t.set("wA:p1", "idle");
+    t.advance(3.0);
     t.bot.local().expect("local");
     t.bot.local().expect("local");
     assert_eq!(
@@ -292,10 +295,12 @@ fn same_waiting_prompt_goes_once() {
     t.bot.local().expect("local");
     local(&t, "repo-wA", "hourly", now - 1.0);
     local(&t, "repo-wA", "other", now);
+    t.advance(3.0);
     t.bot.local().expect("local");
     assert!(t.herdr.did("prompt").is_empty());
     t.set("wA:p1", "idle");
     t.set("wB:p1", "idle");
+    t.advance(3.0);
     t.bot.local().expect("local");
     assert_eq!(
         t.herdr.did("prompt"),
@@ -487,6 +492,84 @@ fn local_prompt_survives_a_failed_send() {
     );
     t.bot.local().expect("local");
     assert_eq!(t.herdr.did("prompt").len(), 2);
+}
+
+#[test]
+fn local_prompt_waits_until_the_turn_before_it_is_posted() {
+    let mut t = T::new();
+    t.prompted("Hello");
+    t.set("wA:p1", "working");
+    t.poll();
+    t.said("wA:p1", &[("u1", "old answer"), ("u2", "Answer.")], None);
+    t.poll();
+    t.set("wA:p1", "idle");
+    local(&t, "repo-wA", "wake", t.now());
+    t.clear_log();
+    t.bot.local().expect("local");
+    assert_eq!(t.prompts(), ["Hello"]);
+    assert_eq!(
+        t.log_lines(),
+        ["wA:p1 prompt waits: its turn is not posted yet"]
+    );
+    t.poll();
+    t.poll();
+    assert_eq!(t.last_msg(), "Answer.");
+    assert!(t.bot.state().pending.is_empty());
+    t.advance(3.0);
+    t.bot.local().expect("local");
+    assert_eq!(t.prompts(), ["Hello", "wake"]);
+}
+
+#[test]
+fn waiting_prompt_that_cannot_go_back_to_the_queue_is_kept() {
+    let mut t = T::new();
+    t.set("wA:p1", "working");
+    t.set("wB:p1", "idle");
+    t.poll();
+    let now = t.now();
+    local(&t, "repo-wB", "first", now - 1.0);
+    local(&t, "repo-wA", "wake", now);
+    let inbox = t.inbox();
+    t.herdr.0.borrow_mut().hook = Some(Box::new(move |args| {
+        if args[1] == "prompt" {
+            fs::set_permissions(&inbox, fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+    }));
+    t.clear_log();
+    t.bot.local().expect("local");
+    t.herdr.0.borrow_mut().hook = None;
+    let errors = |t: &T| {
+        t.log_lines()
+            .into_iter()
+            .filter(|l| l.starts_with("error: "))
+            .count()
+    };
+    assert_eq!(errors(&t), 1, "{:?}", t.log_lines());
+    fs::set_permissions(t.inbox(), fs::Permissions::from_mode(0o700)).expect("chmod");
+    t.advance(3.0);
+    t.bot.local().expect("local");
+    assert_eq!(errors(&t), 1, "{:?}", t.log_lines());
+    assert_eq!(fs::read_dir(t.inbox()).expect("list").count(), 1);
+    t.set("wA:p1", "idle");
+    t.advance(3.0);
+    t.bot.local().expect("local");
+    assert_eq!(t.prompts(), ["first", "wake"]);
+    assert_eq!(fs::read_dir(t.inbox()).expect("list").count(), 0);
+}
+
+#[test]
+fn waiting_prompt_is_taken_once_in_a_poll() {
+    let mut t = T::new();
+    t.set("wA:p1", "working");
+    t.poll();
+    local(&t, "repo-wA", "wake", t.now());
+    t.bot.local().expect("local");
+    t.herdr.0.borrow_mut().calls.clear();
+    for _ in 0..6 {
+        t.advance(0.5);
+        t.bot.local().expect("local");
+    }
+    assert_eq!(t.herdr.did("list").len(), 1, "{:?}", t.herdr.calls());
 }
 
 #[test]

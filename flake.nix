@@ -577,7 +577,7 @@
                   grep -qF -- "--setenv HERDR_MATRIX_UPLOADS" "$plain"
                   if grep -qF -- /run/herdr-matrix-gate "$plain"; then exit 1; fi
                   for want in \
-                    "if [ ! -s ${places.state}/CLAUDE.md ]; then" \
+                    "if [ ! -L ${places.state}/CLAUDE.md ] && [ ! -s ${places.state}/CLAUDE.md ]; then" \
                     "guide=(--ro-bind ${guide} ${places.state}/CLAUDE.md)" \
                     "--setenv HERDR_MATRIX_REACTIONS ${places.reactions} \"\''${guide[@]}\" \\"
                   do
@@ -606,7 +606,7 @@
                   done
                   if grep -qF -- CLAUDE_CONFIG_DIR "$pi"; then exit 1; fi
                   for want in \
-                    "if [ ! -s ${piState}/AGENTS.md ] && [ ! -s ${piState}/AGENTS.MD ] && [ ! -s ${piState}/CLAUDE.md ] && [ ! -s ${piState}/CLAUDE.MD ]; then" \
+                    "if [ ! -L ${piState}/AGENTS.md ] && [ ! -s ${piState}/AGENTS.md ] && [ ! -L ${piState}/AGENTS.MD ] && [ ! -s ${piState}/AGENTS.MD ] && [ ! -L ${piState}/CLAUDE.md ] && [ ! -s ${piState}/CLAUDE.md ] && [ ! -L ${piState}/CLAUDE.MD ] && [ ! -s ${piState}/CLAUDE.MD ]; then" \
                     "guide=(--ro-bind ${guide} ${piState}/AGENTS.md)"
                   do
                     grep -qF -- "$want" "$pi" || { echo "missing: $want"; exit 1; }

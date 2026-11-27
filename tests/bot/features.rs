@@ -1,7 +1,7 @@
 //! Replies with their quote, edits, deletions, reactions, threads and the
 //! kinds of message the bot cannot read.
 
-use crate::fakes::{BOT, T, c, edit_ev, redaction_ev, reply_to, text_ev};
+use crate::fakes::{BOT, T, c, edit_ev, reaction_ev, redaction_ev, reply_to, text_ev};
 use herdr_matrix::bot::To;
 use serde_json::{Value, json};
 
@@ -14,6 +14,7 @@ const GUARD: &str =
 const UNSENT: &str = "That message did not reach an agent, so the correction was not sent. \
                       Send it as a new message.";
 const DROPPED: &str = "Dropped the deleted message; it was not sent.";
+const ANSWERED: &str = "That answer to a choice is sent. The edit does not change it.";
 const HINT: &str = "Reply to this message to answer it";
 
 /// An agent whose answer is posted: the event of that answer.
@@ -350,7 +351,7 @@ fn edit_of_an_unknown_message_is_not_sent() {
     t.event_in(None, edit_ev("$old", "do Y"));
     assert!(t.prompts().is_empty(), "{:?}", t.prompts());
     assert_eq!(t.last_msg(), UNSENT);
-    assert_eq!(last_msgtype(&t), "m.notice");
+    assert_eq!(last_msgtype(&t), "m.text");
 }
 
 #[test]
@@ -370,7 +371,30 @@ fn edit_of_a_key_is_not_sent() {
     t.poll();
     t.event_in(None, edit_ev("$k", "2"));
     assert!(t.prompts().is_empty(), "{:?}", t.prompts());
-    assert_eq!(t.last_msg(), UNSENT);
+    assert_eq!(t.last_msg(), ANSWERED);
+    assert_eq!(last_msgtype(&t), "m.notice");
+}
+
+#[test]
+fn edit_of_a_written_answer_is_not_sent() {
+    let mut t = T::new();
+    t.prompted("Hello");
+    t.said(
+        "wA:p1",
+        &[("u1", "old answer")],
+        Some(crate::fakes::fruit()),
+    );
+    t.set("wA:p1", "blocked");
+    t.poll();
+    t.event_in(None, text_ev("$w", "Banana please", &json!({})));
+    t.set("wA:p1", "working");
+    t.poll();
+    t.event_in(None, edit_ev("$w", "!stop"));
+    t.event_in(None, edit_ev("$w", "Cherry please"));
+    assert_eq!(t.prompts(), ["Hello"]);
+    assert_eq!(t.herdr.did("send-keys").len(), 2);
+    assert_eq!(t.new_msgs()[t.new_msgs().len() - 2..], [ANSWERED, ANSWERED]);
+    assert_eq!(last_msgtype(&t), "m.notice");
 }
 
 #[test]
@@ -407,7 +431,7 @@ fn edited_command_does_not_run() {
     let notice = "An edited command does not run. Send it as a new message.";
     assert_eq!(said[0], notice);
     assert_eq!(said.last().map(String::as_str), Some(notice));
-    assert_eq!(last_msgtype(&t), "m.notice");
+    assert_eq!(last_msgtype(&t), "m.text");
 }
 
 #[test]
@@ -650,8 +674,7 @@ fn thumbs_up_on_an_answer_is_a_note() {
 #[test]
 fn thumbs_up_on_a_choice_picks_and_sends_no_note() {
     let mut t = T::new();
-    t.working_then("blocked", "wA:p1");
-    let choice = t.matrix.last_id();
+    let choice = t.permission("wA:p1");
     t.react(&choice, HEART);
     assert!(t.prompts().is_empty());
     assert_eq!(
@@ -749,7 +772,10 @@ fn held_correction_of_an_agent_that_ends_is_said() {
     assert_eq!(t.new_msgs().len(), before);
     t.advance(601.0);
     t.poll();
-    assert_eq!(t.last_msg(), "repo-wA did not take your correction.");
+    assert_eq!(
+        t.last_msg(),
+        "repo-wA did not get your correction. Send it as a new message."
+    );
     assert_eq!(last_msgtype(&t), "m.text");
     assert_eq!(
         t.log_lines(),
@@ -758,6 +784,31 @@ fn held_correction_of_an_agent_that_ends_is_said() {
     t.set("wA:p1", "idle");
     t.poll();
     assert_eq!(t.prompts(), ["do X"]);
+}
+
+#[test]
+fn note_behind_held_notes_says_so() {
+    let mut t = T::new();
+    t.set("wA:p1", "idle");
+    t.event_in(None, text_ev("$a", "do X", &json!({})));
+    let posted = t
+        .bot
+        .say("hi", To::default().pane("wA:p1"))
+        .expect("say")
+        .expect("an id");
+    t.set("wA:p1", "blocked");
+    t.event_in(None, reaction_ev("$r1", &posted, HEART));
+    t.set("wA:p1", "idle");
+    t.event_in(None, edit_ev("$a", "do Y"));
+    assert_eq!(
+        t.last_msg(),
+        "repo-wA has notes waiting; your correction goes to it after them."
+    );
+    assert_eq!(last_msgtype(&t), "m.notice");
+    t.event_in(None, redaction_ev("$r1"));
+    t.poll();
+    t.poll();
+    assert_eq!(t.prompts().len(), 2, "{:?}", t.prompts());
 }
 
 #[test]
@@ -781,7 +832,14 @@ fn held_notes_older_than_ten_minutes_are_dropped() {
     t.poll();
     assert_eq!(
         t.new_msgs()[before..],
-        ["repo-wA did not take your correction."]
+        [
+            "repo-wA did not get your reaction.",
+            "repo-wA did not get your correction. Send it as a new message."
+        ]
+    );
+    assert_eq!(
+        t.matrix.sent_key("msgtype", None)[t.start + before..],
+        ["m.notice", "m.text"]
     );
     assert_eq!(
         t.log_lines(),
@@ -1084,4 +1142,67 @@ fn kept_voice_and_text_go_as_the_kind_of_the_last() {
         "{:?}",
         t.log_lines()
     );
+}
+
+#[test]
+fn edit_into_a_command_in_one_batch_does_not_run() {
+    let mut t = T::new();
+    t.set("wA:p1", "idle");
+    t.events_in(
+        None,
+        vec![text_ev("$a", "x", &json!({})), edit_ev("$a", "!stop")],
+    );
+    assert!(t.herdr.did("send-keys").is_empty());
+    assert_eq!(t.prompts(), ["x"]);
+}
+
+#[test]
+fn command_edited_into_text_in_one_batch_is_no_prompt() {
+    let mut t = T::new();
+    t.set("wA:p1", "idle");
+    t.events_in(
+        None,
+        vec![text_ev("$s", "!stpo", &json!({})), edit_ev("$s", "do it")],
+    );
+    assert!(t.prompts().is_empty(), "{:?}", t.prompts());
+}
+
+#[test]
+fn own_chat_ended_in_a_batch_takes_the_rest_of_it_nowhere() {
+    let mut t = T::new();
+    t.set("wA:p1", "idle");
+    let chat = t.spawn("wA:p1", "repo-wA");
+    t.poll();
+    let before = t.in_chat(&chat).len();
+    let prompts = t.prompts().len();
+    t.events_in(
+        Some(&chat),
+        vec![
+            text_ev("$l", "!leave", &json!({})),
+            text_ev("$m", "more", &json!({})),
+        ],
+    );
+    assert_eq!(t.prompts().len(), prompts, "{:?}", t.prompts());
+    assert_eq!(
+        t.in_chat(&chat)[before..],
+        ["Bye. You can leave this room."]
+    );
+    assert!(
+        t.main().iter().all(|m| !m.starts_with("Failed")),
+        "{:?}",
+        t.main()
+    );
+}
+
+#[test]
+fn own_chat_does_not_touch_a_kept_message_of_the_main_chat() {
+    let mut t = T::new();
+    t.set("wA:p1", "idle");
+    t.set("wB:p1", "idle");
+    let chat = t.spawn("wA:p1", "repo-wA");
+    t.event_in(None, text_ev("$k", "hello", &json!({})));
+    t.event_in(Some(&chat), edit_ev("$k", "changed"));
+    t.event_in(Some(&chat), redaction_ev("$k"));
+    t.tell("!attach repo-wB");
+    assert_eq!(t.prompts(), ["hello"]);
 }
