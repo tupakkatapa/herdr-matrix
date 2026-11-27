@@ -48,7 +48,7 @@ The detailed rules of the bot. [README.md](README.md) explains the model and the
 
 ## Agent guide
 
-The [agent guide](guide.md) holds facts of the bot only. Your own rules for the agent, such as its tone, go in its own instructions.
+The [agent guide](guide.md) is short, because the agent reads it in each session: what the chat shows, how to answer and to ask there, and the commands. Your own rules for the agent, such as its tone, go in its own instructions.
 
 - The read-only option `programs.herdr.matrix.guide` is its path in the package.
 - A confined agent gets it by default: `sandbox.guide` binds it read-only in the agent's state directory, as `CLAUDE.md` for Claude Code and `AGENTS.md` for pi. Each kind reads that file as its own instructions.
