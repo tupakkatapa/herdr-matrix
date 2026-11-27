@@ -411,3 +411,53 @@ fn slow_server_times_out() {
     assert!(matches!(err, Error::Transport(_)), "{err:?}");
     assert!(started.elapsed() < Duration::from_secs(1));
 }
+
+#[test]
+fn sync_after_the_first_asks_for_a_long_timeline() {
+    let server = answering(200, "application/json", br#"{"next_batch": "n"}"#);
+    let mut matrix = Http::new(&server.url, "tok");
+    matrix
+        .sync(Some("s"), As::Bot, Duration::ZERO)
+        .expect("sync");
+    assert_eq!(
+        server.last().path,
+        "/_matrix/client/v3/sync?timeout=0&since=s\
+         &filter=%7B%22room%22%3A+%7B%22timeline%22%3A+%7B%22limit%22%3A+50%7D%7D%7D"
+    );
+}
+
+#[test]
+fn messages_are_read_back_to_a_token() {
+    let server = answering(
+        200,
+        "application/json",
+        br#"{"chunk": [{"event_id": "$b"}, {"event_id": "$a"}], "end": "e"}"#,
+    );
+    let mut matrix = Http::new(&server.url, "tok");
+    assert_eq!(
+        matrix
+            .messages("!r:e.org", As::User("@c:e.org"), "p", "s")
+            .expect("messages"),
+        (
+            vec![json!({"event_id": "$b"}), json!({"event_id": "$a"})],
+            Some("e".to_owned())
+        )
+    );
+    assert_eq!(
+        server.last().path,
+        "/_matrix/client/v3/rooms/%21r%3Ae.org/messages\
+         ?dir=b&from=p&to=s&limit=100&user_id=%40c%3Ae.org"
+    );
+}
+
+#[test]
+fn messages_at_the_end_have_no_token() {
+    let server = answering(200, "application/json", br#"{"chunk": []}"#);
+    let mut matrix = Http::new(&server.url, "tok");
+    assert_eq!(
+        matrix
+            .messages("!r:e.org", As::Bot, "p", "s")
+            .expect("messages"),
+        (Vec::new(), None)
+    );
+}

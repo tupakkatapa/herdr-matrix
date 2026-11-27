@@ -236,6 +236,8 @@ pub struct MatrixState {
     pub refuse_status: Option<u16>,
     /// Events the homeserver hands out, by room and id
     pub events: HashMap<(String, String), Value>,
+    /// The answers to `/messages`, in order; then an empty page
+    pub pages: Vec<Value>,
 }
 
 impl MatrixState {
@@ -289,6 +291,19 @@ impl MatrixState {
                     body: br#"{"errcode": "M_NOT_FOUND"}"#.to_vec(),
                 }),
         )
+    }
+
+    /// The answer to `/messages`: the next page the test queued, else an
+    /// empty one. None for another request.
+    fn page(&mut self, path: &str) -> Option<Value> {
+        if !path.ends_with("/messages") {
+            return None;
+        }
+        Some(if self.pages.is_empty() {
+            json!({"chunk": []})
+        } else {
+            self.pages.remove(0)
+        })
     }
 }
 
@@ -487,8 +502,8 @@ impl Matrix for FakeMatrix {
             }));
             return Ok(Value::Array(events));
         }
-        if let Some(event) = s.event(method, path) {
-            return event;
+        if let Some(answer) = s.event(method, path).or_else(|| s.page(path).map(Ok)) {
+            return answer;
         }
         if path == "/upload" {
             return Ok(json!({"content_uri": "mxc://example.org/pic"}));
@@ -727,7 +742,7 @@ impl T {
         self.clock.set(self.clock.get() + seconds);
     }
 
-    fn ts(&self) -> i64 {
+    pub fn ts(&self) -> i64 {
         ms(self.now())
     }
 

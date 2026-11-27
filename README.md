@@ -567,6 +567,7 @@ herdr-matrix help                           this text
 | Voice messages are refused | The model did not download. | Read `journalctl --user -u herdr-matrix-models`, then run `systemctl --user start herdr-matrix-models`. |
 | Files and voice messages fail | The files directory is not the bot user's own, mode `0700`, or it is a symlink. | Read the journal, then fix the directory. |
 | `herdr-matrix chats` says `the homeserver answered 401 M_UNKNOWN_TOKEN` | The token in `gate.tokenFile` is wrong, or its session logged out. | Put a token of a live session in the file. |
+| The chat says `Some of your messages did not reach me. Send them again.` | More messages came between two syncs than the bot could read: over 1000, or the homeserver refused the read. The journal shows `error: gap in <room>: <why>`. | Send the messages again. |
 | `herdr-matrix chats` fails otherwise | | Read `journalctl -u 'herdr-matrix-gate-*'`: one line per request, the command and `ok` or the error. |
 
 Files:
@@ -584,6 +585,7 @@ Files:
 - herdr takes prompts as command-line arguments: on a host whose `/proc` lacks `hidepid`, other local users can read them.
 - A one-word voice message such as "yes" answers a choice at once, a permission prompt too, and whisper may hear such a word in noise.
 - Messages older than 10 minutes when they arrive, for example after downtime, are skipped.
+- When more messages came between two syncs than the homeserver sends at once, the bot reads up to 1000 of the rest in each chat. When it cannot read them all, it says so in that chat.
 - Files go in both directions up to the homeserver's upload limit (`m.upload.size`). The homeserver keeps its own copy of each file. The files on this machine are readable by your user; see [Files](#files).
 - The bot works on one thread. While it moves a file, it answers no chat, up to 1 minute. While it hears a voice message, it answers no chat either: up to 1 minute to fetch the recording, then up to 2 minutes each for `ffmpeg` and `whisper-cli`. Pictures from the agent post without a thumbnail; the homeserver makes one.
 - The last message of a turn comes 0.5 s to 1 s after herdr reports the agent idle. While a turn is under way, the bot polls herdr every 0.5 s; otherwise every 3 s, which is also the delay of an away notice and of a prompt from the machine. herdr's own idle detection and the homeserver add to it.

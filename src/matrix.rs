@@ -513,6 +513,34 @@ impl Sync {
             .any(|(user, membership)| present(membership) && !users.contains(&user))
     }
 
+    /// Where the events a joined room had since the last sync, but this
+    /// one left out, end.
+    #[must_use]
+    pub fn gap(&self, room: &str) -> Option<&str> {
+        let timeline = self.rooms.get("join")?.get(room)?.get("timeline")?;
+        if timeline.get("limited")? != true {
+            return None;
+        }
+        timeline.get("prev_batch")?.as_str()
+    }
+
+    /// Puts `older` before the timeline of a joined room, but for events
+    /// it has.
+    pub fn fill(&mut self, room: &str, mut older: Vec<Value>) {
+        let Some(Value::Array(timeline)) = self
+            .rooms
+            .get_mut("join")
+            .and_then(|j| j.get_mut(room)?.get_mut("timeline")?.get_mut("events"))
+        else {
+            return;
+        };
+        older.retain(|ev| {
+            let id = ev.get("event_id");
+            id.is_none() || !timeline.iter().any(|t| t.get("event_id") == id)
+        });
+        timeline.splice(0..0, older);
+    }
+
     /// The owner's messages and reactions in a joined room.
     #[must_use]
     pub fn inbound(&self, room: &str, owner: &str) -> Vec<Inbound> {
@@ -807,6 +835,34 @@ pub trait Api: Matrix {
         }
     }
 
+    /// Up to 100 events of a room before `from`, back to `to`, newest
+    /// first; and where the next of them start, unless these are the last.
+    ///
+    /// # Errors
+    /// When the request fails or the answer has no events.
+    fn messages(
+        &mut self,
+        room: &str,
+        by: As,
+        from: &str,
+        to: &str,
+    ) -> Result<(Vec<Value>, Option<String>)> {
+        let mut query = vec![("dir", "b"), ("from", from), ("to", to), ("limit", "100")];
+        query.extend(by.query());
+        let mut resp = self.call(
+            "GET",
+            &format!("/rooms/{}/messages", quote(room)),
+            None,
+            &query,
+            DEFAULT_TIMEOUT,
+        )?;
+        let end = resp.get("end").and_then(Value::as_str).map(str::to_owned);
+        match resp.get_mut("chunk").map(Value::take) {
+            Some(Value::Array(events)) => Ok((events, end)),
+            _ => Err(Error::Malformed("messages without a chunk".into())),
+        }
+    }
+
     /// New events since `since`, waiting up to `wait` for some; the first
     /// sync skips history.
     ///
@@ -816,7 +872,11 @@ pub trait Api: Matrix {
         let wait = wait.as_millis().to_string();
         let mut query: Vec<(&str, &str)> = match since {
             None => vec![("filter", r#"{"room": {"timeline": {"limit": 0}}}"#)],
-            Some(since) => vec![("timeout", wait.as_str()), ("since", since)],
+            Some(since) => vec![
+                ("timeout", wait.as_str()),
+                ("since", since),
+                ("filter", r#"{"room": {"timeline": {"limit": 50}}}"#),
+            ],
         };
         query.extend(by.query());
         Sync::parse(self.call("GET", "/sync", None, &query, SYNC_WAIT + DEFAULT_TIMEOUT)?)

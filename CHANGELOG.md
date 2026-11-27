@@ -99,6 +99,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The gate counts the events it walks, so a room of encrypted events is not walked to its end: 5000 at most.
 - A failing profile or own chat step is tried again at growing intervals, not every 0.5 s.
 - Files of the chat are removed after 30 days within the hour, not only when a new file comes.
+- No message is lost when more messages come between two syncs than the homeserver sends at once. The bot reads the rest, up to 1000 per chat. When it cannot, it says so in that chat: `Some of your messages did not reach me. Send them again.`
 
 ### Security
 

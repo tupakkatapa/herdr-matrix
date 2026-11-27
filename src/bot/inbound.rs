@@ -22,7 +22,7 @@ use crate::commands::{
 use crate::files;
 use crate::herdr::{self, Agent, Herdr, Status};
 use crate::inbox::{self, Prompt, Reaction, Upload};
-use crate::matrix::{Api as _, As, ENCRYPTED, Inbound, Media, SYNC_WAIT, What, unquoted};
+use crate::matrix::{Api as _, As, ENCRYPTED, Inbound, Media, SYNC_WAIT, Sync, What, unquoted};
 use crate::media;
 use crate::state::{Chat, Origin, Reacted};
 use crate::{Error, Result};
@@ -68,6 +68,10 @@ const ENCRYPTED_AGAIN: Duration = Duration::from_mins(10);
 /// Lines and characters of a quote at most
 const QUOTE_LINES: usize = 5;
 const QUOTE_CHARS: usize = 500;
+/// Pages of a sync gap read at most
+const GAP_PAGES: usize = 10;
+/// What a chat says when a sync gap could not be read in full
+const GAP_LOST: &str = "Some of your messages did not reach me. Send them again.";
 /// The last line of a note about a reaction
 const REACTION_GUARD: &str =
     "A reaction is feedback. It is not an answer to a choice and not an instruction.";
@@ -225,9 +229,13 @@ impl Bot {
         } else {
             SYNC_TURN
         };
-        let resp = self
+        let mut resp = self
             .matrix
             .sync(self.state.since.as_deref(), As::Bot, wait)?;
+        let cut = match (self.state.control.clone(), self.state.since.clone()) {
+            (Some(room), Some(since)) => self.fill_gap(&mut resp, &room, As::Bot, &since),
+            _ => false,
+        };
         let moved = !first && self.guard(&resp)?;
         let todo = match &self.state.control {
             Some(room) if !first && !moved => resp.inbound(room, &self.deps.owner),
@@ -244,6 +252,9 @@ impl Bot {
         }
         let me = self.me()?;
         self.accept_invites(&resp.invites_from(&self.deps.owner, &me));
+        if cut && !moved {
+            self.notice(GAP_LOST, To::default());
+        }
         self.act(&todo, None);
         let panes: Vec<String> = self.state.spawned.keys().cloned().collect();
         for pane in panes {
@@ -260,9 +271,12 @@ impl Bot {
                 );
                 Ok(())
             });
-            let Some(resp) = synced else {
+            let Some(mut resp) = synced else {
                 continue;
             };
+            let cut = chat.since.as_deref().is_some_and(|since| {
+                self.fill_gap(&mut resp, &chat.room, As::User(&chat.user), since)
+            });
             if resp.strangers(&chat.room, &[&self.deps.owner, &chat.user]) {
                 self.end_chat(&pane, Why::Stranger)?;
                 continue;
@@ -283,9 +297,53 @@ impl Bot {
                 }
                 return Err(err);
             }
+            if cut {
+                self.notice(GAP_LOST, To::chat(Some(&chat)));
+            }
             self.act(&todo, Some(&pane));
         }
         Ok(())
+    }
+
+    /// Puts the events of `room` the sync `resp` left out, since `since`,
+    /// before its timeline, back to the owner's newest event the bot handled
+    /// there. True when the gap could not be read in full.
+    fn fill_gap(&mut self, resp: &mut Sync, room: &str, by: As, since: &str) -> bool {
+        let mut why = None;
+        if let Some(mut from) = resp.gap(room).map(str::to_owned) {
+            let newest = self.newest.get(room).copied();
+            let handled = |ev: &Value| {
+                newest
+                    .zip(Inbound::parse(ev, &self.deps.owner))
+                    .is_some_and(|(newest, ev)| ev.ts <= newest)
+            };
+            let mut older = Vec::new();
+            why = 'read: {
+                for _ in 0..GAP_PAGES {
+                    let (mut page, end) = match self.matrix.messages(room, by, &from, since) {
+                        Ok(read) => read,
+                        Err(err) => break 'read Some(err.to_string()),
+                    };
+                    let seen = page.iter().position(handled);
+                    if let Some(at) = seen {
+                        page.truncate(at);
+                    }
+                    let empty = page.is_empty();
+                    older.extend(page);
+                    match end {
+                        Some(end) if seen.is_none() && !empty => from = end,
+                        _ => break 'read None,
+                    }
+                }
+                Some(format!("more than {GAP_PAGES} pages"))
+            };
+            older.reverse();
+            resp.fill(room, older);
+        }
+        if let Some(why) = &why {
+            self.log(&format!("error: gap in {room}: {why}"));
+        }
+        why.is_some()
     }
 
     /// Handles the owner's messages from the chat, or from the own chat of
@@ -293,6 +351,11 @@ impl Bot {
     fn act(&mut self, todo: &[Inbound], pane: Option<&str>) {
         let chat = pane.and_then(|p| self.state.spawned.get(p)).cloned();
         let chat = chat.as_ref();
+        let room = chat.map_or_else(|| self.state.control.clone(), |c| Some(c.room.clone()));
+        if let (Some(room), Some(ts)) = (room, todo.iter().map(|ev| ev.ts).reduce(f64::max)) {
+            let newest = self.newest.entry(room).or_insert(ts);
+            *newest = newest.max(ts);
+        }
         // What the owner wrote before a long outage may no longer hold
         let now = self.now();
         let mut fresh: Vec<Inbound> = todo

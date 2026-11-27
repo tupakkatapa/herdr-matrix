@@ -365,6 +365,9 @@ pub struct Bot {
     /// The owner's reactions that reached an agent in this run, oldest
     /// first: event id → what it did
     reacted_by_owner: IndexMap<String, inbound::OwnerReaction>,
+    /// When the owner's newest event the bot handled in this run came, by
+    /// room
+    newest: HashMap<String, f64>,
 }
 
 impl Bot {
@@ -410,6 +413,7 @@ impl Bot {
             failed_reactions: Vec::new(),
             failed_redactions: Vec::new(),
             reacted_by_owner: IndexMap::new(),
+            newest: HashMap::new(),
             state,
         }
     }

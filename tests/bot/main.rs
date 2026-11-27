@@ -7,6 +7,7 @@ mod contacts;
 mod fakes;
 mod features;
 mod files;
+mod gaps;
 mod kinds;
 mod limits;
 mod local;
