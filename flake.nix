@@ -334,7 +334,7 @@
                   started = eval {
                     programs.herdr = {
                       enable = true;
-                      matrix = matrix // { agents.sam = { cwd = "/w/s"; displayName = "Sam"; chat = true; autostart = true; }; };
+                      matrix = matrix // { agents.sam = { cwd = "/w/s"; displayName = "Sam"; chat = false; autostart = true; }; };
                     };
                   };
                   units = agents.systemd.user.services;
@@ -369,11 +369,11 @@
                   diff wake ${wake}
                   test "$(${units.herdr-matrix-prompt-kate-mail.Service.ExecStart})" = "$(printf '%s\n' prompt --cwd '/w/a b' mail)"
                   jq -e '. == [
-                    {"cwd": "/w/a b", "name": "Kate", "prefix": false, "avatar": "/k.png"},
-                    {"cwd": "/w/q", "name": null, "prefix": null, "avatar": null}
+                    {"cwd": "/w/a b", "name": "Kate", "prefix": false, "avatar": "/k.png", "chat": true},
+                    {"cwd": "/w/q", "name": null, "prefix": null, "avatar": null, "chat": true}
                   ]' ${file}
                   jq -e '. == [
-                    {"cwd": "/w/s", "name": "Sam", "prefix": null, "avatar": null, "chat": true, "autostart": true}
+                    {"cwd": "/w/s", "name": "Sam", "prefix": null, "avatar": null, "chat": false, "autostart": true}
                   ]' ${lib.removeSuffix "\"" (lib.removePrefix "\"HERDR_MATRIX_AGENTS=" (agentsFile started))}
                   touch $out
                 '';
@@ -533,11 +533,11 @@
                 == "${pkgs.systemd}/lib/systemd/systemd-socket-proxyd --exit-idle-time=5min [::1]:80";
                 pkgs.runCommand "herdr-matrix-module-sandbox" { nativeBuildInputs = [ pkgs.jq ]; } ''
                   jq -e '. == [
-                    {"cwd": "/w/n o", "name": null, "prefix": null, "avatar": null, "sandbox": ${builtins.toJSON places}},
-                    {"cwd": "/w/q", "name": null, "prefix": null, "avatar": null}
+                    {"cwd": "/w/n o", "name": null, "prefix": null, "avatar": null, "chat": true, "sandbox": ${builtins.toJSON places}},
+                    {"cwd": "/w/q", "name": null, "prefix": null, "avatar": null, "chat": true}
                   ]' ${file full}
                   jq -e '.[0].sandbox == ${builtins.toJSON (builtins.removeAttrs places [ "reactions" ])}' ${file mute}
-                  jq -e '.[0] == {"cwd": "/w/n o", "name": null, "prefix": null, "avatar": null, "kind": "pi",
+                  jq -e '.[0] == {"cwd": "/w/n o", "name": null, "prefix": null, "avatar": null, "chat": true, "kind": "pi",
                     "sandbox": ${builtins.toJSON (places // { state = piState; })}}' ${file pi}
                   full=${wrapper full}
                   bare=${wrapper bare}

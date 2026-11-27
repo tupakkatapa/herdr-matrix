@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use super::choice::Shown;
 use super::contacts::Why;
 use super::{
-    AgentSettings, Bot, FOLLOW_UP, Post, RETRY_MAX, SCREEN_LINES, SCREEN_MAX, Starting, To, due,
-    herdr_failed, not_running, same_dir,
+    AgentSettings, Bot, FOLLOW_UP, Post, SCREEN_LINES, SCREEN_MAX, Starting, To, due, herdr_failed,
+    not_running, same_dir,
 };
 use crate::Result;
 use crate::commands::{Cmd, HELP, Place, command, contact, helps, suggest};
@@ -113,8 +113,7 @@ impl Bot {
     fn set_away(&mut self, away: Away, said: &str, to: To) -> Result<()> {
         self.state.away = away;
         self.save()?;
-        let name = self.attached_name().map(str::to_owned);
-        self.nicked = self.retry("nick", RETRY_MAX, |bot| bot.nick(name.as_deref()));
+        self.nick();
         self.say(said, to)?;
         Ok(())
     }
@@ -247,7 +246,7 @@ impl Bot {
         self.done(pane)?;
         if self.state.attached.as_deref() == Some(pane) {
             self.state.attached = None;
-            self.nicked = self.retry("nick", RETRY_MAX, |bot| bot.nick(None));
+            self.nick();
         }
         self.save()?;
         self.say(&format!("Closed **{}**.", a.name), To::chat(chat))?;
@@ -327,7 +326,7 @@ impl Bot {
         self.state.attached = Some(pane.clone());
         self.attached_name = Some((pane.clone(), label.clone()));
         self.save()?;
-        self.nicked = self.retry("nick", RETRY_MAX, |bot| bot.nick(Some(&label)));
+        self.nick();
         self.expect(
             &pane,
             &Turn::default(),

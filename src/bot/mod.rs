@@ -68,7 +68,7 @@ pub type Answer = Box<dyn Fn(&Agent) -> Option<Turn>>;
 
 /// How the own chat of the agent working in `cwd` looks; each unset part
 /// is as for any agent.
-#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct AgentSettings {
     pub cwd: String,
@@ -83,6 +83,21 @@ pub struct AgentSettings {
     pub chat: bool,
     /// Started once when the bot comes up and it does not run
     pub autostart: bool,
+}
+
+impl Default for AgentSettings {
+    fn default() -> Self {
+        Self {
+            cwd: String::new(),
+            kind: Kind::default(),
+            name: None,
+            prefix: None,
+            avatar: None,
+            sandbox: None,
+            chat: true,
+            autostart: false,
+        }
+    }
 }
 
 /// The places of a confined agent, which `herdr-matrix-agent-<id>` binds
@@ -320,8 +335,8 @@ pub struct Bot {
     listed: Vec<Agent>,
     /// Steps that failed, by what the journal calls them
     retries: IndexMap<String, Retry>,
-    /// True once the main chat is named after the attached agent
-    nicked: bool,
+    /// The name of the bot in the main chat as last set
+    nicked: Option<String>,
     /// When the old files were last removed
     purged: Option<f64>,
     /// Queued files the homeserver failed to take, by their copy: the last
@@ -393,7 +408,7 @@ impl Bot {
             waiting_prompts: Vec::new(),
             listed: Vec::new(),
             retries: IndexMap::new(),
-            nicked: false,
+            nicked: None,
             purged: None,
             failed_uploads: IndexMap::new(),
             upload_limit: None,
@@ -503,7 +518,7 @@ impl Bot {
         self.state.attached = Some(a.pane_id.clone());
         self.attached_name = Some((a.pane_id.clone(), a.name.clone()));
         self.save()?;
-        self.nicked = self.retry("nick", RETRY_MAX, |bot| bot.nick(Some(&a.name)));
+        self.nick();
         Ok(())
     }
 

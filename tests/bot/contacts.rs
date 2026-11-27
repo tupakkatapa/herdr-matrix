@@ -1445,6 +1445,36 @@ fn configured_agent_gets_its_own_chat_once() {
 }
 
 #[test]
+fn configured_agent_without_the_chat_setting_gets_its_own_chat() {
+    let mut t = T::new();
+    let beta = beta(&mut t);
+    t.bot.deps_mut().agents = vec![serde_json::from_value(json!({"cwd": beta})).expect("settings")];
+    let before = rooms_made(&t);
+    t.tell("!new beta");
+    t.set("wN:p1", "idle");
+    for _ in 0..3 {
+        t.poll();
+    }
+    assert_eq!(rooms_made(&t), before + 1);
+    assert!(t.bot.state().spawned.contains_key("wN:p1"));
+}
+
+#[test]
+fn configured_agent_with_the_chat_off_gets_none() {
+    let mut t = T::new();
+    beta(&mut t);
+    t.bot.deps_mut().agents[0].chat = false;
+    let before = rooms_made(&t);
+    t.tell("!new beta");
+    t.set("wN:p1", "idle");
+    for _ in 0..3 {
+        t.poll();
+    }
+    assert_eq!(rooms_made(&t), before);
+    assert!(t.bot.state().spawned.is_empty());
+}
+
+#[test]
 fn configured_agent_started_by_hand_gets_its_chat_on_dm() {
     let mut t = T::new();
     chatty(&mut t);

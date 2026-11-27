@@ -104,9 +104,10 @@ A Matrix chat with the coding agents that [herdr](https://github.com/ogulcanceli
 ## Using the chat
 
 - The main chat is attached to one agent at a time. What you write goes to that agent. When only one agent runs, it counts as attached.
+- The name of the main chat shows the agent that `!attach` or `!new` attached, as `herdr → repo`. With no agent attached, it is `herdr` alone, also when only one agent runs. The name follows the agent when herdr renames it, and goes back to `herdr` when the agent ends or `!exit` closes it.
 - A reply to a message of an agent goes to that agent, without switching.
 - `!away` and `!here` switch the notices of all agents; see [Away](#away).
-- `!dm` gives an agent a chat of its own, fixed to that agent; see [Own chats](#own-chats).
+- An agent with settings in `agents` gets a chat of its own when the bot starts it. `!dm` gives any agent a chat of its own, fixed to that agent; see [Own chats](#own-chats).
 
 ### Commands
 
@@ -305,7 +306,7 @@ Use `--to <words>` for an older message, and `herdr-matrix react --clear` to rem
 - The chat of an agent that has settings in `agents` stays while the agent is in the configuration, also while the agent is not running.
   - It follows the agent to a new pane when the bot starts the agent (`!new`, `autostart`).
   - After a start by hand, `!dm <name>` continues the same chat.
-  - `chat = true` opens the chat by itself only for an agent the bot started.
+  - The bot opens the chat when it starts the agent (`!new`, `autostart`), unless the agent has `chat = false`. It opens no chat for an agent started by hand.
   - After `!leave`, the bot opens no chat for the agent again until `!dm`, also after a restart.
 
 ## Settings
@@ -336,7 +337,7 @@ These options of `programs.herdr.matrix` set the bot and the own chats:
 
 - `cwd` is an absolute path. A trailing `/` is ignored. Each agent has its own folder.
 - `displayName`, `prefix` and `avatar` set the user of the agent's own chat (`!dm`). Unset, `prefix` and `avatar` are `ownChat.prefix` and `ownChat.avatar`.
-- `chat = true` opens the agent's own chat when the bot starts the agent (`!new`, `autostart`). Without it, `!dm` opens one. See [Own chats](#own-chats).
+- `chat` opens the agent's own chat when the bot starts the agent (`!new`, `autostart`). It is on by default. With `chat = false`, you reach the agent through the main chat, and `!dm` opens its own chat. See [Own chats](#own-chats).
 - `autostart = true` starts the agent when the bot comes up and no agent works in `cwd`.
   - The bot starts it as `!new` does. The main chat stays attached as it is.
   - The bot starts the agent once in a run of the bot. It does not start it again after the agent exits, or after a start that fails.
@@ -350,7 +351,7 @@ programs.herdr.matrix.agents.assistant = {
   displayName = "Kate"; # default: herdr's name for the agent
   prefix = false; # default: ownChat.prefix
   avatar = ./kate.png; # default: ownChat.avatar
-  chat = true; # default: false
+  chat = false; # default: true
   autostart = true; # default: false
   prompts.wake = {
     text = "Check the mail. When nothing is new, answer NOOP only.";

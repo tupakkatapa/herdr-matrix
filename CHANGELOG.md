@@ -58,6 +58,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** an agent's own chat ends when another user joins it or is invited, as the main chat does.
 - **Breaking:** evaluation fails for a relative `cwd`, a confined `cwd` with a `.` or `..` part, an `owner` that is not `@local:server`, and a `homeserver` that is not `https://` (or `http://` to the same machine).
 - The line under a choice with numbered options reads `Tap a number, or write your answer.` Another reaction on an open choice makes the bot say `Only a number or a 👍 answers a choice by reaction.`
+- **Breaking:** `agents.<id>.chat` is `true` by default. An agent with settings in `agents` gets its own chat when the bot starts it (`!new`, `autostart`), and a turn started there posts there. Migration: set `chat = false` to reach the agent through the main chat only.
+- The name of the main chat shows the agent that `!attach` or `!new` attached, as `herdr → repo`, then `· away` while away is on. With no agent attached, it is `herdr` alone, also when only one agent runs. It follows the agent when herdr renames it. Before, the separator was `·`, and a rename did not show.
 - The old names `spawnAvatar`, `spawnPrefix` and `agents.<id>.name` still work, with a warning. They are `ownChat.avatar`, `ownChat.prefix` and `agents.<id>.displayName`.
 - The last message of a turn arrives within about 1 s after herdr reports the agent idle; before, up to 6 s. While a turn is under way, the bot polls herdr every 0.5 s.
 - The plain text of a message, which notifications show, has no Markdown marks.

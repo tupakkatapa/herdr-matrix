@@ -5,7 +5,7 @@ use std::fs;
 use std::io::Cursor;
 
 use super::contacts::Why;
-use super::{Bot, To};
+use super::{Bot, RETRY_MAX, To};
 use crate::Result;
 use crate::commands::{Place, helps};
 use crate::matrix::{Api as _, As, Sync, private_room};
@@ -44,7 +44,7 @@ impl Bot {
     /// The commands, what the chat is, and the first thing to do.
     fn welcome(&mut self, room: &str) -> Result<()> {
         self.state.control = Some(room.to_owned());
-        self.nicked = false;
+        self.nicked = None;
         self.save()?;
         let agents = self.agents().unwrap_or_else(|err| {
             self.log(&format!("error: welcome: {err}"));
@@ -138,7 +138,7 @@ impl Bot {
         let me = self.me()?;
         self.matrix
             .set_displayname(&me, As::Bot, self.deps.name.as_deref())?;
-        self.nicked = false;
+        self.nicked = None;
         let url = self.picture(&data)?;
         self.matrix.set_avatar(&me, As::Bot, &url)?;
         self.state.profile = Some(want);
@@ -160,17 +160,26 @@ impl Bot {
     }
 
     /// Names the chat after the attached agent, and away while it is on:
-    /// the bot's name in this room only.
-    pub(super) fn nick(&mut self, agent: Option<&str>) -> Result<()> {
+    /// the bot's name in this room only, set when it differs from the name
+    /// last set. A failure is tried again on a later tick.
+    pub(super) fn nick(&mut self) {
         let Some(name) = self.deps.name.clone() else {
-            return Ok(());
+            return;
         };
-        let (room, _) = self.room(None)?;
-        let me = self.me()?;
-        let mut shown = agent.map_or(name.clone(), |a| format!("{name} · {a}"));
+        let mut shown = self
+            .attached_name()
+            .map_or(name.clone(), |a| format!("{name} → {a}"));
         if self.away() {
             shown.push_str(" · away");
         }
-        self.matrix.set_room_name(&room, &me, &shown)
+        if self.nicked.as_ref() == Some(&shown) {
+            return;
+        }
+        let set = self.retry("nick", RETRY_MAX, |bot| {
+            let (room, _) = bot.room(None)?;
+            let me = bot.me()?;
+            bot.matrix.set_room_name(&room, &me, &shown)
+        });
+        self.nicked = set.then_some(shown);
     }
 }

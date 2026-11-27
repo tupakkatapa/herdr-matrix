@@ -543,7 +543,7 @@ fn new_starts_claude_in_a_folder() {
                 .to_owned()
         })
         .collect();
-    assert_eq!(names, ["Claude · beta"]);
+    assert_eq!(names, ["Claude → beta"]);
     assert_eq!(
         t.last_msg(),
         format!("Started Claude Code as beta in {beta}; this chat is attached to it.")
@@ -675,7 +675,7 @@ fn attach_names_the_chat_after_the_agent() {
     assert_eq!(
         puts,
         vec![Some(
-            json!({"membership": "join", "avatar_url": "mxc://a/b", "displayname": "Claude · repo-wB"})
+            json!({"membership": "join", "avatar_url": "mxc://a/b", "displayname": "Claude → repo-wB"})
         )]
     );
     t.tell("!exit");
@@ -1376,13 +1376,108 @@ fn away_shows_in_the_list_and_the_chat_name() {
     t.tell("!attach repo-wA");
     assert_eq!(
         nicks(&t).last().map(String::as_str),
-        Some("Claude · repo-wA · away")
+        Some("Claude → repo-wA · away")
     );
     t.tell("!here");
     assert_eq!(
         nicks(&t).last().map(String::as_str),
-        Some("Claude · repo-wA")
+        Some("Claude → repo-wA")
     );
+}
+
+#[test]
+fn chat_name_shows_the_attached_agent() {
+    let mut t = T::new();
+    t.bot.deps_mut().name = Some("Claude".into());
+    std::fs::create_dir_all(t.dir.path().join("ws/beta")).expect("mkdir");
+    t.herdr
+        .0
+        .borrow_mut()
+        .labels
+        .insert("wN".into(), "beta".into());
+    t.set("wA:p1", "idle");
+    t.set("wB:p1", "idle");
+    t.poll();
+    assert_eq!(nicks(&t), ["Claude"]);
+    t.tell("!attach repo-wA");
+    assert_eq!(nicks(&t), ["Claude", "Claude → repo-wA"]);
+    t.tell("!attach repo-wA");
+    t.tell("!here");
+    t.poll();
+    assert_eq!(nicks(&t).len(), 2);
+    t.tell("!away");
+    assert_eq!(
+        nicks(&t).last().map(String::as_str),
+        Some("Claude → repo-wA · away")
+    );
+    t.tell("!here");
+    assert_eq!(
+        nicks(&t).last().map(String::as_str),
+        Some("Claude → repo-wA")
+    );
+    t.gone("wA:p1");
+    assert_eq!(nicks(&t).last().map(String::as_str), Some("Claude"));
+    t.tell("!new beta");
+    assert_eq!(nicks(&t).last().map(String::as_str), Some("Claude → beta"));
+}
+
+#[test]
+fn chat_name_follows_the_attached_agent_renamed() {
+    let mut t = T::new();
+    t.bot.deps_mut().name = Some("Claude".into());
+    t.set("wA:p1", "idle");
+    t.set("wB:p1", "idle");
+    t.tell("!attach repo-wA");
+    t.herdr
+        .0
+        .borrow_mut()
+        .labels
+        .insert("wA".into(), "mail".into());
+    t.poll();
+    t.poll();
+    assert_eq!(nicks(&t), ["Claude → repo-wA", "Claude → mail"]);
+}
+
+#[test]
+fn chat_name_stays_while_the_only_agent_counts_as_attached() {
+    let mut t = T::new();
+    t.bot.deps_mut().name = Some("Claude".into());
+    t.set("wA:p1", "idle");
+    t.poll();
+    t.tell("hello");
+    t.poll();
+    t.set("wB:p1", "idle");
+    t.poll();
+    t.herdr.remove("wB:p1");
+    t.poll();
+    assert_eq!(t.herdr.did("prompt").len(), 1);
+    assert_eq!(t.bot.state().attached, None);
+    assert_eq!(nicks(&t), ["Claude"]);
+}
+
+#[test]
+fn failed_chat_name_is_tried_again_and_blocks_no_message() {
+    let mut t = T::new();
+    t.bot.deps_mut().name = Some("Claude".into());
+    t.set("wA:p1", "idle");
+    t.set("wB:p1", "idle");
+    t.matrix
+        .0
+        .borrow_mut()
+        .refuse
+        .push("/state/m.room.member/".into());
+    t.tell("!attach repo-wA");
+    t.tell("hello");
+    assert_eq!(
+        t.herdr.did("prompt"),
+        vec![c(&["agent", "prompt", "wA:p1", "hello"])]
+    );
+    t.poll();
+    assert!(nicks(&t).is_empty());
+    t.matrix.0.borrow_mut().refuse.clear();
+    t.advance(10.0);
+    t.poll();
+    assert_eq!(nicks(&t), ["Claude → repo-wA"]);
 }
 
 #[test]

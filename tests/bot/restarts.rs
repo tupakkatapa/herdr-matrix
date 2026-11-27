@@ -286,5 +286,5 @@ fn restart_names_the_chat_after_the_attached_agent() {
     t.bot = t.make();
     t.bot.deps_mut().name = Some("Claude".into());
     t.bot.tick().expect("tick");
-    assert_eq!(names(&t)[before..], ["Claude", "Claude · repo-wB"]);
+    assert_eq!(names(&t)[before..], ["Claude", "Claude → repo-wB"]);
 }

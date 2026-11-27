@@ -103,7 +103,6 @@ impl Bot {
             self.state.attached = Some(to.clone());
             self.attached_name = Some((to.clone(), a.name.clone()));
             self.attached_missing = None;
-            self.nicked = false;
         }
         if let Some(at) = self.typing.remove(&Some(from.to_owned())) {
             self.typing.insert(Some(to.clone()), at);

@@ -168,9 +168,9 @@ let
       };
       chat = lib.mkOption {
         type = lib.types.bool;
-        default = false;
+        default = true;
         description = ''
-          The bot opens the agent's own chat when it starts the agent (`!new`, {option}`programs.herdr.matrix.agents.<name>.autostart`). Without this, `!dm` opens one.
+          The bot opens the agent's own chat when it starts the agent (`!new`, {option}`programs.herdr.matrix.agents.<name>.autostart`). Off, the agent is reached through the main chat, and `!dm` opens its own chat.
           A pane reports its own folder, so the bot opens a chat without a command only for an agent it started.
           The chat stays while the agent is in the configuration, also while the agent is not running. It follows the agent to a new pane when the bot starts the agent. After a start by hand, `!dm <agent>` continues the same chat.
           After `!leave`, the bot opens no chat for the agent until `!dm`, also after a restart.
@@ -325,11 +325,9 @@ let
     '');
   agentsFile = pkgs.writeText "herdr-matrix-agents.json" (builtins.toJSON (lib.mapAttrsToList
     (id: a: {
-      inherit (a) cwd prefix;
+      inherit (a) cwd prefix chat;
       name = a.displayName;
       avatar = if a.avatar == null then null else "${a.avatar}";
-    } // lib.optionalAttrs a.chat {
-      inherit (a) chat;
     } // lib.optionalAttrs a.autostart {
       inherit (a) autostart;
     } // lib.optionalAttrs (a.kind != "claude") {

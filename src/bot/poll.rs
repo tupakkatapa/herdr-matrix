@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use indexmap::IndexMap;
 
 use super::contacts::Why;
-use super::{Bot, FOLLOW_UP, HOLD, PENDING_TTL, Post, RETRY_MAX, To, due, silent};
+use super::{Bot, FOLLOW_UP, HOLD, PENDING_TTL, Post, To, due, silent};
 use crate::Result;
 use crate::herdr::{Agent, Status, Turn};
 use crate::matrix::{Api as _, TYPING_TIMEOUT};
@@ -38,7 +38,7 @@ impl Bot {
     }
 
     /// What the agents herdr listed did since the last poll. The main chat
-    /// is named after the attached agent when it is not yet; the first
+    /// takes the name the attached agent has in this list; the first
     /// poll ends the chats of agents no longer configured. An own chat an
     /// older version opened learns the settings of its agent. The second
     /// poll in a row that herdr lists for starts the agents set to start.
@@ -57,10 +57,7 @@ impl Bot {
         {
             self.attached_name = Some((a.pane_id.clone(), a.name.clone()));
         }
-        if !self.nicked {
-            let name = self.attached_name().map(str::to_owned);
-            self.nicked = self.retry("nick", RETRY_MAX, |bot| bot.nick(name.as_deref()));
-        }
+        self.nick();
         let mut marked = false;
         for a in agents {
             let cwd = self.agent_settings(a).map(|s| s.cwd.clone());
@@ -257,7 +254,7 @@ impl Bot {
         self.state.attached = None;
         self.save()?;
         self.done(&pane)?;
-        self.nicked = self.retry("nick", RETRY_MAX, |bot| bot.nick(None));
+        self.nick();
         self.say(&said, To::default())?;
         Ok(())
     }
@@ -313,7 +310,7 @@ impl Bot {
             if self.state.attached.as_deref() == Some(pane.as_str()) {
                 self.state.attached = None;
                 self.save()?;
-                self.nicked = self.retry("nick", RETRY_MAX, |bot| bot.nick(None));
+                self.nick();
             }
             self.done(&pane)?;
             self.say(
