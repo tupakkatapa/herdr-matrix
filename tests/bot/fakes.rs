@@ -925,7 +925,7 @@ impl T {
     // Agent contacts
 
     pub fn spawn(&mut self, pane: &str, name: &str) -> herdr_matrix::state::Chat {
-        self.tell(&format!("!dm {name}"));
+        self.tell(&format!("!chat {name}"));
         self.bot.state().spawned[pane].clone()
     }
 

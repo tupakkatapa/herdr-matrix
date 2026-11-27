@@ -96,6 +96,19 @@ fn spawn_is_idempotent() {
 }
 
 #[test]
+fn chat_and_dm_open_the_same_chat() {
+    let open = |word: &str| {
+        let mut t = T::new();
+        t.set("wA:p1", "idle");
+        t.tell(&format!("!{word} repo-wA"));
+        (t.bot.state().spawned.clone(), t.main(), t.matrix.sent())
+    };
+    let chat = open("chat");
+    assert!(chat.0.contains_key("wA:p1"));
+    assert_eq!(chat, open("dm"));
+}
+
+#[test]
 fn dm_needs_an_agent() {
     let mut t = T::new();
     t.set("wA:p1", "idle");
@@ -409,7 +422,7 @@ fn contact_chat_commands() {
     assert!(prose.starts_with("This chat is repo-wA's own"), "{help}");
     assert!(help.contains("!leave"));
     assert!(help.contains("!screen"));
-    for word in ["!attach", "!dm", "!agents", "!new"] {
+    for word in ["!attach", "!chat", "!dm", "!agents", "!new"] {
         assert!(!help.contains(word), "{word}");
     }
     for word in [

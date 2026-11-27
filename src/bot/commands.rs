@@ -84,7 +84,7 @@ impl Bot {
             }
             Cmd::Attach => self.attach(rest, agents, replied)?,
             Cmd::New => self.new_agent(rest, agents)?,
-            Cmd::Dm => self.open_chat(rest, agents, replied)?,
+            Cmd::Chat => self.open_chat(rest, agents, replied)?,
             Cmd::Leave => self.leave(rest, agents, chat, contact, replied, kill)?,
             Cmd::Last => self.last(agent(), to)?,
             Cmd::Screen => self.screen(agent(), rest, to)?,

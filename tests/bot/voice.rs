@@ -49,6 +49,7 @@ fn spoken_chat_and_exit_commands_are_prompts() {
     let mut t = T::new();
     t.set("wA:p1", "idle");
     let heard = [
+        "Chat repo-wA.",
         "Dm repo-wA.",
         "Spawn repo-wA.",
         "Leave repo-wA.",

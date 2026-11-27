@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Tap answers: a choice with a numbered list gets the reactions 1️⃣ to 9️⃣ from the sender of its message. A tap on one picks that option. The bot removes the numbers when the choice ends.
 - The message that shows a choice mentions the owner (`m.mentions`), so the client marks it.
 - Silent turns: a turn whose last message is `NOOP` posts nothing, also as an away notice.
+- The agent guide, `guide.md`: how the chat works, written to the agent. `herdr-matrix guide` prints it, and the read-only option `guide` is its path in the package. The option `agents.<id>.sandbox.guide`, on by default, binds it read-only as the instructions of a confined agent: `CLAUDE.md` for Claude Code, `AGENTS.md` for pi, unless `sandbox.files` or the state directory holds an instruction file of the agent's kind.
 - `herdr-matrix prompt <agent> <text>`: queues a prompt that the running bot hands to the agent; the last message of its turn posts in the agent's own chat, else in the main chat.
 - The option `agents.<id>`: for the agent working in `cwd`, the `displayName` (the display name of its own chat user), `prefix` and `avatar`, and `prompts.<name>`, a prompt on a systemd calendar schedule (`herdr-matrix prompt --cwd <dir> <text>`).
 - The option `ownChat.prefix`: off, the user of an agent's own chat has the agent's name alone. The name follows the agent when it changes.
@@ -57,8 +58,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** spoken `new` and `attach` take one word at most, as in "new beta"; "new tests, please" is a prompt. `auto` is not a spoken command.
 - **Breaking:** an agent's own chat ends when another user joins it or is invited, as the main chat does.
 - **Breaking:** evaluation fails for a relative `cwd`, a confined `cwd` with a `.` or `..` part, an `owner` that is not `@local:server`, and a `homeserver` that is not `https://` (or `http://` to the same machine).
-- The line under a choice with numbered options reads `Tap a number, or write your answer.` Another reaction on an open choice makes the bot say `Only a number or a 👍 answers a choice by reaction.`
 - **Breaking:** `agents.<id>.chat` is `true` by default. An agent with settings in `agents` gets its own chat when the bot starts it (`!new`, `autostart`), and a turn started there posts there. Migration: set `chat = false` to reach the agent through the main chat only.
+- `!help` names the command for an agent's own chat `!chat`. `!dm` and `!spawn` still work.
+- The documents are split: `README.md` is a short guide, `REFERENCE.md` holds the detailed rules, and `SECURITY.md` holds the trust model, the chat gate and the confined agents.
+- The line under a choice with numbered options reads `Tap a number, or write your answer.` Another reaction on an open choice makes the bot say `Only a number or a 👍 answers a choice by reaction.`
 - The name of the main chat shows the agent that `!attach` or `!new` attached, as `herdr → repo`, then `· away` while away is on. With no agent attached, it is `herdr` alone, also when only one agent runs. It follows the agent when herdr renames it. Before, the separator was `·`, and a rename did not show.
 - The old names `spawnAvatar`, `spawnPrefix` and `agents.<id>.name` still work, with a warning. They are `ownChat.avatar`, `ownChat.prefix` and `agents.<id>.displayName`.
 - The last message of a turn arrives within about 1 s after herdr reports the agent idle; before, up to 6 s. While a turn is under way, the bot polls herdr every 0.5 s.

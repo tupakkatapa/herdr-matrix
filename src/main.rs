@@ -11,8 +11,11 @@ const USAGE: &str = "usage: herdr-matrix                                run the 
        herdr-matrix react <emoji> [--to <words>]   react to the owner's newest message this agent got, or to the newest that holds the words; from a herdr pane
        herdr-matrix react --clear [--to <words>]   remove that reaction
        herdr-matrix chats rooms|read|search|send   the owner's bridged chats, through the gate
+       herdr-matrix guide                          print how the chat works, for an agent
        herdr-matrix gate                           answer one request of the gate, on stdin and stdout
        herdr-matrix help                           this text";
+
+const GUIDE: &str = include_str!("../guide.md");
 
 /// True for an argument after a command that asks for the usage; alone,
 /// `help` asks too.
@@ -43,12 +46,18 @@ fn run() -> anyhow::Result<ExitCode> {
             println!("{USAGE}");
             return Ok(ExitCode::SUCCESS);
         }
-        [command, arg] if help(arg) && matches!(command.as_str(), "send" | "prompt" | "react") => {
+        [command, arg]
+            if help(arg) && matches!(command.as_str(), "send" | "prompt" | "react" | "guide") =>
+        {
             println!("{USAGE}");
             return Ok(ExitCode::SUCCESS);
         }
         [command, arg] if (help(arg) || arg == "help") && command == "chats" => {
             println!("{}", gate::USAGE);
+            return Ok(ExitCode::SUCCESS);
+        }
+        [command] if command == "guide" => {
+            print!("{GUIDE}");
             return Ok(ExitCode::SUCCESS);
         }
         [command, flag, dir, text @ ..]

@@ -2,6 +2,7 @@
 
 use crate::fakes::{BOT, OWNER, T, c, invite, ms, msg, reply_to};
 use herdr_matrix::bot::{AgentSettings, To};
+use herdr_matrix::commands::command;
 use herdr_matrix::matrix::{TYPING_TIMEOUT, quote};
 use herdr_matrix::state::Away;
 use serde_json::json;
@@ -772,7 +773,7 @@ fn help_lists_the_commands_of_the_main_chat() {
     for word in [
         "!agents",
         "!attach",
-        "!dm <name>",
+        "!chat <name>",
         "!leave <name>",
         "!exit",
         "!away",
@@ -780,12 +781,21 @@ fn help_lists_the_commands_of_the_main_chat() {
         assert!(help.contains(word), "{word}");
     }
     for word in [
-        "!list", "!spawn", "!kill", "!close", "!voice", "!afk", "!auto",
+        "!list", "!dm", "!spawn", "!kill", "!unchat", "!close", "!voice", "!afk", "!back", "!auto",
     ] {
         assert!(!help.contains(word), "{word}");
     }
     let list = help.split("\n\n").next().expect("a list");
     assert!(list.lines().all(|line| line.starts_with('!')), "{list}");
+    let actions: Vec<_> = list
+        .lines()
+        .filter_map(|line| line.split(' ').next())
+        .filter_map(|word| command(&word[1..]).map(|c| c.cmd))
+        .collect();
+    assert_eq!(actions.len(), list.lines().count(), "{list}");
+    for (i, action) in actions.iter().enumerate() {
+        assert!(!actions[i + 1..].contains(action), "{action:?} twice");
+    }
     assert!(help.ends_with("else on the attached one."), "{help}");
     let html = t.matrix.sent_key("formatted_body", None);
     assert!(!html.last().expect("one").contains("<pre>"));

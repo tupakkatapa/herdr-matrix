@@ -53,7 +53,7 @@ pub enum Cmd {
     Agents,
     Attach,
     New,
-    Dm,
+    Chat,
     Leave,
     Last,
     Screen,
@@ -135,10 +135,10 @@ pub const COMMANDS: [Command; 12] = [
         contact: None,
     },
     Command {
-        cmd: Cmd::Dm,
-        name: "dm",
+        cmd: Cmd::Chat,
+        name: "chat",
         spoken: None,
-        main: Some("!dm <name> - give it its own chat"),
+        main: Some("!chat <name> - give it its own chat"),
         contact: None,
     },
     Command {
@@ -181,8 +181,8 @@ pub const COMMANDS: [Command; 12] = [
 /// Other names of commands, and the command each stands for.
 const ALIASES: [(&str, &str); 9] = [
     ("list", "agents"),
-    ("spawn", "dm"),
-    ("chat", "dm"),
+    ("dm", "chat"),
+    ("spawn", "chat"),
     ("kill", "leave"),
     ("unchat", "leave"),
     ("close", "exit"),

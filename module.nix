@@ -44,6 +44,9 @@ let
   };
   # The variable that names the state directory of each kind
   stateVariable = { claude = "CLAUDE_CONFIG_DIR"; pi = "PI_CODING_AGENT_DIR"; };
+  # The files in the state directory that each kind reads as its own
+  # instructions; pi reads the first that exists
+  instructionFiles = { claude = [ "CLAUDE.md" ]; pi = [ "AGENTS.md" "AGENTS.MD" "CLAUDE.md" "CLAUDE.MD" ]; };
   sandbox = kind: lib.types.submodule {
     options = {
       enable = lib.mkEnableOption "the sandbox: the command `herdr-matrix-agent-<name>` runs {option}`programs.herdr.matrix.agents.<name>.sandbox.program` in bubblewrap";
@@ -69,6 +72,14 @@ let
           The command binds each file read-only at its path: the agent reads it and cannot change it, and each start shows the file of the current generation. A missing file stops the start.
           The mount point stays in the state directory as an empty file after the agent exits.
           The files are in the Nix store: each user and each confined agent on the host can read them. Do not put a secret here.
+        '';
+      };
+      guide = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = ''
+          Give the agent {option}`programs.herdr.matrix.guide`, how the chat works, as its instructions: `CLAUDE.md` in the state directory for Claude Code, `AGENTS.md` for pi. The command binds it read-only at each start.
+          The command leaves it out when {option}`programs.herdr.matrix.agents.<name>.sandbox.files` sets an instruction file of the kind (`CLAUDE.md` for Claude Code; `AGENTS.md`, `AGENTS.MD`, `CLAUDE.md` or `CLAUDE.MD` for pi), and when such a file in the state directory is not empty. Then import or append the guide in that file.
         '';
       };
       allow = {
@@ -148,7 +159,7 @@ let
         default = config.name;
         defaultText = lib.literalExpression "null";
         example = "Kate";
-        description = "The display name of the user of this agent's own chat (`!dm`). Unset, it is herdr's name for the agent. The agent's name in `!attach`, `!agents` and `herdr-matrix prompt` stays herdr's.";
+        description = "The display name of the user of this agent's own chat (`!chat`). Unset, it is herdr's name for the agent. The agent's name in `!attach`, `!agents` and `herdr-matrix prompt` stays herdr's.";
       };
       name = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
@@ -159,21 +170,21 @@ let
       prefix = lib.mkOption {
         type = lib.types.nullOr lib.types.bool;
         default = null;
-        description = "Put the bot's {option}`programs.herdr.matrix.displayName` before the name of the user of this agent's own chat (`!dm`). Unset, {option}`programs.herdr.matrix.ownChat.prefix` decides.";
+        description = "Put the bot's {option}`programs.herdr.matrix.displayName` before the name of the user of this agent's own chat (`!chat`). Unset, {option}`programs.herdr.matrix.ownChat.prefix` decides.";
       };
       avatar = lib.mkOption {
         type = lib.types.nullOr lib.types.path;
         default = null;
-        description = "The picture of the user of this agent's own chat (`!dm`), a PNG. Unset, it is {option}`programs.herdr.matrix.ownChat.avatar`.";
+        description = "The picture of the user of this agent's own chat (`!chat`), a PNG. Unset, it is {option}`programs.herdr.matrix.ownChat.avatar`.";
       };
       chat = lib.mkOption {
         type = lib.types.bool;
         default = true;
         description = ''
-          The bot opens the agent's own chat when it starts the agent (`!new`, {option}`programs.herdr.matrix.agents.<name>.autostart`). Off, the agent is reached through the main chat, and `!dm` opens its own chat.
+          The bot opens the agent's own chat when it starts the agent (`!new`, {option}`programs.herdr.matrix.agents.<name>.autostart`). Off, the agent is reached through the main chat, and `!chat` opens its own chat.
           A pane reports its own folder, so the bot opens a chat without a command only for an agent it started.
-          The chat stays while the agent is in the configuration, also while the agent is not running. It follows the agent to a new pane when the bot starts the agent. After a start by hand, `!dm <agent>` continues the same chat.
-          After `!leave`, the bot opens no chat for the agent until `!dm`, also after a restart.
+          The chat stays while the agent is in the configuration, also while the agent is not running. It follows the agent to a new pane when the bot starts the agent. After a start by hand, `!chat <agent>` continues the same chat.
+          After `!leave`, the bot opens no chat for the agent until `!chat`, also after a restart.
         '';
       };
       autostart = lib.mkOption {
@@ -246,6 +257,7 @@ let
     lib.optional (s.program != [ a.kind ]) "sandbox.program"
     ++ lib.optional (s.environment != { }) "sandbox.environment"
     ++ lib.optional (s.files != { }) "sandbox.files"
+    ++ lib.optional (!s.guide) "sandbox.guide"
     ++ lib.optional (s.allow.readPaths != [ ]) "sandbox.allow.readPaths"
     ++ lib.optional (!s.allow.network) "sandbox.allow.network"
     ++ lib.optional (s.allow.ports != { }) "sandbox.allow.ports"
@@ -273,6 +285,8 @@ let
       s = a.sandbox;
       p = confined id a.kind;
       ported = s.allow.ports != { };
+      instructions = map (name: "${p.state}/${name}") instructionFiles.${a.kind};
+      guided = s.guide && !lib.any (name: s.files ? ${name}) instructionFiles.${a.kind};
       home = config.home.homeDirectory;
       bind = flag: path: [ flag path path ];
       setenv = name: value: [ "--setenv" name value ];
@@ -315,9 +329,16 @@ let
         echo "herdr-matrix-agent-${id}: the sockets of allow.ports are not up: no $ports" >&2
         exit 1
       fi
+    '' + lib.optionalString guided ''
+      # An empty file is the mount point of an earlier start; another file
+      # there is the owner's or the agent's own, and stays
+      guide=()
+      if ${lib.concatMapStringsSep " && " (path: "[ ! -s ${lib.escapeShellArg path} ]") instructions}; then
+        guide=(--ro-bind ${lib.escapeShellArgs [ "${cfg.matrix.guide}" (lib.head instructions) ]})
+      fi
     '' + ''
       exec ${lib.getExe' pkgs.bubblewrap "bwrap"} \
-        ${lib.escapeShellArgs args} \
+        ${lib.escapeShellArgs args} ${lib.optionalString guided "\"\${guide[@]}\" "}\
         --setenv PATH ${lib.escapeShellArg "${lib.getBin cfg.matrix.package}/bin"}:"$PATH" \
         --setenv TERM "''${TERM:-dumb}" \
         --setenv LANG "''${LANG:-C.UTF-8}" \
@@ -425,12 +446,12 @@ in
         type = lib.types.path;
         default = cfg.matrix.avatar;
         defaultText = lib.literalExpression "config.programs.herdr.matrix.avatar";
-        description = "The picture of the user of an agent's own chat (`!dm`), a PNG. An agent's {option}`programs.herdr.matrix.agents.<name>.avatar` replaces it.";
+        description = "The picture of the user of an agent's own chat (`!chat`), a PNG. An agent's {option}`programs.herdr.matrix.agents.<name>.avatar` replaces it.";
       };
       ownChat.prefix = lib.mkOption {
         type = lib.types.bool;
         default = true;
-        description = "Put {option}`programs.herdr.matrix.displayName` before the agent's name in the name of the user of an agent's own chat (`!dm`), as `herdr · repo`. Off, the name is the agent's alone. The name follows the agent when it changes. An agent's {option}`programs.herdr.matrix.agents.<name>.prefix` replaces it.";
+        description = "Put {option}`programs.herdr.matrix.displayName` before the agent's name in the name of the user of an agent's own chat (`!chat`), as `herdr · repo`. Off, the name is the agent's alone. The name follows the agent when it changes. An agent's {option}`programs.herdr.matrix.agents.<name>.prefix` replaces it.";
       };
       transcribe.model = lib.mkOption {
         type = lib.types.nullOr download;
@@ -449,6 +470,16 @@ in
         default = "auto";
         example = "en";
         description = "The language of the voice messages, as `whisper-cli -l` takes it; `auto` detects it.";
+      };
+      guide = lib.mkOption {
+        type = lib.types.path;
+        readOnly = true;
+        default = "${cfg.matrix.package}/share/herdr-matrix/guide.md";
+        defaultText = lib.literalExpression ''"''${config.programs.herdr.matrix.package}/share/herdr-matrix/guide.md"'';
+        description = ''
+          How the chat works, written to the agent: what `[Element]` means, how answers and choices show, the notes of the bot and the commands `herdr-matrix send`, `react`, `chats` and `guide`. `herdr-matrix guide` prints the same text.
+          A confined agent gets it by {option}`programs.herdr.matrix.agents.<name>.sandbox.guide`. For another agent, import it in the agent's instructions.
+        '';
       };
       agents = lib.mkOption {
         type = lib.types.attrsOf agent;

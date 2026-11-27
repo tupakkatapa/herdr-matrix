@@ -69,7 +69,7 @@ pub struct State {
     /// The sha256 of a picture → its mxc URI
     pub avatars: IndexMap<String, String>,
     /// The `cwd` of each configured agent whose own chat the owner closed:
-    /// the bot opens it again only on `!dm`
+    /// the bot opens it again only on `!chat`
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub left: BTreeSet<String>,
     #[serde(flatten)]

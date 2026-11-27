@@ -476,6 +476,10 @@
                     files = "/home/u/.cache/herdr-matrix/agents/nora";
                   };
                   piState = "/home/u/.local/state/herdr-matrix/agents/nora/pi";
+                  guide = "${echo}/share/herdr-matrix/guide.md";
+                  unguided = nora { enable = true; guide = false; } { };
+                  owned = nora { enable = true; files."CLAUDE.md" = "/c.md"; } { };
+                  piOwned = nora { enable = true; files."CLAUDE.md" = "/c.md"; } { kind = "pi"; };
                 in
                 assert ok full
                 && ok bare
@@ -483,6 +487,8 @@
                 && unconfined "sandbox.allow.sendFiles is set" (nora { allow.sendFiles = false; } { })
                 && unconfined "sandbox.allow.react is set" (nora { allow.react = false; } { })
                 && ok mute
+                && unconfined "sandbox.guide is set" (nora { guide = false; } { })
+                && ok unguided
                 && unconfined "sandbox.program is set" (nora { program = [ "x" ]; } { })
                 && unconfined "sandbox.program is set" (nora { program = [ "claude" ]; } { kind = "pi"; })
                 && unconfined "sandbox.program, sandbox.allow.network and sandbox.allow.chats.rooms are set"
@@ -570,6 +576,19 @@
                   grep -qF -- "--ro-bind-try /run/systemd/resolve /run/systemd/resolve" "$plain"
                   grep -qF -- "--setenv HERDR_MATRIX_UPLOADS" "$plain"
                   if grep -qF -- /run/herdr-matrix-gate "$plain"; then exit 1; fi
+                  for want in \
+                    "if [ ! -s ${places.state}/CLAUDE.md ]; then" \
+                    "guide=(--ro-bind ${guide} ${places.state}/CLAUDE.md)" \
+                    "--setenv HERDR_MATRIX_REACTIONS ${places.reactions} \"\''${guide[@]}\" \\"
+                  do
+                    grep -qF -- "$want" "$plain" || { echo "missing: $want"; exit 1; }
+                  done
+                  for launcher in ${wrapper unguided} ${wrapper owned} ${wrapper piOwned}; do
+                    for absent in guide.md 'guide[@]'; do
+                      if grep -qF -- "$absent" "$launcher"; then echo "present in $launcher: $absent"; exit 1; fi
+                    done
+                  done
+                  grep -qF -- "--ro-bind /c.md ${places.state}/CLAUDE.md" ${wrapper owned}
                   mute=${wrapper mute}
                   grep -qF -- "--setenv HERDR_MATRIX_UPLOADS" "$mute"
                   for absent in HERDR_MATRIX_REACTIONS /reactions/; do
@@ -586,6 +605,12 @@
                     grep -qF -- "$want" "$pi" || { echo "missing: $want"; exit 1; }
                   done
                   if grep -qF -- CLAUDE_CONFIG_DIR "$pi"; then exit 1; fi
+                  for want in \
+                    "if [ ! -s ${piState}/AGENTS.md ] && [ ! -s ${piState}/AGENTS.MD ] && [ ! -s ${piState}/CLAUDE.md ] && [ ! -s ${piState}/CLAUDE.MD ]; then" \
+                    "guide=(--ro-bind ${guide} ${piState}/AGENTS.md)"
+                  do
+                    grep -qF -- "$want" "$pi" || { echo "missing: $want"; exit 1; }
+                  done
                   for launcher in "$full" "$bare" "$plain" "$pi"; do
                     if grep -qF -- herdr-matrix/ports "$launcher"; then echo "ports: $launcher"; exit 1; fi
                   done
@@ -610,6 +635,12 @@
                   test "$(grep -v '^$' "$inner" | tail -n 1)" = 'exec "$@"'
                   touch $out
                 '';
+              # The guide is in the package, at the path of the read-only option
+              module-guide = pkgs.runCommand "herdr-matrix-module-guide" { } ''
+                test ${bare.programs.herdr.matrix.guide} = ${self'.packages.herdr-matrix}/share/herdr-matrix/guide.md
+                cmp ${bare.programs.herdr.matrix.guide} ${./guide.md}
+                touch $out
+              '';
               # A model is kept only with its hash, and only a new one restarts the bot
               models-script =
                 let

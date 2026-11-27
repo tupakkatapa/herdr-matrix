@@ -674,6 +674,8 @@ fn help_is_printed_on_stdout() {
         &["help"],
         &["send", "-h"],
         &["prompt", "--help"],
+        &["guide", "-h"],
+        &["guide", "--help"],
     ] {
         let (code, out, err) = run(args, &[], "");
         assert_eq!((code, err.as_str()), (Some(0), ""), "{args:?}");
@@ -691,6 +693,34 @@ fn help_is_printed_on_stdout() {
         let (code, out, err) = run(args, &[], "");
         assert_eq!((code, err.as_str()), (Some(0), ""), "{args:?}");
         assert!(out.starts_with("usage: herdr-matrix chats rooms"), "{out}");
+    }
+}
+
+const GUIDE: &str = include_str!("../guide.md");
+
+#[test]
+fn guide_is_printed_without_settings() {
+    let _serial = serial();
+    assert_eq!(
+        run(&["guide"], &[], ""),
+        (Some(0), GUIDE.to_owned(), String::new())
+    );
+    let (code, _, err) = run(&["guide", "extra"], &[], "");
+    assert_eq!(code, Some(2));
+    assert!(err.starts_with("usage: herdr-matrix"), "{err}");
+}
+
+#[test]
+fn guide_names_each_marker_and_agent_command() {
+    let _serial = serial();
+    let (_, usage, _) = run(&["help"], &[], "");
+    for word in [herdr_matrix::bot::MARK, herdr_matrix::bot::SILENT] {
+        assert!(GUIDE.contains(word), "{word}");
+    }
+    for command in ["send", "react", "chats", "guide"] {
+        let command = format!("herdr-matrix {command}");
+        assert!(usage.contains(&command), "{command}: {usage}");
+        assert!(GUIDE.contains(&command), "{command}");
     }
 }
 
