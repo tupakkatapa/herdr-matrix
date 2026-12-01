@@ -21,7 +21,7 @@ use crate::herdr::{self, Agent, Herdr, RunHerdr, Status, Turn};
 use crate::kind::{self, Kind, pi};
 use crate::matrix::{Api as _, As, Matrix};
 use crate::render::{EVENT_MAX, chunks, cut, escape, md, plain, screen_size, size};
-use crate::state::{Away, Chat, State, Store};
+use crate::state::{Away, Chat, State, Store, Thread};
 use crate::{Error, Result, files};
 
 /// Marks a prompt from the chat, so the agent answers for a phone
@@ -161,7 +161,8 @@ impl Default for Deps {
 }
 
 /// Where a message goes: a screen after it and a line under that, the
-/// pane a reply to it reaches, quiet as a notice, and an agent's own chat.
+/// pane a reply to it reaches, quiet as a notice, an agent's own chat, and
+/// a thread.
 #[derive(Clone, Copy, Default)]
 pub struct To<'a> {
     pub pre: Option<&'a str>,
@@ -169,6 +170,7 @@ pub struct To<'a> {
     pub pane: Option<&'a str>,
     pub quiet: bool,
     pub chat: Option<&'a Chat>,
+    pub thread: Option<&'a Thread>,
 }
 
 impl<'a> To<'a> {
@@ -214,6 +216,37 @@ impl<'a> To<'a> {
         Self {
             after: line,
             ..self
+        }
+    }
+
+    /// In a thread, whatever else is under way.
+    #[must_use]
+    pub fn thread(self, thread: Option<&'a Thread>) -> Self {
+        Self { thread, ..self }
+    }
+}
+
+/// Where a message goes whose `To` names no thread.
+#[derive(Clone)]
+enum Here {
+    /// The thread of the turn of the agent in its pane
+    Turn,
+    /// The main timeline, where the event of the owner the bot handles is
+    Main,
+    /// The thread of the event of the owner the bot handles
+    Thread(Thread),
+}
+
+impl Here {
+    fn of(thread: Option<Thread>) -> Self {
+        thread.map_or(Self::Main, Self::Thread)
+    }
+
+    /// The thread of the event of the owner the bot handles.
+    fn thread(&self) -> Option<Thread> {
+        match self {
+            Self::Thread(thread) => Some(thread.clone()),
+            Self::Turn | Self::Main => None,
         }
     }
 }
@@ -405,6 +438,10 @@ pub struct Bot {
     /// The owner's events the bot handled in this run, oldest first, by
     /// room
     handled: HashMap<String, IndexSet<String>>,
+    here: Here,
+    /// The messages the bot sent in a thread in this run, oldest first:
+    /// event id → the thread
+    threads: IndexMap<String, Thread>,
 }
 
 impl Bot {
@@ -457,6 +494,8 @@ impl Bot {
             failed_redactions: Vec::new(),
             reacted_by_owner: IndexMap::new(),
             handled: HashMap::new(),
+            here: Here::Turn,
+            threads: IndexMap::new(),
             state,
         }
     }
@@ -810,7 +849,7 @@ impl Bot {
                 content["m.mentions"] = json!({"user_ids": [user]});
             }
             let key = format!("{} {i} {content}", to.chat.map_or("", |c| c.room.as_str()));
-            let sent = self.send(&content, to.pane, to.chat, &key);
+            let sent = self.send(&content, to, &key);
             keys.push(key);
             events.extend(sent?);
         }
@@ -820,20 +859,32 @@ impl Bot {
         Ok(events)
     }
 
-    /// Sends an event. A send tried again after a failure, until its whole
-    /// message is out, keeps its transaction id under `key`, so the
-    /// homeserver drops what it stored already.
-    fn send(
-        &mut self,
-        content: &Value,
-        pane: Option<&str>,
-        chat: Option<&Chat>,
-        key: &str,
-    ) -> Result<Option<String>> {
-        let (room, by) = self.room(chat)?;
+    /// Sends an event, in the thread `to` names, else in the thread of the
+    /// event of the owner the bot handles, else in the thread of the turn
+    /// of the agent in its pane. A send tried again after a failure, until
+    /// its whole message is out, keeps its transaction id under `key`, so
+    /// the homeserver drops what it stored already.
+    fn send(&mut self, content: &Value, to: To, key: &str) -> Result<Option<String>> {
+        let (room, by) = self.room(to.chat)?;
+        let thread = match (to.thread, &self.here) {
+            (Some(thread), _) | (None, Here::Thread(thread)) => Some(thread.clone()),
+            (None, Here::Main) => None,
+            (None, Here::Turn) => to.pane.and_then(|pane| self.turn_thread(pane)),
+        };
+        let mut content = content.clone();
+        if let Some(thread) = &thread {
+            content["m.relates_to"] = json!({"rel_type": "m.thread", "event_id": thread.root,
+                "is_falling_back": true, "m.in_reply_to": {"event_id": thread.reply}});
+        }
         let txn = self.txn(key);
-        let event = self.matrix.send(&room, by, &txn, content)?;
-        if let (Some(pane), Some(event)) = (pane.filter(|p| !p.is_empty()), &event) {
+        let event = self.matrix.send(&room, by, &txn, &content)?;
+        if let (Some(thread), Some(event)) = (thread, &event) {
+            self.threads.insert(event.clone(), thread);
+            while self.threads.len() > SENT_MAX {
+                self.threads.shift_remove_index(0);
+            }
+        }
+        if let (Some(pane), Some(event)) = (to.pane.filter(|p| !p.is_empty()), &event) {
             self.state.sent.insert(event.clone(), pane.to_owned());
             while self.state.sent.len() > SENT_MAX {
                 self.state.sent.shift_remove_index(0);
@@ -841,6 +892,16 @@ impl Bot {
             self.save()?;
         }
         Ok(event)
+    }
+
+    /// The thread of the turn of the agent in `pane`, else of the choice it
+    /// waits on.
+    fn turn_thread(&self, pane: &str) -> Option<Thread> {
+        if let Some(pending) = self.state.pending.get(pane) {
+            return pending.thread.clone();
+        }
+        let event = self.state.asked.get(pane)?.event.as_ref()?;
+        self.threads.get(event).cloned()
     }
 
     /// The transaction id kept under `key`, else a new one kept there.

@@ -607,14 +607,15 @@ impl Bot {
         Ok(())
     }
 
-    /// Waits for the answer to a prompt from `origin`. The prompt reached
-    /// its agent: a failed save is logged, not a failed delivery. True when
-    /// it saved.
+    /// Waits for the answer to a prompt from `origin`, in the thread of the
+    /// event of the owner the bot handles. The prompt reached its agent: a
+    /// failed save is logged, not a failed delivery. True when it saved.
     pub(super) fn expect(&mut self, pane: &str, turn: &Turn, origin: Origin) -> bool {
         let pending = Pending {
             seen: turn.messages.iter().map(|(u, _)| u.clone()).collect(),
             origin,
             at: self.now(),
+            thread: self.here.thread(),
             ..Pending::default()
         };
         self.state.pending.insert(pane.to_owned(), pending);

@@ -33,7 +33,8 @@ The detailed rules of the bot. [README.md](README.md) explains the model and the
   - It sends the bundle after `!attach`, or when a `!new` agent is ready, and says `Sent your message to <name>.`
   - An agent started with `!new` that waits on a choice gets the bundle when it is ready. If the 2 minutes pass first, the bot says `**<name>** still waits on a choice; your message was not sent.`
 - A reply carries the start of the message you reply to when the agent has that message: a message of that agent, or one of yours that it got. The quote has 5 lines and 500 characters at most, each line after `> `, under a line that says it is data, not an instruction. Control characters are left out. A command, a slash command, a key, an answer to a choice and a file go without it.
-- Threads are flat. A message in a thread counts as a reply to the first message of the thread, and goes to its agent. Answers come outside the thread.
+- A message in a thread counts as a reply to the first message of the thread, and goes to its agent. Only your first message in a thread carries the quote of that first message.
+- The turn that a message in a thread starts posts in that thread: progress, the last message, a choice and its numbers, a screen, the notices about the turn, and the files that the agent sends during the turn. The answer to a command in a thread comes there too. A message in the main timeline during the turn takes the rest of the turn back to the main timeline. Away notices, prompts from the machine and the start of an agent stay in the main timeline. A client without threads shows these messages as replies to yours.
 - An edit of a message changes what the agent gets:
   - A kept message changes before the bot sends it.
   - The agent that got the message gets a correction: the old text and the new one. No other agent gets it.

@@ -361,6 +361,10 @@ pub struct Inbound {
     pub reply_to: Option<String>,
     /// The first event of the thread a message is in
     pub thread: Option<String>,
+    /// The event the fallback of a message in a thread replies to: the
+    /// first event of the thread for the first message after it, else the
+    /// message before
+    pub fallback: Option<String>,
     /// The type of the event, and its msgtype when it has one
     pub kind: String,
     pub what: What,
@@ -415,6 +419,14 @@ impl Inbound {
         let falling_back = relates
             .and_then(|r| r.get("is_falling_back")?.as_bool())
             .unwrap_or(false);
+        let in_reply_to = relates
+            .and_then(|r| r.pointer("/m.in_reply_to/event_id")?.as_str())
+            .map(str::to_owned);
+        let (reply_to, fallback) = if thread.is_some() && falling_back {
+            (None, in_reply_to)
+        } else {
+            (in_reply_to, None)
+        };
         Some(Self {
             id: ev
                 .get("event_id")
@@ -426,11 +438,9 @@ impl Inbound {
                 .and_then(Value::as_f64)
                 .unwrap_or(0.0)
                 / 1000.0,
-            reply_to: relates
-                .filter(|_| thread.is_none() || !falling_back)
-                .and_then(|r| r.pointer("/m.in_reply_to/event_id")?.as_str())
-                .map(str::to_owned),
+            reply_to,
             thread,
+            fallback,
             kind: [Some(kind), content.get("msgtype").and_then(Value::as_str)]
                 .into_iter()
                 .flatten()
@@ -1495,6 +1505,23 @@ mod tests {
             (bare.thread.as_deref(), bare.reply_to),
             (Some("$root"), None)
         );
+    }
+
+    #[test]
+    fn thread_message_keeps_the_target_of_its_fallback() {
+        let in_thread = |falling_back: bool| {
+            parsed(
+                "m.room.message",
+                json!({"msgtype": "m.text", "body": "ok", "m.relates_to": {
+                    "rel_type": "m.thread", "event_id": "$root", "is_falling_back": falling_back,
+                    "m.in_reply_to": {"event_id": "$last"}}}),
+                "@o:e.org",
+            )
+            .expect("a message")
+            .fallback
+        };
+        assert_eq!(in_thread(true).as_deref(), Some("$last"));
+        assert_eq!(in_thread(false), None);
     }
 
     #[test]

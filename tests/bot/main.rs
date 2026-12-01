@@ -15,4 +15,5 @@ mod reactions;
 mod restarts;
 #[path = "../../src/testutil.rs"]
 mod testutil;
+mod threads;
 mod voice;

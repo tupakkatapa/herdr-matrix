@@ -10,7 +10,7 @@ A Matrix chat with the coding agents that [herdr](https://github.com/ogulcanceli
 - **Away notices**: after `!away`, every agent that stops or waits on a choice posts in the chat
 - **Choices**: questions and permission prompts come as numbered lists; tap a number to answer
 - **Files and voice**: pictures and files go to the agent; voice messages are transcribed and count as written, once you set [`transcribe.model`](REFERENCE.md#voice-model); pauses show as `…`, and a [vocabulary file](REFERENCE.md#voice-model) helps with names
-- **Replies, edits and deletions**: a reply goes to the agent of its message; an edit or a deletion of your message reaches the agent that got it
+- **Replies, threads, edits and deletions**: a reply goes to the agent of its message; a message in a thread gets its answer in that thread; an edit or a deletion of your message reaches the agent that got it
 - **Files from the agent**: `herdr-matrix send` posts a file in the agent's chat
 - **Reactions**: in both directions; `herdr-matrix react` is the agent's side
 - **Own chats**: an agent can have a direct chat of its own, as a user named after the agent

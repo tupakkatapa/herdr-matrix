@@ -58,6 +58,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The answer to a message in a thread comes in that thread, not in the main timeline: each message of the turn that it starts, and the answer to a command there. Only your first message in a thread carries the quote of the first message of the thread.
 - **Breaking:** the mark before each message of the owner is `[Matrix]`, not `[Element]`: it names the chat, not a client. Migration: replace `[Element]` with `[Matrix]` in the instructions of your agents. The [agent guide](guide.md) names the new mark.
 - **Breaking:** the NixOS option `services.herdr-matrix-gate` is removed; the gate is set in Home Manager. Migration: move `enable`, `tokenFile`, `bridges` and `bot` to `programs.herdr.matrix.gate` of the user that was in `users`. `homeserver` and `package` come from `programs.herdr.matrix`. Keep the import of `nixosModules.default`.
 - **Breaking:** `herdr-matrix` refuses unknown arguments with the usage and exit code 2, and does not start the bot. Without arguments, it does the same when `HERDR_MATRIX_HOMESERVER` and `HERDR_MATRIX_TOKEN` are not set.

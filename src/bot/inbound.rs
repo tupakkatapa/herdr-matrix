@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use super::contacts::Why;
 use super::{
-    Bot, FILES_WAIT, FOLLOW_UP, MARK, POLL_EVERY, REPLY_HINT, RETRY_MAX, SENT_MAX, STALE,
+    Bot, FILES_WAIT, FOLLOW_UP, Here, MARK, POLL_EVERY, REPLY_HINT, RETRY_MAX, SENT_MAX, STALE,
     SYNC_TURN, Sandbox, To, due, herdr_failed, not_running, same_dir,
 };
 use crate::commands::{
@@ -24,7 +24,7 @@ use crate::herdr::{self, Agent, Herdr, Status, Turn};
 use crate::inbox::{self, Prompt, Reaction, Upload};
 use crate::matrix::{Api as _, As, ENCRYPTED, Inbound, Media, SYNC_WAIT, Sync, What, unquoted};
 use crate::media;
-use crate::state::{Asked, Chat, Origin, Reacted};
+use crate::state::{Asked, Chat, Origin, Reacted, Thread};
 use crate::{Error, Result};
 
 /// What a message from the chat became for its agent, or what a note of
@@ -183,11 +183,12 @@ impl Part {
     }
 }
 
-/// Files from the chat that wait for more for one agent, and when the last
-/// came.
+/// Files from the chat that wait for more for one agent, the thread of the
+/// last, and when the last came.
 pub(super) struct Held {
     to: Holder,
     parts: Vec<Part>,
+    thread: Option<Thread>,
     at: f64,
 }
 
@@ -371,7 +372,8 @@ impl Bot {
     }
 
     /// Handles the owner's messages from the chat, or from the own chat of
-    /// the agent in `pane`.
+    /// the agent in `pane`. The answers to each go to its thread; those to a
+    /// reaction go to the thread of the message it is on.
     fn act(&mut self, todo: &[Inbound], pane: Option<&str>) {
         let chat = pane.and_then(|p| self.state.spawned.get(p)).cloned();
         let chat = chat.as_ref();
@@ -414,6 +416,15 @@ impl Bot {
             ) {
                 self.hand_over(|held| held.to.contact() == pane);
             }
+            self.here = Here::of(match &ev.what {
+                What::Reaction { target, .. } => {
+                    target.as_ref().and_then(|t| self.threads.get(t)).cloned()
+                }
+                _ => ev.thread.as_ref().map(|root| Thread {
+                    root: root.clone(),
+                    reply: ev.id.clone().unwrap_or_else(|| root.clone()),
+                }),
+            });
             let done = match &ev.what {
                 What::Reaction { key, target } => {
                     self.react(key, target.as_deref(), ev.id.as_deref(), pane)
@@ -443,6 +454,7 @@ impl Bot {
                 };
                 self.failed(verb, &err, chat);
             }
+            self.here = Here::Turn;
         }
     }
 
@@ -499,7 +511,10 @@ impl Bot {
         }
         let contact = to.contact().map(str::to_owned);
         if !part.paths.is_empty() {
-            self.held(to).parts.push(part);
+            let thread = self.here.thread();
+            let held = self.held(to);
+            held.parts.push(part);
+            held.thread = thread;
         }
         self.untaken(&failed, unread, items.len() + unread, contact.as_deref())
     }
@@ -551,6 +566,7 @@ impl Bot {
             self.held_files.push(Held {
                 to,
                 parts: Vec::new(),
+                thread: None,
                 at,
             });
             self.held_files.len() - 1
@@ -582,9 +598,11 @@ impl Bot {
             let Ok(chat) = chat.transpose() else {
                 continue;
             };
+            self.here = Here::of(held.thread.clone());
             if let Err(err) = self.hand(&held, chat.as_ref()) {
                 self.failed("take the file", &err, chat.as_ref());
             }
+            self.here = Here::Turn;
         }
     }
 
@@ -1114,7 +1132,8 @@ impl Bot {
         } else {
             format!("**{name}** has notes waiting; {what} goes to it after them.")
         };
-        self.say(&said, To::chat(chat).quiet())?;
+        let thread = self.turn_thread(&a.pane_id);
+        self.say(&said, To::chat(chat).quiet().thread(thread.as_ref()))?;
         Ok(())
     }
 
@@ -1167,7 +1186,8 @@ impl Bot {
         let Some(what) = note.kind.held() else {
             return Ok(());
         };
-        let to = To::chat(note.chat.as_ref());
+        let thread = self.turn_thread(&note.pane);
+        let to = To::chat(note.chat.as_ref()).thread(thread.as_ref());
         let said = format!("**{}** did not get {what}.", note.name);
         // A correction is worth sending again
         if note.kind == Delivery::Correction {
@@ -1231,11 +1251,13 @@ impl Bot {
         Some(quoted(&text)).filter(|quote| !quote.is_empty())
     }
 
-    /// The quote of the message `ev` replies to, else of the first message
-    /// of its thread, when the agent in `pane` has that message: one that
-    /// speaks for it, or one of the owner it got.
+    /// The quote of the message `ev` replies to, else, for the owner's first
+    /// message in a thread, of the first message of the thread; when the
+    /// agent in `pane` has that message: one that speaks for it, or one of
+    /// the owner it got.
     fn reply_quote(&mut self, ev: &Inbound, pane: &str, chat: Option<&Chat>) -> Option<String> {
-        let (id, mine) = [&ev.reply_to, &ev.thread]
+        let first = ev.fallback.is_none() || ev.fallback == ev.thread;
+        let (id, mine) = [ev.reply_to.as_ref(), ev.thread.as_ref().filter(|_| first)]
             .into_iter()
             .flatten()
             .find_map(|id| {
@@ -1802,7 +1824,7 @@ impl Bot {
         let content = json!({"msgtype": kind.msgtype,
             "body": upload.caption.as_deref().unwrap_or(&upload.name),
             "filename": upload.name, "url": url, "info": info});
-        let sent = self.send(&content, Some(&upload.pane), chat, &url);
+        let sent = self.send(&content, To::chat(chat).pane(&upload.pane), &url);
         self.txns.shift_remove(&url);
         sent?;
         Ok(len)

@@ -111,8 +111,20 @@ pub struct Pending {
     /// From the machine: progress is held, since the turn may end silent
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub local: bool,
+    /// The thread of the prompt; none for the main timeline
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thread: Option<Thread>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+/// A thread a turn posts in: its first message, and the owner's message of
+/// the turn, which each message of the bot replies to.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Thread {
+    pub root: String,
+    pub reply: String,
 }
 
 /// How far an agent got with a prompt: it worked on it, and said
@@ -347,6 +359,26 @@ mod tests {
         assert!(pending.progress.worked && pending.origin.slash && pending.origin.spawned);
         assert_eq!(pending.extra.keys().collect::<Vec<_>>(), ["later"]);
         assert_eq!(serde_json::to_value(&pending).expect("JSON"), saved);
+    }
+
+    #[test]
+    fn pending_without_a_thread_loads_and_saves_without_it() {
+        let saved = serde_json::json!({"seen": [], "worked": false, "said": false, "slash": false,
+            "started": false, "spawned": false, "polls": 0, "held": null, "at": 1.0});
+        let pending: Pending = serde_json::from_value(saved.clone()).expect("a turn");
+        assert_eq!(pending.thread, None);
+        assert!(pending.extra.is_empty());
+        assert_eq!(serde_json::to_value(&pending).expect("JSON"), saved);
+        let mut threaded = saved;
+        threaded["thread"] = serde_json::json!({"root": "$r", "reply": "$t"});
+        let pending: Pending = serde_json::from_value(threaded.clone()).expect("a turn");
+        let thread = Thread {
+            root: "$r".into(),
+            reply: "$t".into(),
+        };
+        assert_eq!(pending.thread, Some(thread));
+        assert!(pending.extra.is_empty());
+        assert_eq!(serde_json::to_value(&pending).expect("JSON"), threaded);
     }
 
     #[test]
