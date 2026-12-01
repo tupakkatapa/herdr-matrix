@@ -137,6 +137,17 @@ programs.herdr.matrix.transcribe = {
 - `vocabularyFile` names words that whisper hears badly, such as names. Put one word or phrase on a line; `#` starts a comment. The bot gives whisper the words in file order, up to about 600 characters, and logs `vocabulary: <n> words do not fit` for the rest.
 - The bot reads the file at each voice message, so a change needs no restart. When it cannot read the file, it logs `vocabulary: <path>: <error>` and transcribes without the words.
 - Keep the file out of the Nix store when the words are private.
+- To hear on a GPU, set `package` to a build of whisper.cpp with GPU support and `gpu` to the number of the GPU, as `whisper-cli -dev` takes it. The first GPU is 0:
+
+  ```nix
+  programs.herdr.matrix.transcribe = {
+    package = pkgs.whisper-cpp.override { vulkanSupport = true; };
+    gpu = 0;
+  };
+  ```
+
+- When a run of `whisper-cli` on the GPU fails, the bot runs it again on the CPU and logs `error: whisper-cli: <why>; the CPU hears it`. A voice message is not lost when the GPU is absent or full.
+- Without `gpu`, the bot leaves the choice to `whisper-cli`.
 
 ## Files
 

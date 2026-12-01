@@ -36,6 +36,8 @@ pub struct Settings {
     pub whisper: Option<(String, String)>,
     /// The words that the voice messages hold, one a line
     pub vocabulary: Option<PathBuf>,
+    /// The GPU that whisper.cpp uses, by its number
+    pub gpu: Option<u32>,
     pub agents: Vec<AgentSettings>,
     /// Where `!new` looks for folders
     pub workspace: PathBuf,
@@ -55,6 +57,7 @@ impl fmt::Debug for Settings {
             .field("spawn_prefix", &self.spawn_prefix)
             .field("whisper", &self.whisper)
             .field("vocabulary", &self.vocabulary)
+            .field("gpu", &self.gpu)
             .field("agents", &self.agents)
             .field("workspace", &self.workspace)
             .finish()
@@ -145,6 +148,12 @@ pub fn settings(env: &dyn Fn(&str) -> Option<String>) -> Result<Settings> {
             )));
         }
     };
+    let gpu = match env("HERDR_MATRIX_WHISPER_GPU").filter(|gpu| !gpu.is_empty()) {
+        None => None,
+        Some(gpu) => Some(gpu.parse().map_err(|_| {
+            Error::Setting(format!("HERDR_MATRIX_WHISPER_GPU {gpu} is not a number"))
+        })?),
+    };
     let agents = match env("HERDR_MATRIX_AGENTS") {
         None => Vec::new(),
         Some(path) => fs::read(&path)
@@ -175,6 +184,7 @@ pub fn settings(env: &dyn Fn(&str) -> Option<String>) -> Result<Settings> {
         vocabulary: env("HERDR_MATRIX_WHISPER_VOCABULARY")
             .filter(|path| !path.is_empty())
             .map(PathBuf::from),
+        gpu,
         agents,
         workspace: env("HERDR_MATRIX_WORKSPACE")
             .filter(|dir| !dir.is_empty())
@@ -210,7 +220,11 @@ pub fn from_env(env: &dyn Fn(&str) -> Option<String>) -> Result<Bot> {
     if let Some((model, language)) = s.whisper {
         let hear = {
             let model = model.clone();
-            move |path: &Path, hint: &str| whisper(&Bins::default(), path, &model, &language, hint)
+            let bins = Bins {
+                gpu: s.gpu,
+                ..Bins::default()
+            };
+            move |path: &Path, hint: &str| whisper(&bins, path, &model, &language, hint)
         };
         deps.transcribe = Some(transcriber(
             model,
@@ -526,6 +540,32 @@ mod tests {
         let hear = bot.deps().transcribe.as_ref().expect("a transcriber");
         let err = hear(&dir.path().join("a.ogg")).expect_err("no model yet");
         assert!(err.to_string().contains("still downloading"), "{err}");
+    }
+
+    #[test]
+    fn gpu_is_a_number() {
+        let dir = TempDir::new();
+        for (value, want) in [
+            (None, Ok(None)),
+            (Some(""), Ok(None)),
+            (Some("0"), Ok(Some(0))),
+            (
+                Some("first"),
+                Err("HERDR_MATRIX_WHISPER_GPU first is not a number".to_owned()),
+            ),
+        ] {
+            let extra: Vec<(&str, String)> = value
+                .map(|v| ("HERDR_MATRIX_WHISPER_GPU", v.to_owned()))
+                .into_iter()
+                .collect();
+            let env = env(dir.path(), &extra);
+            let s = settings(&|k| env.get(k).cloned());
+            assert_eq!(
+                s.map(|s| s.gpu).map_err(|e| e.to_string()),
+                want,
+                "{value:?}"
+            );
+        }
     }
 
     #[test]

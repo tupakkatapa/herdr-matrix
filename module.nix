@@ -481,6 +481,20 @@ in
           The bot reads it at each voice message. Keep it out of the Nix store when the words are private.
         '';
       };
+      transcribe.package = lib.mkPackageOption pkgs "whisper-cpp" {
+        extraDescription = "Set a build with GPU support, for example `pkgs.whisper-cpp.override { vulkanSupport = true; }`, together with {option}`programs.herdr.matrix.transcribe.gpu`.";
+      };
+      transcribe.gpu = lib.mkOption {
+        type = lib.types.nullOr lib.types.ints.unsigned;
+        default = null;
+        example = 0;
+        description = ''
+          The GPU that whisper.cpp uses, by its number as `whisper-cli -dev` takes it; the first one is 0.
+          {option}`programs.herdr.matrix.transcribe.package` must be a build with GPU support.
+          A voice message that the GPU cannot hear is heard on the CPU.
+          With `null`, the bot leaves the choice to `whisper-cli`.
+        '';
+      };
       guide = lib.mkOption {
         type = lib.types.path;
         readOnly = true;
@@ -682,7 +696,7 @@ in
           ExecStart = lib.getExe cfg.matrix.package;
           Environment = lib.mapAttrsToList env ({
             PATH = lib.makeBinPath ([ cfg.package ]
-              ++ lib.optionals transcribes [ pkgs.ffmpeg-headless pkgs.whisper-cpp ]);
+              ++ lib.optionals transcribes [ pkgs.ffmpeg-headless cfg.matrix.transcribe.package ]);
             HERDR_MATRIX_STATE = stateDir;
             HERDR_MATRIX_HOMESERVER = cfg.matrix.homeserver;
             HERDR_MATRIX_OWNER = cfg.matrix.owner;
@@ -698,6 +712,9 @@ in
           }
           // lib.optionalAttrs (transcribes && cfg.matrix.transcribe.vocabularyFile != null) {
             HERDR_MATRIX_WHISPER_VOCABULARY = cfg.matrix.transcribe.vocabularyFile;
+          }
+          // lib.optionalAttrs (transcribes && cfg.matrix.transcribe.gpu != null) {
+            HERDR_MATRIX_WHISPER_GPU = toString cfg.matrix.transcribe.gpu;
           }
           // lib.optionalAttrs (cfg.matrix.agents != { }) {
             HERDR_MATRIX_AGENTS = "${agentsFile}";

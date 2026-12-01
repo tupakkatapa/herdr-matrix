@@ -211,6 +211,7 @@
                       hash = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
                     };
                     transcribe.vocabularyFile = "/run/words";
+                    transcribe.gpu = 0;
                   };
                 };
               };
@@ -323,6 +324,7 @@
                   && lib.hasInfix "whisper-cpp" (path hears)
                   && lib.hasInfix "ffmpeg" (path hears)
                   && lib.elem "\"HERDR_MATRIX_WHISPER_VOCABULARY=/run/words\"" (service hears).Service.Environment
+                  && lib.elem "\"HERDR_MATRIX_WHISPER_GPU=0\"" (service hears).Service.Environment
                   && !(lib.any (lib.hasPrefix "\"HERDR_MATRIX_WHISPER_VOCABULARY=") (service bare).Service.Environment)
                   && agents.home.packages == [ echo ]
                 );

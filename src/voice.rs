@@ -15,6 +15,9 @@ pub struct Bins {
     pub whisper: PathBuf,
     /// How long each may take
     pub timeout: Duration,
+    /// The GPU that whisper-cli uses, by its number; None leaves the
+    /// choice to whisper-cli
+    pub gpu: Option<u32>,
 }
 
 impl Default for Bins {
@@ -23,6 +26,7 @@ impl Default for Bins {
             ffmpeg: "ffmpeg".into(),
             whisper: "whisper-cli".into(),
             timeout: TOOL_TIMEOUT,
+            gpu: None,
         }
     }
 }
@@ -219,6 +223,8 @@ fn seconds(ms: u64) -> String {
 /// words of `hint` as its prompt. A pause shows as `…`; silence at the
 /// start and end is cut.
 ///
+/// With a GPU set, a run of whisper-cli that fails runs again on the CPU.
+///
 /// # Errors
 /// When ffmpeg or whisper-cli fails.
 pub fn whisper(
@@ -297,11 +303,23 @@ fn hear(
         if !hint.is_empty() {
             args.extend(["--prompt", hint]);
         }
-        let ran = run_tool(
-            &bins.whisper,
-            &args,
-            deadline.saturating_duration_since(Instant::now()),
-        )?;
+        let left = || deadline.saturating_duration_since(Instant::now());
+        let device = bins.gpu.map(|gpu| gpu.to_string());
+        let ran = match &device {
+            None => run_tool(&bins.whisper, &args, left())?,
+            Some(device) => {
+                let on_gpu = [&args[..], &["-dev", device]].concat();
+                match run_tool(&bins.whisper, &on_gpu, left()) {
+                    Ok(ran) => ran,
+                    // A GPU that is absent, full or broken must not lose
+                    // the recording
+                    Err(err) => {
+                        eprintln!("error: {err}; the CPU hears it");
+                        run_tool(&bins.whisper, &[&args[..], &["-ng"]].concat(), left())?
+                    }
+                }
+            }
+        };
         let heard = ran.stdout.replace("[BLANK_AUDIO]", "");
         let heard = heard.split_whitespace().collect::<Vec<_>>().join(" ");
         if !heard.is_empty() {

@@ -38,6 +38,7 @@ fn bins(dir: &Path) -> Bins {
         ffmpeg: dir.join("ffmpeg"),
         whisper: dir.join("whisper-cli"),
         timeout: TOOL_TIMEOUT,
+        gpu: None,
     }
 }
 
@@ -302,6 +303,62 @@ fn whisper_runs_share_one_timeout() {
     let err = whisper(&bins, &audio, "model", "auto", "").expect_err("times out");
     assert_eq!(err.to_string(), "whisper-cli timed out");
     assert_eq!(wavs(dir.path()), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn whisper_runs_on_the_gpu_that_is_set() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    script(dir.path(), "ffmpeg", FFMPEG);
+    script(
+        dir.path(),
+        "whisper-cli",
+        r#"while [ $# -gt 0 ] && [ "$1" != -dev ]; do shift; done; echo "device $2""#,
+    );
+    let bins = Bins {
+        gpu: Some(1),
+        ..bins(dir.path())
+    };
+    assert_eq!(
+        whisper(&bins, &audio(dir.path()), "model", "auto", "").expect("whisper"),
+        "device 1"
+    );
+}
+
+#[test]
+fn failed_gpu_run_is_heard_on_the_cpu() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    script(dir.path(), "ffmpeg", FFMPEG);
+    script(
+        dir.path(),
+        "whisper-cli",
+        r#"case " $* " in *" -ng "*) echo "on the CPU";; *) echo "no device" >&2; exit 1;; esac"#,
+    );
+    let bins = Bins {
+        gpu: Some(0),
+        ..bins(dir.path())
+    };
+    assert_eq!(
+        whisper(&bins, &audio(dir.path()), "model", "auto", "").expect("whisper"),
+        "on the CPU"
+    );
+}
+
+#[test]
+fn no_gpu_set_leaves_the_choice_to_whisper() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    script(dir.path(), "ffmpeg", FFMPEG);
+    script(
+        dir.path(),
+        "whisper-cli",
+        r#"case " $* " in *" -dev "*|*" -ng "*) echo set;; *) echo unset;; esac"#,
+    );
+    assert_eq!(
+        whisper(&bins(dir.path()), &audio(dir.path()), "model", "auto", "").expect("whisper"),
+        "unset"
+    );
 }
 
 #[test]
