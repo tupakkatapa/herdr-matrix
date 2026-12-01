@@ -54,6 +54,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `!help` says that an edit, a deletion or a reaction of yours on a message reaches its agent.
 - A queue of `herdr-matrix prompt`, `send` or `react` with more than 1000 entries is emptied, and the journal says `queue <dir> emptied: more than 1000 entries`.
 - The journal shows when the bot starts (contacts, attached agent, away), why an own chat ended (`chat ended: <reason>`), when it moved to a new pane (`chat moved to`) and when a failed step works again (`ok again`).
+- Galleries: a message with several pictures or files, as Element X sends it (`m.gallery`, `dm.filament.gallery`), reaches the agent as one prompt: the caption once, then one path a line. The bot takes each item it can read, and says in one message which items it could not take, and why.
 
 ### Changed
 
@@ -96,6 +97,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A message of a kind the bot cannot read is logged, and an unknown kind of event is answered, not dropped. The journal shows `unread <type>`, with the msgtype of a message. A message without `msgtype` or `body` gets the notice `The bot cannot read that kind of message.` too.
 - The last message of a turn comes also when herdr still reports the agent as waiting right after your answer to a choice. Before, the bot showed the choice again at once and dropped the turn, so its last message never came. A choice that stays after an answer shows again after 2 s.
 - The bot takes nothing from the queues of `herdr-matrix prompt` and `send` while herdr cannot list the agents.
 - A prompt that herdr fails to take goes back to the queue, and the bot drops it after 10 minutes.

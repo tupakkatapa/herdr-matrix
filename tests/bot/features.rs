@@ -980,6 +980,87 @@ fn unreadable_kinds_are_said() {
 }
 
 #[test]
+fn unreadable_event_is_logged_by_its_kind() {
+    let mut t = T::new();
+    t.set("wA:p1", "idle");
+    let said = "The bot cannot read that kind of message. Send text, a file or a voice message.";
+    for (content, line) in [
+        (
+            json!({"msgtype": "dm.filament.poll", "body": "Lunch?"}),
+            "unread m.room.message dm.filament.poll",
+        ),
+        (json!({"body": "Lunch?"}), "unread m.room.message"),
+        (json!({"msgtype": "m.text"}), "unread m.room.message m.text"),
+        (
+            json!({"msgtype": "m.gallery", "body": "Lunch?", "itemtypes": []}),
+            "unread m.room.message m.gallery",
+        ),
+    ] {
+        t.clear_log();
+        let before = t.new_msgs().len();
+        t.event_in(None, json!({"type": "m.room.message", "content": content}));
+        assert_eq!(t.log_lines(), [line]);
+        assert_eq!(t.new_msgs()[before..], [said]);
+    }
+    t.clear_log();
+    t.event_in(
+        None,
+        json!({"type": "com.example.thing", "content": {"body": "Lunch?"}}),
+    );
+    assert_eq!(t.log_lines(), ["unread com.example.thing"]);
+    assert_eq!(t.last_msg(), said);
+    let chat = t.spawn("wA:p1", "repo-wA");
+    t.clear_log();
+    t.event_in(
+        Some(&chat),
+        json!({"type": "m.sticker", "content": {"body": "cat", "url": "mxc://x/s"}}),
+    );
+    assert_eq!(t.log_lines(), ["wA:p1 unread m.sticker"]);
+    assert_eq!(
+        t.in_chat(&chat).last().map(String::as_str),
+        Some("The bot cannot read a sticker. Send text, a file or a voice message.")
+    );
+    assert!(t.prompts().is_empty(), "{:?}", t.prompts());
+}
+
+#[test]
+fn verification_step_is_only_logged() {
+    let mut t = T::new();
+    let before = t.new_msgs().len();
+    t.event_in(
+        None,
+        json!({"type": "m.key.verification.ready", "content": {"methods": []}}),
+    );
+    assert_eq!(t.log_lines(), ["unread m.key.verification.ready"]);
+    assert_eq!(t.new_msgs().len(), before);
+}
+
+#[test]
+fn event_that_is_no_message_is_not_answered() {
+    let mut t = T::new();
+    t.set("wA:p1", "idle");
+    let before = t.new_msgs().len();
+    t.events_in(
+        None,
+        vec![
+            json!({"type": "m.room.topic", "state_key": "", "content": {"topic": "x"}}),
+            json!({"type": "m.room.member", "state_key": crate::fakes::OWNER,
+                "content": {"membership": "join"}}),
+            json!({"type": "com.example.state", "state_key": "", "content": {}}),
+            json!({"type": "m.call.invite", "content": {}}),
+            json!({"type": "org.matrix.msc3401.call.member", "content": {}}),
+            json!({"type": "m.poll.response", "content": {}}),
+            json!({"type": "m.beacon", "content": {}}),
+            json!({"type": "m.room.message", "event_id": "$gone", "content": {},
+                "unsigned": {"redacted_because": {"type": "m.room.redaction"}}}),
+        ],
+    );
+    assert_eq!(t.new_msgs().len(), before);
+    assert!(t.log_lines().is_empty(), "{:?}", t.log_lines());
+    assert!(t.prompts().is_empty());
+}
+
+#[test]
 fn notice_of_the_owner_is_ignored() {
     let mut t = T::new();
     t.set("wA:p1", "idle");

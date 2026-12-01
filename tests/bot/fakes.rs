@@ -580,6 +580,10 @@ impl Matrix for FakeMatrix {
     }
 
     fn download(&mut self, mxc: &str, out: &mut dyn Write) -> Result<()> {
+        if let Some(err) = self.0.borrow().refused(mxc) {
+            out.write_all(b"part")?;
+            return Err(err);
+        }
         out.write_all(format!("img {mxc}").as_bytes())?;
         Ok(())
     }

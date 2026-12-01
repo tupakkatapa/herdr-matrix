@@ -313,12 +313,25 @@ pub struct Media {
 
 /// The kind of an encrypted message, as `What::Unread` names it
 pub const ENCRYPTED: &str = "an encrypted message";
+/// Any other kind of event the bot cannot read, as `What::Unread` names it
+const UNREAD: &str = "that kind of message";
+/// Items of a gallery read at most
+const GALLERY_MAX: usize = 100;
+/// Characters of the type of an event, and of its msgtype, kept at most
+const NAME_MAX: usize = 100;
 
 /// What an event of the owner says.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum What {
     Text(String),
     File(Media),
+    /// The files of a gallery, its caption, and how many of its items the
+    /// bot cannot read
+    Files {
+        caption: Option<String>,
+        items: Vec<Media>,
+        unread: usize,
+    },
     Voice(Media),
     Reaction {
         key: String,
@@ -334,6 +347,8 @@ pub enum What {
     },
     /// A kind of event the bot cannot read, as the chat names it
     Unread(&'static str),
+    /// A kind of event the bot cannot read that needs no answer
+    Unanswered,
 }
 
 /// A message, edit, deletion or reaction of the owner.
@@ -346,21 +361,28 @@ pub struct Inbound {
     pub reply_to: Option<String>,
     /// The first event of the thread a message is in
     pub thread: Option<String>,
+    /// The type of the event, and its msgtype when it has one
+    pub kind: String,
     pub what: What,
 }
 
 impl Inbound {
     /// An event of `owner` the bot acts on: a message, an edit, a
-    /// deletion, a reaction, or one of a kind it cannot read.
+    /// deletion, a reaction, or one of a kind it cannot read. A state
+    /// event, a deleted event and one that is no message are none.
     #[must_use]
     pub fn parse(ev: &Value, owner: &str) -> Option<Self> {
-        if ev.get("sender").and_then(Value::as_str) != Some(owner) {
+        if ev.get("sender").and_then(Value::as_str) != Some(owner)
+            || ev.get("state_key").is_some()
+            || ev.pointer("/unsigned/redacted_because").is_some()
+        {
             return None;
         }
         let content = ev.get("content").unwrap_or(&Value::Null);
         let relates = content.get("m.relates_to");
         let rel = |name: &str| relates.and_then(|r| r.get(name)?.as_str());
-        let what = match ev.get("type").and_then(Value::as_str)? {
+        let kind = ev.get("type").and_then(Value::as_str)?;
+        let what = match kind {
             "m.reaction" => What::Reaction {
                 key: rel("key").unwrap_or_default().to_owned(),
                 target: rel("event_id").map(str::to_owned),
@@ -383,7 +405,9 @@ impl Inbound {
             "m.sticker" => What::Unread("a sticker"),
             "m.poll.start" | "org.matrix.msc3381.poll.start" => What::Unread("a poll"),
             "m.room.encrypted" => What::Unread(ENCRYPTED),
-            _ => return None,
+            _ if kind.starts_with("m.key.verification.") => What::Unanswered,
+            _ if no_message(kind) => return None,
+            _ => What::Unread(UNREAD),
         };
         let thread = (rel("rel_type") == Some("m.thread"))
             .then(|| rel("event_id").map(str::to_owned))
@@ -407,26 +431,57 @@ impl Inbound {
                 .and_then(|r| r.pointer("/m.in_reply_to/event_id")?.as_str())
                 .map(str::to_owned),
             thread,
+            kind: [Some(kind), content.get("msgtype").and_then(Value::as_str)]
+                .into_iter()
+                .flatten()
+                .map(|name| {
+                    name.chars()
+                        .filter(|c| !c.is_control() && !c.is_whitespace())
+                        .take(NAME_MAX)
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
             what,
         })
     }
+}
+
+/// True for a type of event that is no message: room state, a call, an
+/// answer to a poll or its end, and a step of a shared live location.
+fn no_message(kind: &str) -> bool {
+    [
+        "m.room.",
+        "m.call.",
+        "m.rtc.",
+        "org.matrix.msc3401.",
+        "org.matrix.msc4075.",
+    ]
+    .iter()
+    .any(|prefix| kind.starts_with(prefix))
+        || matches!(
+            kind,
+            "m.poll.response"
+                | "m.poll.end"
+                | "org.matrix.msc3381.poll.response"
+                | "org.matrix.msc3381.poll.end"
+                | "m.beacon"
+                | "org.matrix.msc3672.beacon"
+        )
 }
 
 /// What the content of an `m.room.message` says; a text of an edit is
 /// only text or emote. A notice says nothing to the bot.
 fn message(content: &Value, relates: Option<&Value>) -> Option<What> {
     let text = |name: &str| content.get(name).and_then(Value::as_str);
-    let body = text("body")?;
-    let media = || Media {
-        url: text("url").map(str::to_owned),
-        name: text("filename")
-            .filter(|f| !f.is_empty())
-            .unwrap_or(body)
-            .to_owned(),
-        body: body.to_owned(),
+    let msgtype = text("msgtype");
+    if msgtype == Some("m.notice") {
+        return None;
+    }
+    let (Some(msgtype), Some(body)) = (msgtype, text("body")) else {
+        return Some(What::Unread(UNREAD));
     };
-    Some(match text("msgtype")? {
-        "m.notice" => return None,
+    Some(match msgtype {
         "m.text" => What::Text(unquoted(body, relates)),
         // A leading `/` would make it a slash command
         "m.emote" => What::Text(format!("* {}", unquoted(body, relates))),
@@ -434,10 +489,58 @@ fn message(content: &Value, relates: Option<&Value>) -> Option<What> {
             Some(geo) => format!("Location: {body} ({geo})"),
             None => format!("Location: {body}"),
         }),
-        "m.audio" if content.get("org.matrix.msc3245.voice").is_some() => What::Voice(media()),
-        "m.image" | "m.file" | "m.video" | "m.audio" => What::File(media()),
-        _ => What::Unread("that kind of message"),
+        "m.audio" if content.get("org.matrix.msc3245.voice").is_some() => {
+            What::Voice(media(content)?)
+        }
+        "m.image" | "m.file" | "m.video" | "m.audio" => What::File(media(content)?),
+        "m.gallery" | "dm.filament.gallery" => gallery(content, body),
+        _ => What::Unread(UNREAD),
     })
+}
+
+/// The file of a message or of an item of a gallery; none without a body.
+fn media(content: &Value) -> Option<Media> {
+    let text = |name: &str| content.get(name).and_then(Value::as_str);
+    let body = text("body")?;
+    Some(Media {
+        url: text("url").map(str::to_owned),
+        name: text("filename")
+            .filter(|f| !f.is_empty())
+            .unwrap_or(body)
+            .to_owned(),
+        body: body.to_owned(),
+    })
+}
+
+/// The files of a gallery with its caption `body`. An item that is not an
+/// image, a video, a sound or a file, or one past `GALLERY_MAX`, is unread;
+/// a gallery without items cannot be read.
+fn gallery(content: &Value, body: &str) -> What {
+    let Some(all) = content
+        .get("itemtypes")
+        .and_then(Value::as_array)
+        .filter(|items| !items.is_empty())
+    else {
+        return What::Unread(UNREAD);
+    };
+    let items: Vec<Media> = all
+        .iter()
+        .take(GALLERY_MAX)
+        .filter(|item| {
+            matches!(
+                item.get("itemtype").and_then(Value::as_str),
+                Some("m.image" | "m.video" | "m.audio" | "m.file")
+            )
+        })
+        .filter_map(media)
+        .collect();
+    What::Files {
+        caption: Some(body.trim())
+            .filter(|c| !c.is_empty())
+            .map(str::to_owned),
+        unread: all.len() - items.len(),
+        items,
+    }
 }
 
 /// The body without the quoted fallback of a reply.
@@ -1166,6 +1269,165 @@ mod tests {
         ] {
             assert_eq!(what(kind, poll.clone()), None, "{kind}");
         }
+    }
+
+    fn item(kind: &str, extra: &Value) -> Value {
+        let mut item = json!({"itemtype": kind, "body": "a.png", "url": "mxc://e.org/a",
+            "info": {"mimetype": "image/png"}});
+        for (k, v) in extra.as_object().into_iter().flatten() {
+            item[k] = v.clone();
+        }
+        item
+    }
+
+    fn gallery(caption: &str, items: &Value) -> Option<What> {
+        what(
+            "m.room.message",
+            json!({"msgtype": "dm.filament.gallery", "body": caption, "itemtypes": items}),
+        )
+    }
+
+    #[test]
+    fn gallery_holds_its_files_and_its_caption() {
+        let a = Media {
+            url: Some("mxc://e.org/a".into()),
+            name: "a.png".into(),
+            body: "a.png".into(),
+        };
+        for msgtype in ["m.gallery", "dm.filament.gallery"] {
+            let items = json!([
+                item("m.image", &json!({})),
+                item(
+                    "m.video",
+                    &json!({"body": "Look", "filename": "b.mp4", "url": "mxc://e.org/b"})
+                )
+            ]);
+            assert_eq!(
+                what(
+                    "m.room.message",
+                    json!({"msgtype": msgtype, "body": "Two", "itemtypes": items})
+                ),
+                Some(What::Files {
+                    caption: Some("Two".into()),
+                    items: vec![
+                        a.clone(),
+                        Media {
+                            url: Some("mxc://e.org/b".into()),
+                            name: "b.mp4".into(),
+                            body: "Look".into(),
+                        }
+                    ],
+                    unread: 0,
+                }),
+                "{msgtype}"
+            );
+        }
+        let voice = item("m.audio", &json!({"org.matrix.msc3245.voice": {}}));
+        assert_eq!(
+            gallery("", &json!([voice, item("m.file", &json!({}))])),
+            Some(What::Files {
+                caption: None,
+                items: vec![a.clone(), a.clone()],
+                unread: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn gallery_counts_the_items_it_cannot_read() {
+        let encrypted = json!({"itemtype": "m.image", "body": "e.png",
+            "file": {"url": "mxc://e.org/e"}});
+        assert_eq!(
+            gallery(
+                "Some",
+                &json!([
+                    encrypted,
+                    item("m.location", &json!({})),
+                    {"body": "x"},
+                    "not an item",
+                    item("m.image", &json!({"body": null})),
+                ])
+            ),
+            Some(What::Files {
+                caption: Some("Some".into()),
+                items: vec![Media {
+                    url: None,
+                    name: "e.png".into(),
+                    body: "e.png".into(),
+                }],
+                unread: 4,
+            })
+        );
+        let many: Vec<Value> = (0..105).map(|_| item("m.image", &json!({}))).collect();
+        let Some(What::Files { items, unread, .. }) = gallery("", &Value::Array(many)) else {
+            panic!("a gallery");
+        };
+        assert_eq!((items.len(), unread), (100, 5));
+    }
+
+    #[test]
+    fn gallery_without_items_cannot_be_read() {
+        for items in &[json!([]), json!({}), json!("a.png"), Value::Null] {
+            assert_eq!(
+                gallery("x", items),
+                Some(What::Unread("that kind of message")),
+                "{items}"
+            );
+        }
+    }
+
+    #[test]
+    fn message_without_a_kind_or_a_body_cannot_be_read() {
+        for content in [
+            json!({"body": "hi"}),
+            json!({"msgtype": "m.text"}),
+            json!({"msgtype": "m.image", "url": "mxc://e.org/a"}),
+            json!({"msgtype": "m.text", "body": 5}),
+        ] {
+            assert_eq!(
+                what("m.room.message", content.clone()),
+                Some(What::Unread("that kind of message")),
+                "{content}"
+            );
+        }
+        assert_eq!(what("m.room.message", json!({"msgtype": "m.notice"})), None);
+        let deleted = json!({"type": "m.room.message", "sender": "@o:e.org", "content": {},
+            "unsigned": {"redacted_because": {"type": "m.room.redaction"}}});
+        assert_eq!(Inbound::parse(&deleted, "@o:e.org"), None);
+    }
+
+    #[test]
+    fn unknown_event_is_unread_unless_it_is_no_message() {
+        let named = |kind: &str, content: Value| parsed(kind, content, "@o:e.org");
+        let unknown = named("com.example.thing", json!({"body": "x"})).expect("an event");
+        assert_eq!(unknown.what, What::Unread("that kind of message"));
+        assert_eq!(unknown.kind, "com.example.thing");
+        let verify = named("m.key.verification.start", json!({})).expect("an event");
+        assert_eq!(verify.what, What::Unanswered);
+        assert_eq!(verify.kind, "m.key.verification.start");
+        let message =
+            named("m.room.message", json!({"msgtype": "dm.filament.poll"})).expect("an event");
+        assert_eq!(message.kind, "m.room.message dm.filament.poll");
+        let odd = named("a b\nc", json!({"msgtype": "x\ny"})).expect("an event");
+        assert_eq!(odd.kind, "abc xy");
+        for kind in [
+            "m.room.member",
+            "m.room.name",
+            "m.room.power_levels",
+            "m.call.hangup",
+            "org.matrix.msc3401.call.member",
+            "m.rtc.notification",
+            "org.matrix.msc4075.rtc.notification",
+            "m.poll.end",
+            "org.matrix.msc3381.poll.response",
+            "m.beacon",
+            "org.matrix.msc3672.beacon",
+        ] {
+            assert_eq!(named(kind, json!({})), None, "{kind}");
+        }
+        let state = json!({"type": "com.example.thing", "sender": "@o:e.org",
+            "state_key": "", "content": {"body": "x"}});
+        assert_eq!(Inbound::parse(&state, "@o:e.org"), None);
     }
 
     #[test]

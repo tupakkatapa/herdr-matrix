@@ -155,6 +155,8 @@ programs.herdr.matrix.transcribe = {
 
 - A picture, video or file is saved. The prompt holds its caption and path: `See the file <path>` without a caption.
 - Files that come within 5 s of each other for one agent go as one prompt: the captions, then one path a line. A text or voice message hands the waiting files over first.
+- A gallery, several pictures or files in one message as Element X sends them, goes as its files: the caption of the gallery once, then the files in their order. It waits for more files as one file does. A reply, an edit, a deletion or a reaction on the gallery acts as on one file.
+- The bot takes each item of a gallery that it can read. It says in one message which items it could not take, and why: an encrypted file, a file that failed to download, or an item that is no picture, video, audio or file. A gallery with no item that the bot can read sends the agent nothing.
 - The files stay in `$XDG_CACHE_HOME/herdr-matrix`, else `~/.cache/herdr-matrix`, for 30 days. An agent that needs a file for longer copies it. A confined agent reads its own files in `agents/<id>` under that directory.
 - The bot refuses an encrypted file. The upload size of the homeserver (`m.upload.size`) limits files in both directions.
 
@@ -380,7 +382,7 @@ herdr-matrix help                           this text
 
 ## Troubleshooting
 
-`journalctl --user -u herdr-matrix` shows errors as `error: <error>`, and one line per delivered prompt, voice message, file, key, answer, correction, deletion, reaction and command: the pane, the kind, and the length of a text. It never shows the text. A number or a 👍 that picks a choice has the kind `reaction`, with the key; a reaction note has the kind `reacted`, and the note of a removed reaction `unreacted`. A reaction of an agent shows as `<pane> react <emoji>` or `<pane> react cleared`; a dropped one as `reaction for "<pane>" dropped: <why>`. A prompt from the machine has the kind `local`; a dropped prompt or note shows why, and so does a prompt that waits or a note that is held. Data from herdr or the homeserver that the bot cannot read shows as `unexpected data`. In the chat, a failure reads `Failed to <what>: <error>`.
+`journalctl --user -u herdr-matrix` shows errors as `error: <error>`, and one line per delivered prompt, voice message, file, key, answer, correction, deletion, reaction and command: the pane, the kind, and the length of a text. It never shows the text. A number or a 👍 that picks a choice has the kind `reaction`, with the key; a reaction note has the kind `reacted`, and the note of a removed reaction `unreacted`. A reaction of an agent shows as `<pane> react <emoji>` or `<pane> react cleared`; a dropped one as `reaction for "<pane>" dropped: <why>`. A prompt from the machine has the kind `local`; a dropped prompt or note shows why, and so does a prompt that waits or a note that is held. Data from herdr or the homeserver that the bot cannot read shows as `unexpected data`. An event of yours that the bot cannot read shows as `unread <type>`, with the msgtype of a message, after the pane in an agent's own chat: for example `unread m.room.message dm.filament.poll` or `wA:p1 unread m.sticker`. Items of a gallery that the bot cannot read show as `unread <n> gallery items`. State events, calls, answers to polls and deleted messages show nothing. In the chat, a failure reads `Failed to <what>: <error>`.
 
 | Symptom | Cause | Fix |
 |---|---|---|
@@ -415,6 +417,7 @@ Files:
 - The kinds of agent differ in what the chat shows: see [Agent kinds](#agent-kinds).
 - A one-word voice message such as "yes" answers a choice at once, a permission prompt too, and whisper may hear such a word in noise.
 - Messages older than 10 minutes when they arrive, for example after downtime, are skipped.
+- The bot takes the first 100 items of a gallery. It counts the rest as items that it cannot read.
 - When more messages came between two syncs than the homeserver sends at once, the bot reads up to 1000 of the rest in each chat. When it cannot read them all, it says so in that chat.
 - The homeserver keeps its own copy of each file. The files on this machine are readable by your user; see [Files](#files).
 - The bot works on one thread. While it moves a file, it answers no chat, up to 1 minute. While it hears a voice message, it answers no chat either: up to 1 minute to fetch the recording, up to 2 minutes for each of the two runs of `ffmpeg`, and up to 2 minutes for all runs of `whisper-cli`. `whisper-cli` runs once for each stretch of speech, so each pause adds one run. Pictures from the agent post without a thumbnail; the homeserver makes one.

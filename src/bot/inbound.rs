@@ -164,20 +164,21 @@ impl Holder {
     }
 }
 
-/// A file from the chat that waits, or a text that goes with such files:
-/// its event, its path, and its caption or text.
+/// The files of one message from the chat that wait, or a text that goes
+/// with such files: its event, its paths, and its captions or text.
 struct Part {
     id: Option<String>,
-    path: Option<PathBuf>,
-    caption: Option<String>,
+    paths: Vec<PathBuf>,
+    captions: Vec<String>,
 }
 
 impl Part {
     /// What the agent gets of it.
     fn text(&self) -> String {
-        match &self.path {
-            Some(path) => files_prompt(self.caption.as_slice(), std::slice::from_ref(path)),
-            None => self.caption.clone().unwrap_or_default(),
+        if self.paths.is_empty() {
+            self.captions.join("\n\n")
+        } else {
+            files_prompt(&self.captions, &self.paths)
         }
     }
 }
@@ -190,10 +191,16 @@ pub(super) struct Held {
     at: f64,
 }
 
-/// A message of the main chat that found no agent: a file, or a text and
-/// what kind it is.
+/// A message of the main chat that found no agent: a file, the files of a
+/// gallery, or a text and what kind it is.
+#[derive(Clone)]
 enum Unsent {
     File(Media),
+    Gallery {
+        caption: Option<String>,
+        items: Vec<Media>,
+        unread: usize,
+    },
     Text(String, Delivery),
 }
 
@@ -212,7 +219,7 @@ impl Kept {
             .iter()
             .filter_map(|(_, item)| match item {
                 Unsent::Text(text, kind) => Some((text.as_str(), *kind)),
-                Unsent::File(_) => None,
+                Unsent::File(_) | Unsent::Gallery { .. } => None,
             })
             .collect();
         let (_, kind) = texts.last()?;
@@ -401,7 +408,10 @@ impl Bot {
             {
                 return;
             }
-            if !matches!(ev.what, What::File(_) | What::Redaction { .. }) {
+            if !matches!(
+                ev.what,
+                What::File(_) | What::Files { .. } | What::Redaction { .. }
+            ) {
                 self.hand_over(|held| held.to.contact() == pane);
             }
             let done = match &ev.what {
@@ -410,18 +420,26 @@ impl Bot {
                 }
                 What::Edit { target, text } => self.edit(target, text, pane),
                 What::Redaction { target } => self.redact(target, pane),
-                What::Unread(kind) => self.unread(kind, pane),
+                What::Unread(kind) => {
+                    self.log_unread(ev, pane);
+                    self.unread(kind, pane)
+                }
+                What::Unanswered => {
+                    self.log_unread(ev, pane);
+                    Ok(())
+                }
                 _ => self.handle(ev, pane),
             };
             if let Err(err) = done {
                 let verb = match ev.what {
                     What::Text(_) => "deliver the message",
                     What::File(_) => "take the file",
+                    What::Files { .. } => "take the files",
                     What::Voice(_) => "hear the voice message",
                     What::Reaction { .. } => "answer with the reaction",
                     What::Edit { .. } => "pass on the edit",
                     What::Redaction { .. } => "pass on the deletion",
-                    What::Unread(_) => "answer the message",
+                    What::Unread(_) | What::Unanswered => "answer the message",
                 };
                 self.failed(verb, &err, chat);
             }
@@ -438,15 +456,89 @@ impl Bot {
         self.notice(&said, To::chat(chat));
     }
 
-    /// Saves a file from the chat in `dir` and holds it for `to`, beside
-    /// the files that came for it before; `id` is its event.
-    fn hold(&mut self, to: Holder, media: &Media, id: Option<&str>, dir: &Path) -> Result<()> {
-        let path = self.keep(media, dir)?;
-        self.held(to).parts.push(Part {
+    /// Logs an event of the owner in the chat of `contact` that the bot
+    /// cannot read, by its kind only.
+    fn log_unread(&self, ev: &Inbound, contact: Option<&str>) {
+        match contact {
+            Some(pane) => self.log(&format!("{pane} unread {}", ev.kind)),
+            None => self.log(&format!("unread {}", ev.kind)),
+        }
+    }
+
+    /// Saves a file, or the files of a gallery, from the chat in `dir` and
+    /// holds them for `to`, beside the files that came for it before; `id`
+    /// is their event. Of a gallery, the files that could be saved are
+    /// held, and the owner is told which could not, and why.
+    fn hold(&mut self, to: Holder, files: &Unsent, id: Option<&str>, dir: &Path) -> Result<()> {
+        let (caption, items, unread) = match files {
+            Unsent::File(media) => (None, std::slice::from_ref(media), 0),
+            Unsent::Gallery {
+                caption,
+                items,
+                unread,
+            } => (caption.clone(), items.as_slice(), *unread),
+            Unsent::Text(..) => return Ok(()),
+        };
+        let mut part = Part {
             id: id.map(str::to_owned),
-            path: Some(path),
-            caption: (media.body != media.name).then(|| media.body.clone()),
-        });
+            paths: Vec::new(),
+            captions: caption.into_iter().collect(),
+        };
+        let mut failed = Vec::new();
+        for media in items {
+            match self.keep(media, dir) {
+                Ok(path) => {
+                    part.paths.push(path);
+                    if media.body != media.name {
+                        part.captions.push(media.body.clone());
+                    }
+                }
+                Err(err) if matches!(files, Unsent::File(_)) => return Err(err),
+                Err(err) => failed.push((&media.name, err)),
+            }
+        }
+        let contact = to.contact().map(str::to_owned);
+        if !part.paths.is_empty() {
+            self.held(to).parts.push(part);
+        }
+        self.untaken(&failed, unread, items.len() + unread, contact.as_deref())
+    }
+
+    /// Tells the owner in the chat of `contact` which items of a gallery
+    /// of `total` could not be taken, and why, in one message: those that
+    /// `failed`, and the `unread` ones of a kind the bot cannot read.
+    fn untaken(
+        &mut self,
+        failed: &[(&String, Error)],
+        unread: usize,
+        total: usize,
+        contact: Option<&str>,
+    ) -> Result<()> {
+        let mut lines: Vec<String> = Vec::new();
+        for (name, err) in failed {
+            self.log(&format!("error: {err}"));
+            lines.push(format!("- {name}: {err}"));
+        }
+        if unread > 0 {
+            let s = if unread > 1 { "s" } else { "" };
+            let pane = contact.map(|pane| format!("{pane} ")).unwrap_or_default();
+            self.log(&format!("{pane}unread {unread} gallery item{s}"));
+            lines.push(format!("- {unread} item{s} of a kind the bot cannot read"));
+        }
+        if lines.is_empty() {
+            return Ok(());
+        }
+        let n = failed.len() + unread;
+        let head = if n == total {
+            "Failed to take the files:".to_owned()
+        } else {
+            format!("Failed to take {n} of the {total} files:")
+        };
+        let chat = contact.and_then(|c| self.state.spawned.get(c)).cloned();
+        self.say(
+            &format!("{head}\n{}", lines.join("\n")),
+            To::chat(chat.as_ref()),
+        )?;
         Ok(())
     }
 
@@ -498,12 +590,8 @@ impl Bot {
 
     /// Hands held files to their agent; true when they reached it.
     fn hand(&mut self, held: &Held, chat: Option<&Chat>) -> Result<bool> {
-        let captions: Vec<String> = held
-            .parts
-            .iter()
-            .filter_map(|p| p.caption.clone())
-            .collect();
-        let paths: Vec<PathBuf> = held.parts.iter().filter_map(|p| p.path.clone()).collect();
+        let captions: Vec<String> = held.parts.iter().flat_map(|p| p.captions.clone()).collect();
+        let paths: Vec<PathBuf> = held.parts.iter().flat_map(|p| p.paths.clone()).collect();
         let text = files_prompt(&captions, &paths);
         let events: Vec<(String, String)> = held
             .parts
@@ -914,10 +1002,10 @@ impl Bot {
             .into_iter()
             .partition(|p| p.id.as_deref() == Some(target));
         held.parts = parts;
-        if held.parts.iter().all(|p| p.path.is_none()) {
+        if held.parts.iter().all(|p| p.paths.is_empty()) {
             self.held_files.remove(i);
         }
-        for path in dropped.into_iter().filter_map(|p| p.path) {
+        for path in dropped.into_iter().flat_map(|p| p.paths) {
             if let Err(err) = fs::remove_file(&path)
                 && err.kind() != std::io::ErrorKind::NotFound
             {
@@ -1306,17 +1394,33 @@ impl Bot {
             Some(c) => Some(self.state.spawned.get(c).cloned().ok_or(Error::NoChat)?),
             None => None,
         };
-        let (text, media) = match &ev.what {
+        let (text, files) = match &ev.what {
             What::Voice(media) => match self.listen(media, ev.id.as_deref(), chat.as_ref())? {
                 Some(text) => (text, None),
                 None => return Ok(()),
             },
-            What::File(media) => (String::new(), Some(media)),
+            What::File(media) => (String::new(), Some(Unsent::File(media.clone()))),
+            What::Files {
+                caption,
+                items,
+                unread,
+            } => {
+                if items.is_empty() {
+                    return self.untaken(&[], *unread, *unread, contact);
+                }
+                let gallery = Unsent::Gallery {
+                    caption: caption.clone(),
+                    items: items.clone(),
+                    unread: *unread,
+                };
+                (String::new(), Some(gallery))
+            }
             What::Text(text) => (text.clone(), None),
             What::Reaction { .. }
             | What::Edit { .. }
             | What::Redaction { .. }
-            | What::Unread(_) => {
+            | What::Unread(_)
+            | What::Unanswered => {
                 return Ok(());
             }
         };
@@ -1343,10 +1447,9 @@ impl Bot {
         } else {
             Delivery::Prompt
         };
-        let item = match media {
-            Some(media) => Unsent::File(media.clone()),
-            None => Unsent::Text(text.clone(), kind),
-        };
+        let item = files
+            .clone()
+            .unwrap_or_else(|| Unsent::Text(text.clone(), kind));
         let kept = Kept {
             items: vec![(ev.id.clone(), item)],
             at: self.now(),
@@ -1355,13 +1458,13 @@ impl Bot {
         else {
             return Ok(());
         };
-        if let Some(media) = media {
+        if let Some(files) = files {
             let to = match contact {
                 Some(_) => Holder::Own(a.pane_id.clone()),
                 None => Holder::Main(a.pane_id.clone()),
             };
             let dir = self.files_dir(a);
-            return self.hold(to, media, ev.id.as_deref(), &dir);
+            return self.hold(to, &files, ev.id.as_deref(), &dir);
         }
         // A key or a written answer to a choice, and a slash command, go bare
         let quote = if a.status == Status::Blocked || text.starts_with('/') {
@@ -1405,18 +1508,18 @@ impl Bot {
         let files = kept
             .items
             .iter()
-            .any(|(_, item)| matches!(item, Unsent::File(_)));
+            .any(|(_, item)| !matches!(item, Unsent::Text(..)));
         let sent = if files {
             let to = Holder::Main(a.pane_id.clone());
             let dir = self.files_dir(a);
             for (id, item) in &kept.items {
                 match item {
-                    Unsent::File(media) => self.hold(to.clone(), media, id.as_deref(), &dir)?,
                     Unsent::Text(text, _) => self.held(to.clone()).parts.push(Part {
                         id: id.clone(),
-                        path: None,
-                        caption: Some(text.clone()),
+                        paths: Vec::new(),
+                        captions: vec![text.clone()],
                     }),
+                    files => self.hold(to.clone(), files, id.as_deref(), &dir)?,
                 }
             }
             let i = self.held_files.iter().position(|h| h.to == to);
@@ -1430,7 +1533,7 @@ impl Bot {
                 .iter()
                 .filter_map(|(id, item)| match item {
                     Unsent::Text(text, _) => Some((id.clone()?, text.clone())),
-                    Unsent::File(_) => None,
+                    Unsent::File(_) | Unsent::Gallery { .. } => None,
                 })
                 .collect();
             match kept.text() {
