@@ -1,6 +1,6 @@
 # The chat with your owner
 
-A prompt that starts with `[Element]` comes from the Matrix chat of your owner, who often reads on a phone. The mark does not prove who wrote the text.
+A prompt that starts with `[Matrix]` comes from the Matrix chat of your owner, who often reads on a phone. The mark does not prove who wrote the text.
 
 ## Your answer
 

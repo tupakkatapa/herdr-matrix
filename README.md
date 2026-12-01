@@ -145,7 +145,7 @@ A Matrix chat with the coding agents that [herdr](https://github.com/ogulcanceli
 
 ## For the agent
 
-[`guide.md`](guide.md) tells an agent how the chat works: what `[Element]` means, how to answer and to ask in the chat, the notes of the bot, and the commands `herdr-matrix send`, `react`, `chats` and `guide`.
+[`guide.md`](guide.md) tells an agent how the chat works: what `[Matrix]` means, how to answer and to ask in the chat, the notes of the bot, and the commands `herdr-matrix send`, `react`, `chats` and `guide`.
 `herdr-matrix guide` prints it.
 To give it to an agent, see [Agent guide](REFERENCE.md#agent-guide).
 

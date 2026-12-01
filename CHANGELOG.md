@@ -57,6 +57,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking:** the mark before each message of the owner is `[Matrix]`, not `[Element]`: it names the chat, not a client. Migration: replace `[Element]` with `[Matrix]` in the instructions of your agents. The [agent guide](guide.md) names the new mark.
 - **Breaking:** the NixOS option `services.herdr-matrix-gate` is removed; the gate is set in Home Manager. Migration: move `enable`, `tokenFile`, `bridges` and `bot` to `programs.herdr.matrix.gate` of the user that was in `users`. `homeserver` and `package` come from `programs.herdr.matrix`. Keep the import of `nixosModules.default`.
 - **Breaking:** `herdr-matrix` refuses unknown arguments with the usage and exit code 2, and does not start the bot. Without arguments, it does the same when `HERDR_MATRIX_HOMESERVER` and `HERDR_MATRIX_TOKEN` are not set.
 - **Breaking:** `!exit now` works only after `!exit` for the same agent, within 2 minutes. Else the bot asks again.

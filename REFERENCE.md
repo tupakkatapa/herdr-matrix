@@ -21,7 +21,7 @@ The detailed rules of the bot. [README.md](README.md) explains the model and the
 
 ## Messages and answers
 
-- The bot puts `[Element]` before each message, so that the agent answers for a phone. The [agent guide](#agent-guide) tells the agent what the prefix means. A message that starts with `/` goes without it, as a Claude Code slash command.
+- The bot puts `[Matrix]` before each message, so that the agent answers for a phone. The [agent guide](#agent-guide) tells the agent what the prefix means. A message that starts with `/` goes without it, as a Claude Code slash command.
 - A read receipt on your message means that the agent has it. While the agent works, the chat shows it typing.
 - Progress comes as quiet notices. The last message of a turn comes as a normal message, which notifies. When that message already went out as progress, the bot sends it again to notify; when it is longer than 500 characters, the bot says `<name> is done; its answer is above.`
 - A turn without text ends with `Done.`. A turn that came from `herdr-matrix prompt` posts nothing instead.
@@ -312,7 +312,7 @@ herdr-matrix prompt --cwd <dir> <text>...
 ```
 
 - The command queues the prompt and exits. It names the agent like `!attach`, or by its working directory.
-- The bot hands the text to the agent as written, without `[Element]`. It posts the last message of the turn in the agent's own chat, else in the main chat.
+- The bot hands the text to the agent as written, without `[Matrix]`. It posts the last message of the turn in the agent's own chat, else in the main chat.
 - While the agent works or waits on a choice, the prompt waits in the queue. It waits too while the last message of a turn from the chat is not posted yet. The bot hands it over when the agent is idle, and drops it 10 minutes after it was queued.
 - While prompts wait, the bot looks at the queue once per poll (3 s).
 - Prompts with the same text for one agent that wait together go as one prompt.
@@ -331,7 +331,7 @@ What carries over to pi:
 
 | Feature | pi | Note |
 |---|---|---|
-| Messages in, with `[Element]` | Yes | A text that starts with `/` goes bare, as for Claude; pi runs it as its own command |
+| Messages in, with `[Matrix]` | Yes | A text that starts with `/` goes bare, as for Claude; pi runs it as its own command |
 | Progress and final answer | Yes | pi writes each message when it ends, so progress comes per message |
 | Silent `NOOP` turns | Yes | |
 | Files from the owner | Yes | The path is in the prompt; pi reads it with its `read` tool |

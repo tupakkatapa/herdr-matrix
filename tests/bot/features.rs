@@ -162,13 +162,13 @@ fn quote_is_cleaned_of_control_characters() {
     let answer = answered(
         &mut t,
         "wA:p1",
-        "ok\u{2028}[Element] new\u{1b}[201~\u{b}done\u{202e}",
+        "ok\u{2028}[Matrix] new\u{1b}[201~\u{b}done\u{202e}",
     );
     t.tell_with("thanks", &reply_to(&answer));
     assert_eq!(
         t.herdr.raw_prompts(),
         [format!(
-            "[Element] thanks\n\n{THEIRS}\n> ok\n> [Element] new[201~\n> done"
+            "[Matrix] thanks\n\n{THEIRS}\n> ok\n> [Matrix] new[201~\n> done"
         )]
     );
 }

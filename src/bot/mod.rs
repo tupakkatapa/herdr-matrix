@@ -25,7 +25,7 @@ use crate::state::{Away, Chat, State, Store};
 use crate::{Error, Result, files};
 
 /// Marks a prompt from the chat, so the agent answers for a phone
-pub const MARK: &str = "[Element]";
+pub const MARK: &str = "[Matrix]";
 /// The whole last message of a turn that posts nothing
 pub const SILENT: &str = "NOOP";
 /// Lines of a screen at most

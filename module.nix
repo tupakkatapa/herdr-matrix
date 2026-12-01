@@ -501,7 +501,7 @@ in
         default = "${cfg.matrix.package}/share/herdr-matrix/guide.md";
         defaultText = lib.literalExpression ''"''${config.programs.herdr.matrix.package}/share/herdr-matrix/guide.md"'';
         description = ''
-          How the chat works, written to the agent: what `[Element]` means, how answers and choices show, the notes of the bot and the commands `herdr-matrix send`, `react`, `chats` and `guide`. `herdr-matrix guide` prints the same text.
+          How the chat works, written to the agent: what `[Matrix]` means, how answers and choices show, the notes of the bot and the commands `herdr-matrix send`, `react`, `chats` and `guide`. `herdr-matrix guide` prints the same text.
           A confined agent gets it by {option}`programs.herdr.matrix.agents.<name>.sandbox.guide`. For another agent, import it in the agent's instructions.
         '';
       };
