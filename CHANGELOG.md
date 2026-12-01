@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The option `transcribe.vocabularyFile`: a file with words that the voice messages hold, one word or phrase a line, for example names. whisper gets the words that fit in about 600 characters. The bot reads the file at each voice message; when it cannot, it logs why and transcribes without the words.
+- A pause of 1 s or more in a voice message shows as `…` in the text, for the 8 longest pauses. whisper hears each stretch of speech on its own, so a word said twice across a pause stays twice.
 - Tap answers: a choice with a numbered list gets the reactions 1️⃣ to 9️⃣ from the sender of its message. A tap on one picks that option. The bot removes the numbers when the choice ends, also after a key or an answer from the chat; a tap after it says `That choice is no longer open. Nothing was sent.` For a choice in several messages, a reaction on an earlier message counts as on the last.
 - The message that shows a choice mentions the owner (`m.mentions`), so the client marks it.
 - Silent turns: a turn whose last message is `NOOP` posts nothing, also as an away notice.
@@ -88,6 +90,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Files of the owner wait 5 s for more for the same agent. Files that come within 5 s of each other go as one prompt: the captions, then one path a line. A text or voice message hands the waiting files over first.
 - The size limit of files is the homeserver's `m.upload.size`, in both directions; the limit of 25 MB is removed. Files move between the network and the disk in pieces.
 - Files of the chat and the queues of `herdr-matrix prompt` and `send` move from `$XDG_RUNTIME_DIR/herdr-matrix` to `$XDG_CACHE_HOME/herdr-matrix`, else `~/.cache/herdr-matrix`, and stay 30 days, not 24 h. `$HERDR_MATRIX_STATE/files` is no longer a fallback.
+- Silence at the start and at the end of a voice message is cut before whisper hears it.
 
 ### Fixed
 

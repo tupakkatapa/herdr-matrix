@@ -62,7 +62,7 @@ fn whisper_cleans_up() {
     );
     let audio = audio(dir.path());
     assert_eq!(
-        whisper(&bins(dir.path()), &audio, "model", "auto").expect("whisper"),
+        whisper(&bins(dir.path()), &audio, "model", "auto", "").expect("whisper"),
         "Hello, world."
     );
     assert!(!dir.path().join("a.ogg.wav").exists());
@@ -80,7 +80,7 @@ fn whisper_takes_a_language() {
     );
     let audio = audio(dir.path());
     assert_eq!(
-        whisper(&bins(dir.path()), &audio, "model", "en").expect("whisper"),
+        whisper(&bins(dir.path()), &audio, "model", "en", "").expect("whisper"),
         "Language en."
     );
 }
@@ -96,7 +96,7 @@ fn ffmpeg_opens_local_files_only() {
         &format!("printf '%s\\n' \"$@\" > {}\n{FFMPEG}", args.display()),
     );
     script(dir.path(), "whisper-cli", "echo Hello");
-    whisper(&bins(dir.path()), &audio(dir.path()), "model", "auto").expect("whisper");
+    whisper(&bins(dir.path()), &audio(dir.path()), "model", "auto", "").expect("whisper");
     let args = fs::read_to_string(&args).expect("args");
     let args: Vec<&str> = args.lines().collect();
     let input = args.iter().position(|a| *a == "-i").expect("an input");
@@ -115,7 +115,7 @@ fn failed_whisper_cleans_up() {
     script(dir.path(), "ffmpeg", FFMPEG);
     script(dir.path(), "whisper-cli", "echo err >&2\nexit 1");
     let audio = audio(dir.path());
-    let err = whisper(&bins(dir.path()), &audio, "model", "auto").expect_err("fails");
+    let err = whisper(&bins(dir.path()), &audio, "model", "auto", "").expect_err("fails");
     assert_eq!(err.to_string(), "whisper-cli: err");
     assert!(!dir.path().join("a.ogg.wav").exists());
 }
@@ -136,7 +136,7 @@ fn failed_ffmpeg_cleans_up_and_hears_nothing() {
         &format!("echo ran >> {}", log.display()),
     );
     let audio = audio(dir.path());
-    let err = whisper(&bins(dir.path()), &audio, "model", "auto").expect_err("fails");
+    let err = whisper(&bins(dir.path()), &audio, "model", "auto", "").expect_err("fails");
     assert_eq!(err.to_string(), "ffmpeg: bad input");
     assert!(!dir.path().join("a.ogg.wav").exists());
     assert!(!log.exists());
@@ -153,9 +153,196 @@ fn hung_tool_is_named() {
         ..bins(dir.path())
     };
     let started = Instant::now();
-    let err = whisper(&bins, &audio, "model", "auto").expect_err("times out");
+    let err = whisper(&bins, &audio, "model", "auto", "").expect_err("times out");
     assert_eq!(err.to_string(), "ffmpeg timed out");
     assert!(started.elapsed() < Duration::from_secs(4));
+}
+
+/// An ffmpeg that logs its arguments to `runs`, writes 10 s of wav after
+/// each `-y`, and finds `silences` on the run that detects them.
+fn pausing_ffmpeg(dir: &Path, runs: &Path, silences: &str) {
+    script(
+        dir,
+        "ffmpeg",
+        &format!(
+            r#"echo "$*" >> {}
+prev=
+for a; do
+  if [ "$prev" = -y ]; then head -c 320000 /dev/zero > "$a"; fi
+  prev=$a
+done
+case "$*" in *silencedetect*) printf '%s\n' {silences};; esac"#,
+            runs.display()
+        ),
+    );
+}
+
+/// A whisper-cli that hears `first` in the first stretch, `second` in the
+/// second, and `whole` in the whole recording.
+const STRETCHES: &str = r#"while [ "$1" != -f ]; do shift; done
+case "$2" in
+  *.0.wav) echo " first";;
+  *.1.wav) echo " [BLANK_AUDIO]";;
+  *.2.wav) echo " second";;
+  *) echo " whole";;
+esac"#;
+
+fn wavs(dir: &Path) -> Vec<PathBuf> {
+    fs::read_dir(dir)
+        .expect("read dir")
+        .map(|e| e.expect("entry").path())
+        .filter(|p| p.extension().is_some_and(|x| x == "wav"))
+        .collect()
+}
+
+#[test]
+fn pauses_show_as_marks() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    let runs = dir.path().join("runs");
+    pausing_ffmpeg(
+        dir.path(),
+        &runs,
+        "'frame:60 pts:61440' lavfi.silence_start=3.0 lavfi.silence_end=4.5 \
+         lavfi.silence_duration=1.5 lavfi.silence_start=6.0 lavfi.silence_end=7.25",
+    );
+    script(dir.path(), "whisper-cli", STRETCHES);
+    let audio = audio(dir.path());
+    assert_eq!(
+        whisper(&bins(dir.path()), &audio, "model", "auto", "").expect("whisper"),
+        "first … second"
+    );
+    let runs = fs::read_to_string(&runs).expect("runs");
+    let cut = runs.lines().nth(1).expect("a second run");
+    for filter in [
+        "-af atrim=end=3.200 ",
+        "-af atrim=start=4.300:end=6.200,asetpts=PTS-STARTPTS ",
+        "-af atrim=start=7.050,asetpts=PTS-STARTPTS ",
+    ] {
+        assert!(cut.contains(filter), "{filter} in {cut}");
+    }
+    assert_eq!(wavs(dir.path()), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn silence_at_the_ends_is_cut_without_marks() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    let runs = dir.path().join("runs");
+    pausing_ffmpeg(
+        dir.path(),
+        &runs,
+        "lavfi.silence_start=-0.01 lavfi.silence_end=1.5 lavfi.silence_start=8.0",
+    );
+    script(dir.path(), "whisper-cli", STRETCHES);
+    let audio = audio(dir.path());
+    assert_eq!(
+        whisper(&bins(dir.path()), &audio, "model", "auto", "").expect("whisper"),
+        "first"
+    );
+    let runs = fs::read_to_string(&runs).expect("runs");
+    assert!(
+        runs.contains("-af atrim=start=1.300:end=8.200,asetpts=PTS-STARTPTS "),
+        "{runs}"
+    );
+    assert_eq!(wavs(dir.path()), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn recording_without_silence_is_heard_whole() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    let runs = dir.path().join("runs");
+    pausing_ffmpeg(dir.path(), &runs, "");
+    script(dir.path(), "whisper-cli", STRETCHES);
+    let audio = audio(dir.path());
+    assert_eq!(
+        whisper(&bins(dir.path()), &audio, "model", "auto", "").expect("whisper"),
+        "whole"
+    );
+    assert_eq!(fs::read_to_string(&runs).expect("runs").lines().count(), 1);
+    assert_eq!(wavs(dir.path()), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn failed_whisper_of_a_stretch_cleans_up() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    pausing_ffmpeg(
+        dir.path(),
+        &dir.path().join("runs"),
+        "lavfi.silence_start=3.0 lavfi.silence_end=4.5",
+    );
+    script(
+        dir.path(),
+        "whisper-cli",
+        "case \"$*\" in *.1.wav*) echo err >&2; exit 1;; esac",
+    );
+    let audio = audio(dir.path());
+    let err = whisper(&bins(dir.path()), &audio, "model", "auto", "").expect_err("fails");
+    assert_eq!(err.to_string(), "whisper-cli: err");
+    assert_eq!(wavs(dir.path()), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn whisper_runs_share_one_timeout() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    pausing_ffmpeg(
+        dir.path(),
+        &dir.path().join("runs"),
+        "lavfi.silence_start=3.0 lavfi.silence_end=4.5",
+    );
+    script(dir.path(), "whisper-cli", "sleep 0.6; echo heard");
+    let audio = audio(dir.path());
+    let bins = Bins {
+        timeout: Duration::from_secs(1),
+        ..bins(dir.path())
+    };
+    let err = whisper(&bins, &audio, "model", "auto", "").expect_err("times out");
+    assert_eq!(err.to_string(), "whisper-cli timed out");
+    assert_eq!(wavs(dir.path()), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn whisper_gets_the_hint() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    script(dir.path(), "ffmpeg", FFMPEG);
+    script(
+        dir.path(),
+        "whisper-cli",
+        r#"while [ $# -gt 0 ] && [ "$1" != --prompt ]; do shift; done; echo " $2""#,
+    );
+    let audio = audio(dir.path());
+    assert_eq!(
+        whisper(
+            &bins(dir.path()),
+            &audio,
+            "model",
+            "auto",
+            "zorblat, Quindle"
+        )
+        .expect("whisper"),
+        "zorblat, Quindle"
+    );
+}
+
+#[test]
+fn empty_hint_is_no_prompt() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    script(dir.path(), "ffmpeg", FFMPEG);
+    script(
+        dir.path(),
+        "whisper-cli",
+        r#"case " $* " in *" --prompt "*) echo prompt;; *) echo none;; esac"#,
+    );
+    let audio = audio(dir.path());
+    assert_eq!(
+        whisper(&bins(dir.path()), &audio, "model", "auto", "").expect("whisper"),
+        "none"
+    );
 }
 
 /// The binary, with `XDG_CACHE_HOME` alone set, so it can start no bot;

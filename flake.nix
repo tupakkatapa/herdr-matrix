@@ -210,6 +210,7 @@
                       url = "https://e.org/ggml.bin";
                       hash = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
                     };
+                    transcribe.vocabularyFile = "/run/words";
                   };
                 };
               };
@@ -321,6 +322,8 @@
                   && (service hears).Unit.Wants == [ "herdr-matrix-models.service" ]
                   && lib.hasInfix "whisper-cpp" (path hears)
                   && lib.hasInfix "ffmpeg" (path hears)
+                  && lib.elem "\"HERDR_MATRIX_WHISPER_VOCABULARY=/run/words\"" (service hears).Service.Environment
+                  && !(lib.any (lib.hasPrefix "\"HERDR_MATRIX_WHISPER_VOCABULARY=") (service bare).Service.Environment)
                   && agents.home.packages == [ echo ]
                 );
               # Per-agent settings: none, no file and no prompt units; else the

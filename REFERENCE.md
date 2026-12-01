@@ -108,6 +108,7 @@ home.file.".pi/agent/AGENTS.md".source = pkgs.concatText "AGENTS.md" [ ./AGENTS.
 
 - The bot transcribes only a voice message, a recording that the client marks as one. An audio file is a file: the agent gets its path. A client that does not mark its voice messages sends files.
 - The bot posts what it heard as a quiet notice, `🎤 <text>`, with `→ <key or command>` when the text became one. Then it acts on it.
+- A pause of 1 s or more shows as `…` in the text. Silence at the start and at the end is cut. A recording shows its 8 longest pauses; the shorter ones show no mark. A word said twice, before and after a pause, stays twice.
 - One word that is a key or a word for a key (see [Choices](#choices)) becomes that key.
 - A command word becomes the command when the rest is what the command takes: nothing for `agents`, `last`, `stop`, `away`, `here` and `help`; one word, or nothing, for `attach` and `new`; a number, or nothing, for `screen`. The other names ([Also understood](#also-understood)) work too, except `auto`.
 - `!chat`, `!leave` and `!exit` cannot be spoken. "Exit now" goes to the agent as heard.
@@ -124,6 +125,7 @@ programs.herdr.matrix.transcribe = {
     hash = "sha256-G+OpsgY4Z7k35k4ux0gzZKeZF+FX+pjF2UtcH//qmHs=";
   };
   language = "en"; # default: "auto", which detects the language
+  vocabularyFile = "/run/agenix/herdr-matrix-vocabulary"; # optional
 };
 ```
 
@@ -132,6 +134,9 @@ programs.herdr.matrix.transcribe = {
 - Watch the download with `journalctl --user -u herdr-matrix-models -f`.
 - While the model downloads, the bot refuses voice messages with a note that says so. Without `transcribe.model`, it refuses them.
 - `language` takes what `whisper-cli -l` takes.
+- `vocabularyFile` names words that whisper hears badly, such as names. Put one word or phrase on a line; `#` starts a comment. The bot gives whisper the words in file order, up to about 600 characters, and logs `vocabulary: <n> words do not fit` for the rest.
+- The bot reads the file at each voice message, so a change needs no restart. When it cannot read the file, it logs `vocabulary: <path>: <error>` and transcribes without the words.
+- Keep the file out of the Nix store when the words are private.
 
 ## Files
 
@@ -375,6 +380,8 @@ herdr-matrix help                           this text
 | The chat is lost or broken | | Invite `@herdr` to a new direct chat with only you; it becomes the chat. Or delete `control` from the state file and run `systemctl --user restart herdr-matrix`. |
 | A new chat came, and `matrix-state.json.broken` exists | The state file was broken. The bot moved it, started afresh and made a new chat. | Nothing. |
 | A new owner | | Set `owner`. The bot makes a new chat and invites the owner. |
+| The journal shows `vocabulary: <path>: <error>` | The bot cannot read `transcribe.vocabularyFile`. It transcribes without the words. | Make the file readable by your user. |
+| The journal shows `vocabulary: <n> words do not fit` | `transcribe.vocabularyFile` holds more than about 600 characters. whisper does not get the last `<n>` words. | Remove words, or put the important ones first. |
 | Voice messages are refused | The model did not download. | Read `journalctl --user -u herdr-matrix-models`, then run `systemctl --user start herdr-matrix-models`. |
 | Files and voice messages fail | The files directory is not the bot user's own, mode `0700`, or it is a symlink. | Read the journal, then fix the directory. |
 | `herdr-matrix chats` says `the homeserver answered 401 M_UNKNOWN_TOKEN` | The token in `gate.tokenFile` is wrong, or its session logged out. | Put a token of a live session in the file. |
@@ -399,7 +406,7 @@ Files:
 - Messages older than 10 minutes when they arrive, for example after downtime, are skipped.
 - When more messages came between two syncs than the homeserver sends at once, the bot reads up to 1000 of the rest in each chat. When it cannot read them all, it says so in that chat.
 - The homeserver keeps its own copy of each file. The files on this machine are readable by your user; see [Files](#files).
-- The bot works on one thread. While it moves a file, it answers no chat, up to 1 minute. While it hears a voice message, it answers no chat either: up to 1 minute to fetch the recording, then up to 2 minutes each for `ffmpeg` and `whisper-cli`. Pictures from the agent post without a thumbnail; the homeserver makes one.
+- The bot works on one thread. While it moves a file, it answers no chat, up to 1 minute. While it hears a voice message, it answers no chat either: up to 1 minute to fetch the recording, up to 2 minutes for each of the two runs of `ffmpeg`, and up to 2 minutes for all runs of `whisper-cli`. `whisper-cli` runs once for each stretch of speech, so each pause adds one run. Pictures from the agent post without a thumbnail; the homeserver makes one.
 - The last message of a turn comes 0.5 s to 1 s after herdr reports the agent idle. While a turn is under way, the bot polls herdr every 0.5 s; otherwise every 3 s, which is also the delay of an away notice and of a prompt from the machine. herdr's own idle detection and the homeserver add to it.
 - The bot keeps the 5 s wait of files, the kept message of a chat without an agent, the corrections and notes that wait for the end of a choice, and a prompt from the machine that cannot go back to its queue in memory; a restart loses them. While the bot is down, a change of an agent's state is not reported, also with away on.
 - A queue of `herdr-matrix prompt`, `send` or `react` holds 1000 entries at most. The bot empties a queue with more, and says so in the journal.

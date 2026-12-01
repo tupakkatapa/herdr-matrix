@@ -1,17 +1,18 @@
 //! The bot as the service runs it: settings from the environment, and a
 //! loop that outlives failures.
 
+use std::cell::RefCell;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::bot::{AgentSettings, Bot, Deps};
+use crate::bot::{AgentSettings, Bot, Deps, Transcribe};
 use crate::commands::emoji;
 use crate::inbox::{self, Prompt, Reaction, Upload};
 use crate::matrix::Http;
 use crate::state::Store;
-use crate::voice::{Bins, whisper};
+use crate::voice::{self, Bins, whisper};
 use crate::{Error, Result};
 
 /// The shortest time between two ticks
@@ -33,6 +34,8 @@ pub struct Settings {
     pub spawn_prefix: bool,
     /// The whisper.cpp model and the language it hears
     pub whisper: Option<(String, String)>,
+    /// The words that the voice messages hold, one a line
+    pub vocabulary: Option<PathBuf>,
     pub agents: Vec<AgentSettings>,
     /// Where `!new` looks for folders
     pub workspace: PathBuf,
@@ -51,6 +54,7 @@ impl fmt::Debug for Settings {
             .field("spawn_avatar", &self.spawn_avatar)
             .field("spawn_prefix", &self.spawn_prefix)
             .field("whisper", &self.whisper)
+            .field("vocabulary", &self.vocabulary)
             .field("agents", &self.agents)
             .field("workspace", &self.workspace)
             .finish()
@@ -168,6 +172,9 @@ pub fn settings(env: &dyn Fn(&str) -> Option<String>) -> Result<Settings> {
                 env("HERDR_MATRIX_WHISPER_LANGUAGE").unwrap_or_else(|| "auto".into()),
             )
         }),
+        vocabulary: env("HERDR_MATRIX_WHISPER_VOCABULARY")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from),
         agents,
         workspace: env("HERDR_MATRIX_WORKSPACE")
             .filter(|dir| !dir.is_empty())
@@ -201,14 +208,16 @@ pub fn from_env(env: &dyn Fn(&str) -> Option<String>) -> Result<Bot> {
         ..Deps::default()
     };
     if let Some((model, language)) = s.whisper {
-        deps.transcribe = Some(Box::new(move |path| {
-            if !Path::new(&model).exists() {
-                return Err(Error::Refused(
-                    "the model is still downloading; try again in a few minutes".into(),
-                ));
-            }
-            whisper(&Bins::default(), path, &model, &language)
-        }));
+        let hear = {
+            let model = model.clone();
+            move |path: &Path, hint: &str| whisper(&Bins::default(), path, &model, &language, hint)
+        };
+        deps.transcribe = Some(transcriber(
+            model,
+            s.vocabulary,
+            |line| eprintln!("{line}"),
+            hear,
+        ));
     }
     let store = Store::new(s.state_path);
     let state = store.load(&*deps.log)?;
@@ -218,6 +227,48 @@ pub fn from_env(env: &dyn Fn(&str) -> Option<String>) -> Result<Bot> {
         state,
         deps,
     ))
+}
+
+/// Hears a voice message with `hear` and the words of `vocabulary`, read
+/// at each message; a vocabulary that cannot be read is logged once and
+/// left out.
+fn transcriber(
+    model: String,
+    vocabulary: Option<PathBuf>,
+    log: impl Fn(&str) + 'static,
+    hear: impl Fn(&Path, &str) -> Result<String> + 'static,
+) -> Transcribe {
+    let logged: RefCell<Option<String>> = RefCell::new(None);
+    Box::new(move |path| {
+        if !Path::new(&model).exists() {
+            return Err(Error::Refused(
+                "the model is still downloading; try again in a few minutes".into(),
+            ));
+        }
+        let (hint, note) = match &vocabulary {
+            None => (String::new(), None),
+            Some(file) => match fs::read_to_string(file) {
+                Err(err) => (
+                    String::new(),
+                    Some(format!("vocabulary: {}: {err}", file.display())),
+                ),
+                Ok(text) => {
+                    let (hint, left) = voice::hint(&text);
+                    (
+                        hint,
+                        (left > 0).then(|| format!("vocabulary: {left} words do not fit")),
+                    )
+                }
+            },
+        };
+        if note != *logged.borrow() {
+            if let Some(line) = &note {
+                log(line);
+            }
+            logged.replace(note);
+        }
+        hear(path, &hint)
+    })
 }
 
 /// The agent a prompt is for: the one a name or pane id names, or the
@@ -415,9 +466,9 @@ pub fn serve(
 mod tests {
     use super::*;
     use crate::testutil::TempDir;
-    use std::cell::RefCell;
     use std::collections::HashMap;
     use std::fs;
+    use std::rc::Rc;
 
     fn env(dir: &Path, extra: &[(&str, String)]) -> HashMap<String, String> {
         let mut env: HashMap<String, String> = [
@@ -475,6 +526,63 @@ mod tests {
         let hear = bot.deps().transcribe.as_ref().expect("a transcriber");
         let err = hear(&dir.path().join("a.ogg")).expect_err("no model yet");
         assert!(err.to_string().contains("still downloading"), "{err}");
+    }
+
+    #[test]
+    fn vocabulary_is_read_at_each_voice_message() {
+        let dir = TempDir::new();
+        let model = dir.path().join("ggml.bin");
+        fs::write(&model, "").expect("write");
+        let file = dir.path().join("vocabulary");
+        let env = env(
+            dir.path(),
+            &[
+                ("HERDR_MATRIX_WHISPER_MODEL", model.display().to_string()),
+                (
+                    "HERDR_MATRIX_WHISPER_VOCABULARY",
+                    file.display().to_string(),
+                ),
+            ],
+        );
+        let s = settings(&|k| env.get(k).cloned()).expect("settings");
+        assert_eq!(s.vocabulary.as_deref(), Some(file.as_path()));
+        let lines = Rc::new(RefCell::new(Vec::new()));
+        let log = {
+            let lines = Rc::clone(&lines);
+            move |line: &str| lines.borrow_mut().push(line.to_owned())
+        };
+        let hear = transcriber(
+            s.whisper.expect("a model").0,
+            s.vocabulary,
+            log,
+            |_, hint| Ok(hint.to_owned()),
+        );
+        let audio = dir.path().join("a.ogg");
+        fs::write(&file, "zorblat\n").expect("write");
+        assert_eq!(hear(&audio).expect("heard"), "zorblat");
+        fs::write(&file, "# names\nQuindle\nMira Vale\n").expect("write");
+        assert_eq!(hear(&audio).expect("heard"), "Quindle, Mira Vale");
+        fs::remove_file(&file).expect("rm");
+        assert_eq!(hear(&audio).expect("heard"), "");
+        assert_eq!(hear(&audio).expect("heard"), "");
+        fs::write(&file, format!("{}\n", "zorblat".repeat(100)).repeat(2)).expect("write");
+        assert_eq!(hear(&audio).expect("heard"), "");
+        fs::write(&file, "zorblat\n").expect("write");
+        hear(&audio).expect("heard");
+        fs::remove_file(&file).expect("rm");
+        hear(&audio).expect("heard");
+        let missing = format!("vocabulary: {}: ", file.display());
+        let lines = lines.borrow();
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines[0].starts_with(&missing), "{lines:?}");
+        assert_eq!(lines[1], "vocabulary: 2 words do not fit");
+        assert!(lines[2].starts_with(&missing), "{lines:?}");
+        let env = self::env(
+            dir.path(),
+            &[("HERDR_MATRIX_WHISPER_VOCABULARY", String::new())],
+        );
+        let s = settings(&|k| env.get(k).cloned()).expect("settings");
+        assert_eq!(s.vocabulary, None);
     }
 
     #[test]

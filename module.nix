@@ -472,6 +472,15 @@ in
         example = "en";
         description = "The language of the voice messages, as `whisper-cli -l` takes it; `auto` detects it.";
       };
+      transcribe.vocabularyFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "/run/agenix/herdr-matrix-vocabulary";
+        description = ''
+          A text file with words that the voice messages hold, such as names, one word or phrase a line; `#` starts a comment.
+          The bot reads it at each voice message. Keep it out of the Nix store when the words are private.
+        '';
+      };
       guide = lib.mkOption {
         type = lib.types.path;
         readOnly = true;
@@ -686,6 +695,9 @@ in
           // lib.optionalAttrs transcribes {
             HERDR_MATRIX_WHISPER_MODEL = modelPath cfg.matrix.transcribe.model;
             HERDR_MATRIX_WHISPER_LANGUAGE = cfg.matrix.transcribe.language;
+          }
+          // lib.optionalAttrs (transcribes && cfg.matrix.transcribe.vocabularyFile != null) {
+            HERDR_MATRIX_WHISPER_VOCABULARY = cfg.matrix.transcribe.vocabularyFile;
           }
           // lib.optionalAttrs (cfg.matrix.agents != { }) {
             HERDR_MATRIX_AGENTS = "${agentsFile}";
