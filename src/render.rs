@@ -73,10 +73,25 @@ fn around_code(
     .into_owned()
 }
 
+/// The code of a message that is one code block and nothing else,
+/// without its fence and the language after it.
+fn lone_code(text: &str) -> Option<&str> {
+    let inner = text.trim().strip_prefix("```")?.strip_suffix("```")?;
+    if inner.contains("```") {
+        return None;
+    }
+    let code = inner.split_once('\n').map_or(inner, |(_, code)| code);
+    Some(code.strip_suffix('\n').unwrap_or(code)).filter(|code| !code.is_empty())
+}
+
 /// A message as plain text, for clients that show no HTML: no bold,
-/// heading or link marks; code is left as written.
+/// heading or link marks; code is left as written. A message that is one
+/// code block is its code alone: a client copies the plain text.
 #[must_use]
 pub fn plain(text: &str) -> String {
+    if let Some(code) = lone_code(text) {
+        return code.to_owned();
+    }
     let mut out = String::new();
     for (i, part) in text.split("```").enumerate() {
         if i > 0 {
@@ -346,6 +361,31 @@ mod tests {
     fn empty_fence_shows_no_language() {
         assert_eq!(md("```rust\n```"), "<pre><code></code></pre>");
         assert_eq!(md("```x```"), "<pre><code>x</code></pre>");
+    }
+
+    #[test]
+    fn lone_code_block_is_its_code_as_plain_text() {
+        let code = "echo \\$HOME *a* _b_ \\\\\n  git -C /x push";
+        for text in [
+            format!("```sh\n{code}\n```"),
+            format!("\n```\n{code}\n```\n"),
+        ] {
+            assert_eq!(plain(&text), code, "{text}");
+            assert_eq!(
+                md(&text),
+                format!("<pre><code>{}\n</code></pre>", escape(code))
+            );
+        }
+        assert_eq!(plain("```x```"), "x");
+        for text in [
+            "Run:\n```\nls\n```",
+            "```\nls\n```\nThen wait.",
+            "```\na\n```\n```\nb\n```",
+            "```rust\n```",
+            "```\nopen",
+        ] {
+            assert_eq!(plain(text), text, "{text}");
+        }
     }
 
     #[test]

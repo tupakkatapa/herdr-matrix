@@ -23,6 +23,7 @@ The detailed rules of the bot. [README.md](README.md) explains the model and the
 
 - The bot puts `[Matrix]` before each message, so that the agent answers for a phone. The [agent guide](#agent-guide) tells the agent what the prefix means. A message that starts with `/` goes without it, as a Claude Code slash command.
 - A read receipt on your message means that the agent has it. While the agent works, the chat shows it typing.
+- A message of the agent that is one code block and nothing else has the code alone as its plain text. So "copy" in a client that copies the plain text, as Element X does, gives the code without the fence lines.
 - Progress comes as quiet notices. The last message of a turn comes as a normal message, which notifies. When that message already went out as progress, the bot sends it again to notify; when it is longer than 500 characters, the bot says `<name> is done; its answer is above.`
 - A turn without text ends with `Done.`. A turn that came from `herdr-matrix prompt` posts nothing instead.
 - A turn whose last message is `NOOP` posts nothing; `!last` still shows it.

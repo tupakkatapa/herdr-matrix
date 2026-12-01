@@ -94,6 +94,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The size limit of files is the homeserver's `m.upload.size`, in both directions; the limit of 25 MB is removed. Files move between the network and the disk in pieces.
 - Files of the chat and the queues of `herdr-matrix prompt` and `send` move from `$XDG_RUNTIME_DIR/herdr-matrix` to `$XDG_CACHE_HOME/herdr-matrix`, else `~/.cache/herdr-matrix`, and stay 30 days, not 24 h. `$HERDR_MATRIX_STATE/files` is no longer a fallback.
 - Silence at the start and at the end of a voice message is cut before whisper hears it.
+- A message of the agent that is one code block has the code alone as its plain text (`body`), without the fence lines, so that a client that copies the plain text copies the code. The message shows as a code block as before.
 
 ### Fixed
 
