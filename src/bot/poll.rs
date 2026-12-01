@@ -137,7 +137,10 @@ impl Bot {
         let changed = prev != Some(status)
             && status.notifies()
             && (prev == Some(&Status::Working) || *status == Status::Blocked);
-        if *status != Status::Blocked && self.end_choice(pane) {
+        if matches!(status, Status::Working | Status::Blocked) && self.leave_screen(pane) {
+            self.save()?;
+        }
+        if *status != Status::Blocked && !self.on_screen.contains(pane) && self.end_choice(pane) {
             self.save()?;
         }
         // An agent that waits when away begins still waits on the owner
@@ -432,6 +435,7 @@ impl Bot {
             self.state.pending.shift_remove(pane);
         }
         self.reported.retain(|p, _| current.contains_key(p));
+        self.on_screen.retain(|p| current.contains_key(p));
         if gone.is_empty() { Ok(()) } else { self.save() }
     }
 
@@ -448,11 +452,7 @@ impl Bot {
         let Some(spawned) = self.state.pending.get(pane).map(|w| w.origin.spawned) else {
             return Ok(false);
         };
-        let chat = if spawned {
-            self.state.spawned.get(pane).cloned()
-        } else {
-            None
-        };
+        let chat = self.state.spawned.get(pane).filter(|_| spawned).cloned();
         if spawned && chat.is_none() {
             self.done(pane)?;
             return Ok(false);
@@ -540,7 +540,11 @@ impl Bot {
         let settled = waiting.origin.slash && waiting.polls >= 2;
         let worked = waiting.progress.worked;
         if settled || (worked && !reader) {
-            self.post(a, "", Post::new(agents, chat).no_hint())?;
+            if waiting.origin.slash {
+                self.show_screen(a, agents, chat)?;
+            } else {
+                self.post(a, "", Post::new(agents, chat).no_hint())?;
+            }
         } else if worked && !waiting.origin.slash && sure {
             if !waiting.local {
                 let done = Post::new(agents, chat).text(Some("Done.")).no_hint();

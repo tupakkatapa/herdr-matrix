@@ -22,6 +22,7 @@ The detailed rules of the bot. [README.md](README.md) explains the model and the
 ## Messages and answers
 
 - The bot puts `[Matrix]` before each message, so that the agent answers for a phone. The [agent guide](#agent-guide) tells the agent what the prefix means. A message that starts with `/` goes without it, as a Claude Code slash command.
+- A slash command that gives no answer in the transcript shows the agent's screen, under the line `Keys work on this screen: write esc or enter.` While that screen is up, a message that is one key with a name goes to the agent as that key: `esc`, `enter`, `tab`, `space`, `up`, `down`, `left`, `right`, or a word for one (`escape`, `cancel`), also spoken. When the screen has numbered options, the bot shows them as a [choice](#choices): a tap or a number picks one, and `y` and `n` go as keys too. Without numbered options, a number, `y` and `n` go as prompts. After a key, the bot shows the screen again. Any other message goes to the agent as a prompt and ends the screen; so does `!stop`, which sends `esc`. The screen also ends when the agent works or waits on a choice.
 - A read receipt on your message means that the agent has it. While the agent works, the chat shows it typing.
 - A message of the agent that is one code block and nothing else has the code alone as its plain text. So "copy" in a client that copies the plain text, as Element X does, gives the code without the fence lines.
 - Progress comes as quiet notices. The last message of a turn comes as a normal message, which notifies. When that message already went out as progress, the bot sends it again to notify; when it is longer than 500 characters, the bot says `<name> is done; its answer is above.`
@@ -417,6 +418,7 @@ Files:
 - The limits of security are in [SECURITY.md](SECURITY.md).
 - The kinds of agent differ in what the chat shows: see [Agent kinds](#agent-kinds).
 - A one-word voice message such as "yes" answers a choice at once, a permission prompt too, and whisper may hear such a word in noise.
+- The bot cannot see that a slash command opened a dialog: herdr reports the agent idle. A message that is not a key goes into the open dialog as typed text. `!stop` sends `esc`, which closes most dialogs. The bot keeps the screen of a slash command in memory; after a restart, keys go as prompts until the next slash command.
 - Messages older than 10 minutes when they arrive, for example after downtime, are skipped.
 - The bot takes the first 100 items of a gallery. It counts the rest as items that it cannot read.
 - When more messages came between two syncs than the homeserver sends at once, the bot reads up to 1000 of the rest in each chat. When it cannot read them all, it says so in that chat.

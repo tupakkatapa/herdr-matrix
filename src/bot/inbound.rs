@@ -17,10 +17,10 @@ use super::{
     SYNC_TURN, Sandbox, To, due, herdr_failed, not_running, same_dir,
 };
 use crate::commands::{
-    KEY_HINT, KEY_MAX, KEYS, direction_control, emoji, number, reaction, spoken, typed_key,
+    KEY_HINT, KEY_MAX, KEYS, direction_control, emoji, named, number, reaction, spoken, typed_key,
 };
 use crate::files;
-use crate::herdr::{self, Agent, Herdr, Status};
+use crate::herdr::{self, Agent, Herdr, Status, Turn};
 use crate::inbox::{self, Prompt, Reaction, Upload};
 use crate::matrix::{Api as _, As, ENCRYPTED, Inbound, Media, SYNC_WAIT, Sync, What, unquoted};
 use crate::media;
@@ -716,19 +716,25 @@ impl Bot {
         let agents = self.agents()?;
         let Some(a) = agents
             .iter()
-            .find(|a| a.pane_id == pane && a.status == Status::Blocked)
+            .find(|a| a.pane_id == pane && (a.status == Status::Blocked || self.on_its_screen(a)))
         else {
             self.end_choice(&pane);
             self.save()?;
             self.say(CLOSED, quiet)?;
             return Ok(());
         };
+        let screen = self.on_its_screen(a);
         let turn = self.turn(a);
-        if self.changed(a, &agents, &turn, chat.as_ref())? {
+        let shown = if screen {
+            Turn::default()
+        } else {
+            turn.clone()
+        };
+        if self.changed(a, &agents, &shown, chat.as_ref())? {
             return Ok(());
         }
         // Each choice the bot cannot read looks the same to it
-        let options = self.numbered(a, &turn)?;
+        let options = self.numbered(a, &shown)?;
         if options == 0 && !tap {
             let said =
                 format!("That choice has no numbered options. Answer with one key: {KEY_HINT}.");
@@ -763,6 +769,7 @@ impl Bot {
             &pane,
             &turn,
             Origin {
+                slash: screen,
                 spawned: contact.is_some(),
                 ..Origin::default()
             },
@@ -2278,7 +2285,10 @@ impl Bot {
     /// Hands a message to an agent: a prompt, or while it waits on a
     /// choice, a key or a written answer to that choice. A choice on screen
     /// takes a key, written as a key or a word for one; a question takes
-    /// any other answer as written. True when it reached the agent.
+    /// any other answer as written. On the screen of a slash command, a key
+    /// with a name goes as that key, and a number, `y` or `n` while the
+    /// screen numbers options; anything else ends that screen. True when it
+    /// reached the agent.
     fn deliver(&mut self, a: &Agent, agents: &[Agent], message: Message) -> Result<bool> {
         let Message {
             events,
@@ -2291,7 +2301,11 @@ impl Bot {
         let turn = self.turn(a);
         let mut key = text.to_lowercase();
         let mut written = None;
-        if a.status == Status::Blocked {
+        let screen = self.on_its_screen(a);
+        if let Some(pressed) = self.screen_key(a, text)? {
+            pressed.clone_into(&mut key);
+            kind = Delivery::Key;
+        } else if a.status == Status::Blocked {
             if self.changed(a, agents, &turn, chat)? {
                 return Ok(false);
             }
@@ -2367,18 +2381,32 @@ impl Bot {
                 self.state.asked.insert(pane.to_owned(), asked);
             }
         } else {
+            self.on_screen.remove(pane);
             for (id, text) in events {
                 self.remember(id, pane, text, chat);
             }
         }
         let origin = Origin {
-            slash: text.starts_with('/'),
+            slash: text.starts_with('/') || (screen && kind == Delivery::Key),
             spawned: chat.is_some(),
             ..Origin::default()
         };
         self.expect(pane, &turn, origin);
         self.mark_read(events.last().map(|(id, _)| id.as_str()), chat)?;
         Ok(true)
+    }
+
+    /// The key `text` names on the screen of a slash command in the pane of
+    /// `a`: one with a name, or a number, `y` or `n` while the screen
+    /// numbers options.
+    fn screen_key(&mut self, a: &Agent, text: &str) -> Result<Option<&'static str>> {
+        if !self.on_its_screen(a) {
+            return Ok(None);
+        }
+        let Some(key) = typed_key(text) else {
+            return Ok(None);
+        };
+        Ok((named(key) || self.numbered(a, &Turn::default())? > 0).then_some(key))
     }
 
     /// A read receipt tells the owner the agent has the message.

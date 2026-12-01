@@ -98,6 +98,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A key after a slash command goes to the agent as a key, not as a prompt. A slash command such as `/fast` can open a dialog that waits for a key while herdr reports the agent idle. Before, `esc` or `enter` from the chat went into the dialog as typed text. Now the screen that the bot posts says `Keys work on this screen: write esc or enter.`, and a key with a name goes as that key until another message, `!stop`, or the agent works or waits. A screen with numbered options shows as a choice with tap numbers. `!stop` sends `esc` on that screen too.
 - A message of a kind the bot cannot read is logged, and an unknown kind of event is answered, not dropped. The journal shows `unread <type>`, with the msgtype of a message. A message without `msgtype` or `body` gets the notice `The bot cannot read that kind of message.` too.
 - The last message of a turn comes also when herdr still reports the agent as waiting right after your answer to a choice. Before, the bot showed the choice again at once and dropped the turn, so its last message never came. A choice that stays after an answer shows again after 2 s.
 - The bot takes nothing from the queues of `herdr-matrix prompt` and `send` while herdr cannot list the agents.

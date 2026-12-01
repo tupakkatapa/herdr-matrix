@@ -465,7 +465,10 @@ fn slash_command_shows_the_screen() {
     assert!(t.new_msgs().is_empty());
     t.poll();
     t.poll();
-    assert_eq!(t.new_msgs(), ["screen of wA:p1"]);
+    assert_eq!(
+        t.new_msgs(),
+        ["screen of wA:p1\n\nKeys work on this screen: write esc or enter."]
+    );
 }
 
 #[test]

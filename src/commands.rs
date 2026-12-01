@@ -327,6 +327,12 @@ pub fn typed_key(text: &str) -> Option<&'static str> {
         .or_else(|| spoken_key(&word))
 }
 
+/// True for a key with a name, such as `esc`: not a number, `y` or `n`.
+#[must_use]
+pub fn named(key: &str) -> bool {
+    KEYS[11..].contains(&key)
+}
+
 /// A transcript as the owner would have typed it: a short utterance that
 /// names a key, or a command that can be spoken with what it takes, becomes
 /// that key or command; anything else stays as heard. `auto` is a word of

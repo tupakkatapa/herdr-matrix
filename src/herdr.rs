@@ -412,6 +412,15 @@ pub fn choice(screen: &str) -> Option<Choice> {
     })
 }
 
+/// The choice on a screen whose cursor `\u{276F}` is on one of its
+/// options, or None.
+#[must_use]
+pub fn pointed_choice(screen: &str) -> Option<Choice> {
+    static CURSOR: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?m)^\s*\u{276F}\s*\d\.\s").expect("a valid pattern"));
+    CURSOR.is_match(screen).then(|| choice(screen)).flatten()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -462,6 +471,16 @@ mod tests {
                 Kind::Other(String::new())
             ]
         );
+    }
+
+    #[test]
+    fn pointed_choice_needs_the_cursor_on_an_option() {
+        let listed = "Steps:\n1. Build it\n2. Test it\n\n\u{276F} \n";
+        assert!(choice(listed).is_some());
+        assert_eq!(pointed_choice(listed), None);
+        let dialog = " Pick a level:\n \u{276F} 1. Low\n   2. High\n";
+        assert_eq!(pointed_choice(dialog), choice(dialog));
+        assert!(pointed_choice(dialog).is_some());
     }
 
     #[test]

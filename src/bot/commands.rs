@@ -149,7 +149,7 @@ impl Bot {
 
     fn stop(&mut self, a: &Agent, to: To) -> Result<()> {
         let to = to.pane(&a.pane_id);
-        if a.status != Status::Working {
+        if a.status != Status::Working && !self.on_its_screen(a) {
             let said = if a.status == Status::Blocked {
                 format!(
                     "**{}** is not working; it waits on a choice. Answer esc to cancel it.",
@@ -162,6 +162,9 @@ impl Bot {
             return Ok(());
         }
         let sent = herdr::send_keys(self.deps.herdr.as_mut(), &a.pane_id, "esc");
+        if self.leave_screen(&a.pane_id) {
+            self.save()?;
+        }
         self.done(&a.pane_id)?;
         let said = match sent {
             Ok(()) => format!("Interrupted **{}**.", a.name),

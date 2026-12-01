@@ -160,11 +160,12 @@ impl Default for Deps {
     }
 }
 
-/// Where a message goes: a screen after it, the pane a reply to it
-/// reaches, quiet as a notice, and an agent's own chat.
+/// Where a message goes: a screen after it and a line under that, the
+/// pane a reply to it reaches, quiet as a notice, and an agent's own chat.
 #[derive(Clone, Copy, Default)]
 pub struct To<'a> {
     pub pre: Option<&'a str>,
+    pub after: Option<&'a str>,
     pub pane: Option<&'a str>,
     pub quiet: bool,
     pub chat: Option<&'a Chat>,
@@ -206,6 +207,15 @@ impl<'a> To<'a> {
             ..self
         }
     }
+
+    /// A line under the last message.
+    #[must_use]
+    pub fn after(self, line: Option<&'a str>) -> Self {
+        Self {
+            after: line,
+            ..self
+        }
+    }
 }
 
 /// A step that failed: how often in a row, when last, and what it said.
@@ -229,7 +239,8 @@ struct Starting {
 
 /// How an agent's message is posted: its text, else its screen; quiet as a
 /// notice; with how to answer it when another agent is attached; with a
-/// mention of a user on its last message, as a choice mentions the owner.
+/// line under it; with a mention of a user on its last message, as a choice
+/// mentions the owner.
 #[derive(Clone, Copy)]
 struct Post<'a> {
     text: Option<&'a str>,
@@ -237,6 +248,7 @@ struct Post<'a> {
     screen: bool,
     quiet: bool,
     hint: bool,
+    foot: Option<&'a str>,
     mention: Option<&'a str>,
     chat: Option<&'a Chat>,
 }
@@ -249,6 +261,7 @@ impl<'a> Post<'a> {
             screen: true,
             quiet: false,
             hint: true,
+            foot: None,
             mention: None,
             chat,
         }
@@ -275,6 +288,13 @@ impl<'a> Post<'a> {
     fn no_hint(self) -> Self {
         Self {
             hint: false,
+            ..self
+        }
+    }
+
+    fn foot(self, line: &'a str) -> Self {
+        Self {
+            foot: Some(line),
             ..self
         }
     }
@@ -371,6 +391,10 @@ pub struct Bot {
     /// When the owner's answer to a choice went to an agent, by pane: herdr
     /// may still report the agent as waiting on that choice for a moment
     answered: HashMap<String, f64>,
+    /// Panes whose screen the chat shows after a slash command: keys go
+    /// there as keys until the agent works or waits, or the owner writes
+    /// anything else
+    on_screen: BTreeSet<String>,
     /// Reactions of the agents the homeserver failed to take
     failed_reactions: Vec<inbound::Put>,
     /// Replaced reactions of the agents the homeserver failed to redact
@@ -428,6 +452,7 @@ impl Bot {
             parts: HashMap::new(),
             answers: IndexSet::new(),
             answered: HashMap::new(),
+            on_screen: BTreeSet::new(),
             failed_reactions: Vec::new(),
             failed_redactions: Vec::new(),
             reacted_by_owner: IndexMap::new(),
@@ -762,12 +787,17 @@ impl Bot {
         let mut keys = Vec::new();
         let last = parts.len().saturating_sub(1);
         for (i, (part, screen)) in parts.into_iter().enumerate() {
+            let after = to.after.filter(|_| i == last);
             let mut formatted = md(&part);
             if let Some(screen) = &screen {
                 let _ = write!(formatted, "<pre>{}</pre>", escape(screen));
             }
+            if let Some(after) = after {
+                formatted.push_str(&md(after));
+            }
             let text = plain(&part);
-            let body: Vec<&str> = [Some(text.as_str()), screen.as_deref()]
+            let after = after.map(plain);
+            let body: Vec<&str> = [Some(text.as_str()), screen.as_deref(), after.as_deref()]
                 .into_iter()
                 .flatten()
                 .filter(|x| !x.is_empty())
@@ -852,9 +882,10 @@ impl Bot {
         let to = To::chat(how.chat).pane(&a.pane_id);
         if how.text.is_none() && how.screen {
             let screen = self.read(&a.pane_id, SCREEN_LINES)?;
-            return self.say_mentioning(&head, to.screen(&screen), how.mention);
+            let to = to.screen(&screen).after(how.foot);
+            return self.say_mentioning(&head, to, how.mention);
         }
-        let body: Vec<&str> = [Some(head.as_str()), how.text]
+        let body: Vec<&str> = [Some(head.as_str()), how.text, how.foot]
             .into_iter()
             .flatten()
             .filter(|x| !x.is_empty())

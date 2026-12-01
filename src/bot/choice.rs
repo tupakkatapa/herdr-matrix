@@ -7,13 +7,16 @@ use super::inbound::transient;
 use super::{Bot, CHOICE_LINES, Post, RETRY_MAX, SENT_MAX, To};
 use crate::Result;
 use crate::commands::{KEY_HINT, keycap};
-use crate::herdr::{Agent, Choice, Questions, Turn, choice};
+use crate::herdr::{Agent, Choice, Questions, Status, Turn, choice, pointed_choice};
 use crate::matrix::{Api as _, As};
 use crate::render::{TAP_HINT, render};
 use crate::state::{Asked, Chat, fingerprint};
 
 /// Numbers a choice gets at most: the keys `1`-`9`
 const NUMBERS_MAX: usize = 9;
+/// The line under the screen of a slash command
+const SCREEN_KEYS: &str = "Keys work on this screen: write esc or enter.";
+const SCREEN_NUMBERS: &str = "Keys work on this screen: write esc or enter, or a number.";
 
 /// The choice an agent waits on, as the chat shows it.
 pub(super) enum Shown {
@@ -64,7 +67,15 @@ impl Bot {
         if let Some(q) = turn.question.as_ref().filter(|q| !q.list.is_empty()) {
             return Ok(Shown::Question(q.clone()));
         }
-        Ok(match choice(&self.read(&a.pane_id, CHOICE_LINES)?) {
+        let screen = self.read(&a.pane_id, CHOICE_LINES)?;
+        // A numbered list in an answer is no choice: an agent that herdr
+        // does not report as waiting must show its cursor on an option
+        let read = if a.status == Status::Blocked {
+            choice(&screen)
+        } else {
+            pointed_choice(&screen)
+        };
+        Ok(match read {
             Some(c) => Shown::Choice(c),
             None => Shown::Nothing,
         })
@@ -84,12 +95,17 @@ impl Bot {
     /// a reaction to this message answers it. Remembers what it showed, so
     /// an answer goes only to that choice.
     pub(super) fn ask(&mut self, a: &Agent, turn: &Turn, how: Post) -> Result<()> {
+        let shown = self.shown_now(a, turn)?;
+        self.ask_shown(a, &shown, how)
+    }
+
+    /// `ask` for the choice `shown`.
+    fn ask_shown(&mut self, a: &Agent, shown: &Shown, how: Post) -> Result<()> {
         let owner = self.deps.owner.clone();
         let how = how.mention(&owner);
         let mine = self.own_voice(a, how.agents, how.chat);
-        let shown = self.shown_now(a, turn)?;
         let note = if mine { "" } else { "asks:" };
-        let events = match &shown {
+        let events = match shown {
             Shown::Question(q) => {
                 let text = render(&q.list);
                 self.post(a, note, how.text(Some(&text)))?
@@ -119,7 +135,45 @@ impl Bot {
                 how,
             )?,
         };
-        self.show_choice(&a.pane_id, events, &shown, how.chat)
+        self.show_choice(&a.pane_id, events, shown, how.chat)
+    }
+
+    /// Posts the screen a slash command left, with the keys that answer
+    /// it: a choice on it as `ask` posts one. Keys then go to it as keys.
+    pub(super) fn show_screen(
+        &mut self,
+        a: &Agent,
+        agents: &[Agent],
+        chat: Option<&Chat>,
+    ) -> Result<()> {
+        let shown = self.shown_now(a, &Turn::default())?;
+        let how = Post::new(agents, chat).no_hint();
+        if matches!(shown, Shown::Choice(_)) {
+            self.ask_shown(a, &shown, how.foot(SCREEN_NUMBERS))?;
+        } else {
+            if self.end_choice(&a.pane_id) {
+                self.save()?;
+            }
+            self.post(a, "", how.foot(SCREEN_KEYS))?;
+        }
+        self.on_screen.insert(a.pane_id.clone());
+        Ok(())
+    }
+
+    /// True while the chat shows the screen a slash command left in the
+    /// pane of `a`, and the agent neither works nor waits on a choice.
+    pub(super) fn on_its_screen(&self, a: &Agent) -> bool {
+        !matches!(a.status, Status::Working | Status::Blocked)
+            && self.on_screen.contains(&a.pane_id)
+    }
+
+    /// Ends the screen of a slash command in `pane`, and its choice. True
+    /// when there was one.
+    pub(super) fn leave_screen(&mut self, pane: &str) -> bool {
+        self.on_screen.remove(pane) && {
+            self.end_choice(pane);
+            true
+        }
     }
 
     /// Keeps that the agent in `pane` waits on the choice `shown`, which
@@ -282,7 +336,11 @@ impl Bot {
                 To::chat(chat).pane(&a.pane_id),
             )?;
         }
-        self.ask(a, turn, Post::new(agents, chat))?;
+        if self.on_its_screen(a) {
+            self.show_screen(a, agents, chat)?;
+        } else {
+            self.ask(a, turn, Post::new(agents, chat))?;
+        }
         Ok(true)
     }
 }

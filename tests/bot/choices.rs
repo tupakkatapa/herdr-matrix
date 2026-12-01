@@ -1011,3 +1011,137 @@ fn choice_that_stays_after_an_answer_shows_again() {
     assert_ne!(t.matrix.last_id(), id);
     assert!(t.last_msg().contains("Pick a fruit?"));
 }
+
+const DIALOG: &str =
+    " Settings\n\n Apply the change for this session?\n\n Enter to confirm · Esc to cancel\n";
+const LISTED: &str = " Settings\n\n Pick a level:\n ❯ 1. Low\n   2. High\n\n Esc to cancel\n";
+const ON_SCREEN: &str = "Keys work on this screen: write esc or enter.";
+
+/// The owner's slash command leaves `screen` up while its agent is idle,
+/// and the bot posts that screen.
+fn dialog(t: &mut T, screen: &str) {
+    t.herdr
+        .0
+        .borrow_mut()
+        .screens
+        .insert("wA:p1".into(), screen.into());
+    t.prompted("/settings");
+    t.poll();
+    t.poll();
+}
+
+fn screens_posted(t: &T) -> usize {
+    t.new_msgs()
+        .iter()
+        .filter(|m| m.contains("Settings"))
+        .count()
+}
+
+#[test]
+fn key_word_answers_the_screen_of_a_slash_command() {
+    let mut t = T::new();
+    dialog(&mut t, DIALOG);
+    assert!(t.last_msg().contains("Apply the change"));
+    assert!(t.last_msg().ends_with(ON_SCREEN), "{}", t.last_msg());
+    t.tell("esc");
+    assert_eq!(
+        t.herdr.did("send-keys"),
+        vec![c(&["agent", "send-keys", "wA:p1", "esc"])]
+    );
+    assert_eq!(t.herdr.raw_prompts(), ["/settings"]);
+    assert!(t.log_lines().contains(&"wA:p1 key 3".to_owned()));
+    t.poll();
+    t.poll();
+    assert_eq!(screens_posted(&t), 2);
+    assert!(t.last_msg().ends_with(ON_SCREEN));
+}
+
+#[test]
+fn enter_spoken_escape_and_stop_answer_the_screen() {
+    let mut t = T::new();
+    dialog(&mut t, DIALOG);
+    t.tell("enter");
+    t.speak("Escape.");
+    t.tell("!stop");
+    assert_eq!(t.last_msg(), "Interrupted repo-wA.");
+    t.tell("esc");
+    assert_eq!(
+        t.herdr.did("send-keys"),
+        vec![
+            c(&["agent", "send-keys", "wA:p1", "enter"]),
+            c(&["agent", "send-keys", "wA:p1", "esc"]),
+            c(&["agent", "send-keys", "wA:p1", "esc"]),
+        ]
+    );
+    assert_eq!(t.herdr.raw_prompts(), ["/settings", "[Matrix] esc"]);
+}
+
+#[test]
+fn numbered_screen_of_a_slash_command_is_a_choice() {
+    let mut t = T::new();
+    dialog(&mut t, LISTED);
+    let id = t.matrix.last_id();
+    let note = t.last_msg();
+    assert!(note.starts_with("Pick a level:\n1. Low\n2. High"), "{note}");
+    assert!(note.ends_with("Keys work on this screen: write esc or enter, or a number."));
+    assert_eq!(numbers_on(&t, &id), by_bot(&t, &[1, 2]));
+    assert_eq!(mentioned(&t), [note]);
+    t.tell("2");
+    t.poll();
+    t.poll();
+    let id = t.matrix.last_id();
+    t.react(&id, &cap(1));
+    assert_eq!(
+        t.herdr.did("send-keys"),
+        vec![
+            c(&["agent", "send-keys", "wA:p1", "2"]),
+            c(&["agent", "send-keys", "wA:p1", "1"]),
+        ]
+    );
+    assert_eq!(t.herdr.raw_prompts(), ["/settings"]);
+}
+
+#[test]
+fn number_without_numbered_options_is_a_prompt() {
+    let mut t = T::new();
+    dialog(&mut t, DIALOG);
+    t.tell("1");
+    assert!(t.herdr.did("send-keys").is_empty());
+    assert_eq!(t.herdr.raw_prompts(), ["/settings", "[Matrix] 1"]);
+}
+
+#[test]
+fn text_after_a_slash_command_ends_its_screen() {
+    let mut t = T::new();
+    dialog(&mut t, DIALOG);
+    t.tell("Hello");
+    t.tell("esc");
+    assert!(t.herdr.did("send-keys").is_empty());
+    assert_eq!(
+        t.herdr.raw_prompts(),
+        ["/settings", "[Matrix] Hello", "[Matrix] esc"]
+    );
+}
+
+#[test]
+fn work_ends_the_screen_of_a_slash_command() {
+    let mut t = T::new();
+    dialog(&mut t, LISTED);
+    let id = t.matrix.last_id();
+    t.set("wA:p1", "working");
+    t.poll();
+    t.set("wA:p1", "idle");
+    t.poll();
+    t.tell("esc");
+    t.react(&id, &cap(1));
+    assert!(t.herdr.did("send-keys").is_empty());
+    assert_eq!(t.herdr.raw_prompts(), ["/settings", "[Matrix] esc"]);
+}
+
+#[test]
+fn key_word_without_a_slash_command_is_a_prompt() {
+    let mut t = T::new();
+    t.prompted("esc");
+    assert!(t.herdr.did("send-keys").is_empty());
+    assert_eq!(t.herdr.raw_prompts(), ["[Matrix] esc"]);
+}

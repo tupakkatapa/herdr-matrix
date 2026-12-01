@@ -260,6 +260,31 @@ fn kind_without_a_reader_shows_its_screen() {
 }
 
 #[test]
+fn slash_command_to_a_kind_without_a_reader_shows_its_screen() {
+    let mut t = T::new();
+    let home = t.dir.path().join("home");
+    t.herdr
+        .0
+        .borrow_mut()
+        .kinds
+        .insert("wA:p1".into(), "codex".into());
+    t.bot.deps_mut().answer = Box::new(move |a| kind::turn(a, Some(&home)));
+    t.prompted("/status");
+    t.poll();
+    assert!(t.new_msgs().is_empty());
+    t.poll();
+    assert_eq!(
+        t.new_msgs(),
+        ["screen of wA:p1\n\nKeys work on this screen: write esc or enter."]
+    );
+    t.tell("esc");
+    assert_eq!(
+        t.herdr.did("send-keys"),
+        vec![c(&["agent", "send-keys", "wA:p1", "esc"])]
+    );
+}
+
+#[test]
 fn two_pi_agents_in_one_folder_show_their_screens() {
     let mut t = T::new();
     pi(&mut t);
