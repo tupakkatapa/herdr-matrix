@@ -9,7 +9,8 @@ A Matrix chat with the coding agents that [herdr](https://github.com/ogulcanceli
 - **One chat, one agent at a time**: what you write goes to the attached agent, and what it says comes back as it works
 - **Away notices**: after `!away`, every agent that stops or waits on a choice posts in the chat
 - **Choices**: questions and permission prompts come as numbered lists; tap a number to answer
-- **Files and voice**: pictures and files go to the agent; voice messages are transcribed and count as written, once you set [`transcribe.model`](REFERENCE.md#voice-model); pauses show as `…`, and a [vocabulary file](REFERENCE.md#voice-model) helps with names
+- **Files and voice**: pictures and files go to the agent; voice messages are transcribed and count as written, once you set [`transcribe.model`](REFERENCE.md#voice-model), and `!transcript on` shows their text; pauses show as `…`, words that whisper is unsure of as `[word?]`, a [vocabulary file](REFERENCE.md#voice-model) helps with names, and a [VAD model](REFERENCE.md#voice-model) keeps silence and noise from becoming text; with [`speak.enable`](REFERENCE.md#spoken-answers), `!speak voice` makes the answer to a voice message come as a voice message too, and `!speak on` every answer
+- **Calls** (experimental): call the bot in a chat, talk to the agent and hear its answer; a permission prompt still needs a tap or a typed answer; see [Calls](REFERENCE.md#calls)
 - **Replies, threads, edits and deletions**: a reply goes to the agent of its message; a message in a thread gets its answer in that thread; an edit or a deletion of your message reaches the agent that got it
 - **Files from the agent**: `herdr-matrix send` posts a file in the agent's chat
 - **Reactions**: in both directions; `herdr-matrix react` is the agent's side
@@ -132,6 +133,8 @@ A Matrix chat with the coding agents that [herdr](https://github.com/ogulcanceli
 | `!exit` | Quit the agent and close its pane (asks first) |
 | `!away` | Every agent posts here when it stops or asks |
 | `!here` | Only answers to your messages come here |
+| `!speak [on\|off\|voice]` | Speak each answer, none, or the answer to a voice message |
+| `!transcript [on\|off]` | Show the text of each voice message, or only of keys and commands |
 | `!help` | This text |
 
 - `!exit` asks first. `!exit now` works for that agent for 2 minutes. For another agent, or later, it asks again.
@@ -140,6 +143,8 @@ A Matrix chat with the coding agents that [herdr](https://github.com/ogulcanceli
 - A number that is not in the last list, as in `!attach 2`, answers `No agent 2 in the last list.` and shows the list.
 - `!agents` numbers the agents, marks the attached one with `>` and an agent with its own chat with `(own chat)`.
 - `!screen` shows 20 lines unless you give `n`. `!stop` works while the agent works.
+- `!speak` works once [`speak.enable`](REFERENCE.md#spoken-answers) is set. `!speak` alone says which answers are spoken.
+- `!transcript` works once [`transcribe.model`](REFERENCE.md#voice-model) is set. `!transcript` alone says whether the text shows.
 - Small slips are understood: `!stop.`, `! stop` and `!Stop` all work. For an unknown command, the bot names the nearest one.
 - Other names of the commands work too; see [Also understood](REFERENCE.md#also-understood).
 

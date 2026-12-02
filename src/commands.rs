@@ -62,6 +62,8 @@ pub enum Cmd {
     Exit,
     Away,
     Here,
+    Speak,
+    Transcript,
     Help,
 }
 
@@ -113,7 +115,7 @@ const fn both(cmd: Cmd, name: &'static str, spoken: &'static str, help: &'static
     }
 }
 
-pub const COMMANDS: [Command; 12] = [
+pub const COMMANDS: [Command; 14] = [
     Command {
         cmd: Cmd::Agents,
         name: "agents",
@@ -176,6 +178,28 @@ pub const COMMANDS: [Command; 12] = [
         "",
         "!here - only answers to your messages come here",
     ),
+    Command {
+        cmd: Cmd::Speak,
+        name: "speak",
+        spoken: None,
+        main: Some(
+            "!speak [on|off|voice] - speak each answer, none, or the answer to a voice message",
+        ),
+        contact: Some(
+            "!speak [on|off|voice] - speak each answer, none, or the answer to a voice message",
+        ),
+    },
+    Command {
+        cmd: Cmd::Transcript,
+        name: "transcript",
+        spoken: None,
+        main: Some(
+            "!transcript [on|off] - show the text of each voice message, or only of keys and commands",
+        ),
+        contact: Some(
+            "!transcript [on|off] - show the text of each voice message, or only of keys and commands",
+        ),
+    },
     both(Cmd::Help, "help", "", "!help - this text"),
 ];
 

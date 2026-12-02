@@ -115,6 +115,7 @@ impl Bot {
             return Ok(false);
         }
         self.log(&format!("left {room}: someone else is in it"));
+        self.hang_up(&room, "someone else is in the chat");
         self.state.control = None;
         self.save()?;
         if let Err(err) = self.matrix.leave(&room, As::Bot) {

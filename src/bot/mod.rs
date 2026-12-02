@@ -1,6 +1,7 @@
 //! The bot: one chat with the owner, attached to one agent at a time, and
 //! a chat of its own for each agent made a contact.
 
+mod call;
 mod choice;
 mod commands;
 mod contacts;
@@ -22,10 +23,15 @@ use crate::kind::{self, Kind, pi};
 use crate::matrix::{Api as _, As, Matrix};
 use crate::render::{EVENT_MAX, chunks, cut, escape, md, plain, screen_size, size};
 use crate::state::{Away, Chat, State, Store, Thread};
+use crate::voice::Audio;
 use crate::{Error, Result, files};
+
+pub use call::{DEVICE, LEAVE_DELAY, RESTART_EVERY, state_key};
 
 /// Marks a prompt from the chat, so the agent answers for a phone
 pub const MARK: &str = "[Matrix]";
+/// Follows [`MARK`] when the last message of the answer is spoken
+pub const SPOKEN: &str = "[spoken]";
 /// The whole last message of a turn that posts nothing
 pub const SILENT: &str = "NOOP";
 /// Lines of a screen at most
@@ -64,6 +70,8 @@ const FOLLOW_UP: Duration = Duration::from_mins(2);
 
 /// What a recording says
 pub type Transcribe = Box<dyn Fn(&Path) -> Result<String>>;
+/// A text spoken, as `Audio` asks, and its length in ms
+pub type Speak = Box<dyn Fn(&str, Audio) -> Result<(Vec<u8>, u64)>>;
 pub type Answer = Box<dyn Fn(&Agent) -> Option<Turn>>;
 
 /// How the own chat of the agent working in `cwd` looks; each unset part
@@ -110,6 +118,8 @@ pub struct Deps {
     pub now: Box<dyn Fn() -> f64>,
     pub answer: Answer,
     pub transcribe: Option<Transcribe>,
+    /// Speaks the last message of a turn that a voice message started
+    pub speak: Option<Speak>,
     /// A line of the journal
     pub log: Box<dyn Fn(&str)>,
     /// Where files from the chat go
@@ -130,6 +140,8 @@ pub struct Deps {
     /// Where `herdr-matrix react` queues reactions of the agents
     pub reactions: Option<PathBuf>,
     pub agents: Vec<AgentSettings>,
+    /// Calls the owner starts, which the bot joins; none leaves them alone
+    pub calls: Option<crate::call::Calls>,
 }
 
 impl Default for Deps {
@@ -145,6 +157,7 @@ impl Default for Deps {
             }),
             answer: Box::new(|a| kind::turn(a, None)),
             transcribe: None,
+            speak: None,
             log: Box::new(|line| eprintln!("{line}")),
             files: std::env::temp_dir().join("herdr-matrix"),
             workspace: Path::new(&home).join("Workspace"),
@@ -156,13 +169,14 @@ impl Default for Deps {
             uploads: None,
             reactions: None,
             agents: Vec::new(),
+            calls: None,
         }
     }
 }
 
 /// Where a message goes: a screen after it and a line under that, the
-/// pane a reply to it reaches, quiet as a notice, an agent's own chat, and
-/// a thread.
+/// pane a reply to it reaches, quiet as a notice, an agent's own chat, a
+/// thread, and the event it replies to.
 #[derive(Clone, Copy, Default)]
 pub struct To<'a> {
     pub pre: Option<&'a str>,
@@ -171,6 +185,7 @@ pub struct To<'a> {
     pub quiet: bool,
     pub chat: Option<&'a Chat>,
     pub thread: Option<&'a Thread>,
+    pub reply: Option<&'a str>,
 }
 
 impl<'a> To<'a> {
@@ -223,6 +238,12 @@ impl<'a> To<'a> {
     #[must_use]
     pub fn thread(self, thread: Option<&'a Thread>) -> Self {
         Self { thread, ..self }
+    }
+
+    /// A reply to the event `reply`, if any.
+    #[must_use]
+    pub fn reply(self, reply: Option<&'a str>) -> Self {
+        Self { reply, ..self }
     }
 }
 
@@ -442,6 +463,7 @@ pub struct Bot {
     /// The messages the bot sent in a thread in this run, oldest first:
     /// event id → the thread
     threads: IndexMap<String, Thread>,
+    rtc: call::Rtc,
 }
 
 impl Bot {
@@ -496,6 +518,7 @@ impl Bot {
             handled: HashMap::new(),
             here: Here::Turn,
             threads: IndexMap::new(),
+            rtc: call::Rtc::default(),
             state,
         }
     }
@@ -803,6 +826,17 @@ impl Bot {
         Ok(self.say_all(text, to)?.pop())
     }
 
+    /// Posts one message of `body`, and `html` as its formatted body, which
+    /// the caller escapes.
+    fn say_html(&mut self, body: &str, html: &str, to: To) -> Result<Option<String>> {
+        let content = json!({"msgtype": if to.quiet { "m.notice" } else { "m.text" },
+            "body": body, "format": "org.matrix.custom.html", "formatted_body": html});
+        let key = format!("{} {content}", to.chat.map_or("", |c| c.room.as_str()));
+        let sent = self.send(&content, to, &key)?;
+        self.txns.shift_remove(&key);
+        Ok(sent)
+    }
+
     /// `say`; the id of each message, in order.
     fn say_all(&mut self, text: &str, to: To) -> Result<Vec<String>> {
         self.say_mentioning(text, to, None)
@@ -861,9 +895,10 @@ impl Bot {
 
     /// Sends an event, in the thread `to` names, else in the thread of the
     /// event of the owner the bot handles, else in the thread of the turn
-    /// of the agent in its pane. A send tried again after a failure, until
-    /// its whole message is out, keeps its transaction id under `key`, so
-    /// the homeserver drops what it stored already.
+    /// of the agent in its pane; a reply when `to` names the event. A send
+    /// tried again after a failure, until its whole message is out, keeps
+    /// its transaction id under `key`, so the homeserver drops what it
+    /// stored already.
     fn send(&mut self, content: &Value, to: To, key: &str) -> Result<Option<String>> {
         let (room, by) = self.room(to.chat)?;
         let thread = match (to.thread, &self.here) {
@@ -874,7 +909,10 @@ impl Bot {
         let mut content = content.clone();
         if let Some(thread) = &thread {
             content["m.relates_to"] = json!({"rel_type": "m.thread", "event_id": thread.root,
-                "is_falling_back": true, "m.in_reply_to": {"event_id": thread.reply}});
+                "is_falling_back": to.reply.is_none(),
+                "m.in_reply_to": {"event_id": to.reply.unwrap_or(&thread.reply)}});
+        } else if let Some(reply) = to.reply {
+            content["m.relates_to"] = json!({"m.in_reply_to": {"event_id": reply}});
         }
         let txn = self.txn(key);
         let event = self.matrix.send(&room, by, &txn, &content)?;

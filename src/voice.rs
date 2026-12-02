@@ -1,15 +1,19 @@
-//! Voice messages: whisper.cpp hears them.
+//! Voice messages: whisper.cpp hears them, Phonon on audio.cpp speaks them.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use serde::Deserialize;
+
 use crate::process::{Ran, run_timed};
 use crate::{Error, Result};
 
 pub const TOOL_TIMEOUT: Duration = Duration::from_mins(2);
+/// How long the voice server and ffmpeg take at most for one voice message
+pub const SPEAK_TIMEOUT: Duration = Duration::from_mins(1);
 
-/// The programs that hear, by name on `PATH` unless set.
+/// The programs that hear and speak, by name on `PATH` unless set.
 pub struct Bins {
     pub ffmpeg: PathBuf,
     pub whisper: PathBuf,
@@ -18,6 +22,11 @@ pub struct Bins {
     /// The GPU that whisper-cli uses, by its number; None leaves the
     /// choice to whisper-cli
     pub gpu: Option<u32>,
+    /// The Silero VAD model with which whisper-cli hears only speech; None,
+    /// or a file that is not there yet, hears all of a stretch
+    pub vad: Option<PathBuf>,
+    /// Mark the words that whisper is unsure of as `[word?]`
+    pub mark_unsure: bool,
 }
 
 impl Default for Bins {
@@ -27,6 +36,8 @@ impl Default for Bins {
             whisper: "whisper-cli".into(),
             timeout: TOOL_TIMEOUT,
             gpu: None,
+            vad: None,
+            mark_unsure: false,
         }
     }
 }
@@ -72,6 +83,10 @@ const MARK: &str = "…";
 const EDGE: u64 = 100;
 /// The bytes of 1 ms of 16 kHz mono 16-bit wav
 const BYTES_PER_MS: u64 = 32;
+/// A word with a token that whisper heard with a lower probability is
+/// unsure. Set by measurement: no word of clean speech, and few right words
+/// of phone recordings, also with a vocabulary as the prompt, fall below it.
+const UNSURE: f64 = 0.4;
 /// The most characters of the vocabulary that whisper gets. whisper keeps
 /// 224 tokens of its prompt and drops the first ones beyond; 600
 /// characters stay below that also for names that split into many tokens.
@@ -221,7 +236,9 @@ fn seconds(ms: u64) -> String {
 
 /// What is said in a recording, by whisper.cpp in `language`, with the
 /// words of `hint` as its prompt. A pause shows as `…`; silence at the
-/// start and end is cut.
+/// start and end is cut. A stretch in which the VAD model of `bins` hears
+/// no speech is left out. With `bins.mark_unsure`, a word that whisper is
+/// unsure of shows as `[word?]`.
 ///
 /// With a GPU set, a run of whisper-cli that fails runs again on the CPU.
 ///
@@ -293,6 +310,14 @@ fn hear(
     let threads = std::thread::available_parallelism()
         .map_or(1, std::num::NonZero::get)
         .to_string();
+    let vad = bins
+        .vad
+        .as_deref()
+        .filter(|vad| vad.exists())
+        .map(Path::to_string_lossy);
+    // whisper-cli's own 100 ms of silence and 30 ms of pad cut words apart
+    // in phone recordings
+    let (pause, pad) = ((PAUSE * 1000).to_string(), PAD.to_string());
     let deadline = Instant::now() + bins.timeout;
     let mut said = Vec::new();
     for input in &inputs {
@@ -302,6 +327,13 @@ fn hear(
         ];
         if !hint.is_empty() {
             args.extend(["--prompt", hint]);
+        }
+        if let Some(vad) = &vad {
+            args.extend(["--vad", "-vm", vad, "-vsd", &pause, "-vp", &pad]);
+        }
+        // The JSON goes to stdout in place of the text
+        if bins.mark_unsure {
+            args.extend(["-ojf", "-of", "-"]);
         }
         let left = || deadline.saturating_duration_since(Instant::now());
         let device = bins.gpu.map(|gpu| gpu.to_string());
@@ -320,13 +352,349 @@ fn hear(
                 }
             }
         };
-        let heard = ran.stdout.replace("[BLANK_AUDIO]", "");
+        let heard = if bins.mark_unsure {
+            marked(&ran.stdout)?
+        } else {
+            ran.stdout
+        };
+        let heard = heard.replace("[BLANK_AUDIO]", "");
         let heard = heard.split_whitespace().collect::<Vec<_>>().join(" ");
         if !heard.is_empty() {
             said.push(heard);
         }
     }
     Ok(said.join(&format!(" {MARK} ")))
+}
+
+/// What whisper-cli prints with `-ojf -of -`.
+#[derive(Deserialize)]
+struct Heard {
+    transcription: Vec<Segment>,
+}
+
+#[derive(Deserialize)]
+struct Segment {
+    text: String,
+    #[serde(default)]
+    tokens: Vec<Token>,
+}
+
+#[derive(Deserialize)]
+struct Token {
+    text: String,
+    p: f64,
+}
+
+/// The text of the JSON that whisper-cli printed, with each word it is
+/// unsure of as `[word?]`.
+fn marked(json: &str) -> Result<String> {
+    let heard: Heard =
+        serde_json::from_str(json).map_err(|err| Error::Tool(format!("whisper-cli: {err}")))?;
+    let mut said = Vec::new();
+    for segment in &heard.transcription {
+        let words: Vec<&str> = segment.text.split_whitespace().collect();
+        let sure = sureness(&segment.tokens);
+        // A character split over two tokens is no character in either: a
+        // split space joins two words
+        let sure = if sure.len() == words.len() {
+            sure
+        } else {
+            vec![1.0; words.len()]
+        };
+        for (word, p) in words.into_iter().zip(sure) {
+            let word = word.replace("[BLANK_AUDIO]", "");
+            said.push(if p < UNSURE { mark(&word) } else { word });
+        }
+    }
+    Ok(said.join(" "))
+}
+
+/// The probability of each word of `tokens`: that of its least probable
+/// token with a letter or a digit, else 1. A special token, such as
+/// `[_BEG_]`, is no part of a word.
+fn sureness(tokens: &[Token]) -> Vec<f64> {
+    let mut sure: Vec<f64> = Vec::new();
+    let mut open = false;
+    for token in tokens.iter().filter(|t| !t.text.starts_with("[_")) {
+        let counts = token.text.chars().any(char::is_alphanumeric);
+        for c in token.text.chars() {
+            if c.is_whitespace() {
+                open = false;
+                continue;
+            }
+            if !open {
+                sure.push(1.0);
+                open = true;
+            }
+            if counts && let Some(p) = sure.last_mut() {
+                *p = p.min(token.p);
+            }
+        }
+    }
+    sure
+}
+
+/// `word` as `[word?]`, with the punctuation around it outside.
+fn mark(word: &str) -> String {
+    let not_word = |c: char| !c.is_alphanumeric();
+    let core = word.trim_matches(not_word);
+    if core.is_empty() {
+        return word.to_owned();
+    }
+    let start = word.len() - word.trim_start_matches(not_word).len();
+    let end = start + core.len();
+    format!("{}[{core}?]{}", &word[..start], &word[end..])
+}
+
+/// The form of spoken audio: a voice message, or the wav of the voice
+/// server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Audio {
+    Ogg,
+    Wav,
+}
+
+/// The id of the model in the config of the voice server
+pub const SPEAK_MODEL: &str = "phonon";
+
+/// `text` as audio by the audio.cpp server on the unix socket `socket`,
+/// for a voice message then by ffmpeg in Ogg Opus: its bytes and its
+/// length in ms. Its files are `out` with a suffix; none is left.
+///
+/// # Errors
+/// [`Error::Refused`] while no server listens on `socket`; else when the
+/// server or ffmpeg fails, or both together take longer than
+/// `bins.timeout`.
+pub fn speak(
+    bins: &Bins,
+    socket: &Path,
+    text: &str,
+    out: &Path,
+    audio: Audio,
+) -> Result<(Vec<u8>, u64)> {
+    let deadline = Instant::now() + bins.timeout;
+    let wav = synthesize(socket, text, deadline)?;
+    let length = wav_length(&wav)?;
+    if audio == Audio::Wav {
+        return Ok((wav, length));
+    }
+    let files = [".wav", ".ogg"].map(|suffix| suffixed(out, suffix));
+    let encoded = encode(bins, &wav, &files, deadline);
+    for file in &files {
+        if file.exists() {
+            fs::remove_file(file)?;
+        }
+    }
+    Ok((encoded?, length))
+}
+
+/// `wav` in Ogg Opus by ffmpeg, by way of the wav and ogg `files`.
+fn encode(bins: &Bins, wav: &[u8], files: &[PathBuf; 2], deadline: Instant) -> Result<Vec<u8>> {
+    fs::write(&files[0], wav)?;
+    let [input, ogg] = files.each_ref().map(|file| file.to_string_lossy());
+    run_tool(
+        &bins.ffmpeg,
+        &[
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-i",
+            &input,
+            "-ac",
+            "1",
+            "-c:a",
+            "libopus",
+            "-b:a",
+            "24k",
+            "-application",
+            "voip",
+            "-y",
+            &ogg,
+        ],
+        deadline.saturating_duration_since(Instant::now()),
+    )?;
+    Ok(fs::read(&files[1])?)
+}
+
+/// The wav that the voice server on `socket` makes of `text`, by `POST
+/// /v1/audio/speech`.
+fn synthesize(socket: &Path, text: &str, deadline: Instant) -> Result<Vec<u8>> {
+    use std::io::{ErrorKind, Read as _, Write as _};
+
+    let mut stream = std::os::unix::net::UnixStream::connect(socket).map_err(|err| {
+        if matches!(
+            err.kind(),
+            ErrorKind::NotFound | ErrorKind::ConnectionRefused
+        ) {
+            Error::Refused("the voice is not ready; it may still start or download".into())
+        } else {
+            err.into()
+        }
+    })?;
+    let body = serde_json::json!({"model": SPEAK_MODEL, "input": text}).to_string();
+    let request = format!(
+        "POST /v1/audio/speech HTTP/1.1\r\nHost: localhost\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let timed_out = || Error::Tool("the voice server timed out".into());
+    let left =
+        || Some(deadline.saturating_duration_since(Instant::now())).filter(|left| !left.is_zero());
+    stream.set_write_timeout(Some(left().ok_or_else(timed_out)?))?;
+    stream.write_all(request.as_bytes())?;
+    let mut data = Vec::new();
+    let mut chunk = vec![0; 64 * 1024];
+    let (status, body) = loop {
+        stream.set_read_timeout(Some(left().ok_or_else(timed_out)?))?;
+        let n = match stream.read(&mut chunk) {
+            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                return Err(timed_out());
+            }
+            n => n?,
+        };
+        data.extend_from_slice(&chunk[..n]);
+        if let Some(reply) = reply(&data, n == 0)? {
+            break reply;
+        }
+    };
+    if !(200..300).contains(&status) {
+        return Err(Error::Tool(format!(
+            "the voice server answered {status}: {}",
+            message(&body)
+        )));
+    }
+    if !(body.starts_with(b"RIFF") && body.get(8..12) == Some(b"WAVE")) {
+        return Err(Error::Tool(format!(
+            "the voice server sent no wav: {}",
+            message(&body)
+        )));
+    }
+    Ok(body)
+}
+
+/// The position of `needle` in `data`.
+fn find(data: &[u8], needle: &[u8]) -> Option<usize> {
+    data.windows(needle.len()).position(|w| w == needle)
+}
+
+/// The status and body of the HTTP reply in `data`, once it is whole; the
+/// server closed the connection after it when `closed`.
+fn reply(data: &[u8], closed: bool) -> Result<Option<(u16, Vec<u8>)>> {
+    let bad = |why: &str| Error::Tool(format!("the voice server: {why}"));
+    let Some(end) = find(data, b"\r\n\r\n") else {
+        return if closed {
+            Err(bad("no reply"))
+        } else {
+            Ok(None)
+        };
+    };
+    let head = String::from_utf8_lossy(&data[..end]);
+    let mut lines = head.split("\r\n");
+    let status = lines
+        .next()
+        .and_then(|line| line.split(' ').nth(1))
+        .and_then(|code| code.parse().ok())
+        .ok_or_else(|| bad("no status"))?;
+    let (mut length, mut chunked) = (None, false);
+    for (name, value) in lines.filter_map(|line| line.split_once(':')) {
+        if name.eq_ignore_ascii_case("content-length") {
+            length = Some(
+                value
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| bad("bad length"))?,
+            );
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            chunked = value.trim().eq_ignore_ascii_case("chunked");
+        }
+    }
+    let rest = &data[end + 4..];
+    let body = if chunked {
+        dechunk(rest)?
+    } else if let Some(length) = length {
+        rest.get(..length).map(<[u8]>::to_vec)
+    } else {
+        closed.then(|| rest.to_vec())
+    };
+    match body {
+        Some(body) => Ok(Some((status, body))),
+        None if closed => Err(bad("the reply ends early")),
+        None => Ok(None),
+    }
+}
+
+/// The body of the chunked `data` once its last chunk is there, else
+/// none.
+///
+/// # Errors
+/// When `data` is no chunked body.
+fn dechunk(mut data: &[u8]) -> Result<Option<Vec<u8>>> {
+    let bad = || Error::Tool("the voice server: bad chunk".into());
+    let mut body = Vec::new();
+    loop {
+        let Some(eol) = find(data, b"\r\n") else {
+            return Ok(None);
+        };
+        let size = std::str::from_utf8(&data[..eol]).map_err(|_| bad())?;
+        let size = size.split(';').next().unwrap_or_default().trim();
+        let size = usize::from_str_radix(size, 16).map_err(|_| bad())?;
+        data = &data[eol + 2..];
+        if size == 0 {
+            return Ok(Some(body));
+        }
+        let Some(chunk) = data.get(..size) else {
+            return Ok(None);
+        };
+        body.extend_from_slice(chunk);
+        data = data.get(size + 2..).unwrap_or_default();
+    }
+}
+
+/// What the server said in `body`: the message of its JSON error, else
+/// the start of its text.
+fn message(body: &[u8]) -> String {
+    let json: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+    match json["error"]["message"].as_str().or(json["error"].as_str()) {
+        Some(said) => said.to_owned(),
+        None => String::from_utf8_lossy(body)
+            .trim()
+            .chars()
+            .take(200)
+            .collect(),
+    }
+}
+
+/// The length in ms of `wav`, by its `fmt ` and `data` chunks.
+fn wav_length(wav: &[u8]) -> Result<u64> {
+    let bad = || Error::Tool("the voice server sent no readable wav".into());
+    let mut at = 12;
+    let mut bytes_per_second = None;
+    while let Some(head) = wav.get(at..at + 8) {
+        let size = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
+        let size = usize::try_from(size).map_err(|_| bad())?;
+        let body = &wav[at + 8..];
+        match &head[..4] {
+            b"fmt " => {
+                bytes_per_second = body
+                    .get(8..12)
+                    .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                    .filter(|rate| *rate > 0);
+            }
+            b"data" => {
+                let rate = bytes_per_second.ok_or_else(bad)?;
+                // A server that streams may leave the size unset
+                let size = size.min(body.len());
+                return Ok(u64::try_from(size).map_err(|_| bad())? * 1000 / u64::from(rate));
+            }
+            _ => {}
+        }
+        at = at
+            .saturating_add(8)
+            .saturating_add(size)
+            .saturating_add(size % 2);
+    }
+    Err(bad())
 }
 
 #[cfg(test)]
@@ -395,10 +763,101 @@ mod tests {
     }
 
     #[test]
+    fn mark_leaves_punctuation_outside() {
+        for (word, marked) in [
+            ("Vladow", "[Vladow?]"),
+            ("Vladow,", "[Vladow?],"),
+            ("\"don't.\"", "\"[don't?].\""),
+            ("käännä...", "[käännä?]..."),
+            ("...", "..."),
+            ("", ""),
+        ] {
+            assert_eq!(mark(word), marked, "{word}");
+        }
+    }
+
+    #[test]
+    fn words_that_tokens_split_apart_are_left_unmarked() {
+        let json = r#"{"transcription": [{"text": " a\u00a0b", "tokens": [
+            {"text": " a", "p": 0.1}, {"text": "\ufffd", "p": 0.1}, {"text": "\ufffdb", "p": 0.1}
+        ]}]}"#;
+        assert_eq!(marked(json).expect("read"), "a b");
+        assert_eq!(marked(r#"{"transcription": []}"#).expect("read"), "");
+    }
+
+    #[test]
     fn hint_skips_comments_blanks_and_control_characters() {
         let (hint, left) = hint("# names\nzorblat\n\n  Quindle  \r\nMira\u{7} Vale\n#Bob\n");
         assert_eq!((hint.as_str(), left), ("zorblat, Quindle, Mira Vale", 0));
         assert_eq!(super::hint(""), (String::new(), 0));
+    }
+
+    /// A wav of 16-bit mono at 24 kHz with `chunk` before its `data` of
+    /// `size` bytes.
+    fn wav(chunk: &[u8], size: u32) -> Vec<u8> {
+        let mut wav = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
+        wav.extend(24_000_u32.to_le_bytes());
+        wav.extend(48_000_u32.to_le_bytes());
+        wav.extend(b"\x02\0\x10\0");
+        wav.extend(chunk);
+        wav.extend(b"data");
+        wav.extend(size.to_le_bytes());
+        wav.resize(wav.len() + 4800, 0);
+        wav
+    }
+
+    #[test]
+    fn wav_length_is_read_from_its_chunks() {
+        assert_eq!(wav_length(&wav(b"", 4800)).expect("length"), 100);
+        assert_eq!(
+            wav_length(&wav(b"LIST\x03\0\0\0abc\0", 4800)).expect("length"),
+            100
+        );
+        assert_eq!(wav_length(&wav(b"", u32::MAX)).expect("length"), 100);
+        for bad in [&b"RIFF"[..], b"", &wav(b"", 4800)[..36]] {
+            assert!(wav_length(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn reply_is_whole_by_its_length_its_chunks_or_its_end() {
+        let full = b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc";
+        assert_eq!(
+            reply(full, false).expect("read"),
+            Some((200, b"abc".to_vec()))
+        );
+        assert_eq!(reply(&full[..full.len() - 1], false).expect("read"), None);
+        assert!(reply(&full[..full.len() - 1], true).is_err());
+        let chunked = b"HTTP/1.1 500 Oops\r\ntransfer-encoding: chunked\r\n\r\n2;x=y\r\nab\r\n1\r\nc\r\n0\r\n\r\n";
+        assert_eq!(
+            reply(chunked, false).expect("read"),
+            Some((500, b"abc".to_vec()))
+        );
+        assert_eq!(
+            reply(&chunked[..chunked.len() - 5], false).expect("read"),
+            None
+        );
+        let open = b"HTTP/1.1 200 OK\r\n\r\nab";
+        assert_eq!(reply(open, false).expect("read"), None);
+        assert_eq!(
+            reply(open, true).expect("read"),
+            Some((200, b"ab".to_vec()))
+        );
+        assert!(
+            reply(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n",
+                false
+            )
+            .is_err()
+        );
+        assert!(reply(b"", true).is_err());
+    }
+
+    #[test]
+    fn message_is_the_error_of_the_json_else_the_text() {
+        assert_eq!(message(br#"{"error":{"message":"no","type":"t"}}"#), "no");
+        assert_eq!(message(br#"{"error":"busy"}"#), "busy");
+        assert_eq!(message(b" down \n"), "down");
     }
 
     #[test]

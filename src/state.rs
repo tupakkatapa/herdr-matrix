@@ -35,12 +35,42 @@ impl<'de> Deserialize<'de> for Away {
     }
 }
 
+/// Which answers in a chat are spoken: the last message of each turn the
+/// owner starts from the chat, of none, or of one a voice message starts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Speaking {
+    On,
+    #[default]
+    Off,
+    Voice,
+}
+
+impl<'de> Deserialize<'de> for Speaking {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(match Value::deserialize(deserializer)?.as_str() {
+            Some("on") => Self::On,
+            Some("voice") => Self::Voice,
+            _ => Self::Off,
+        })
+    }
+}
+
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct State {
     pub since: Option<String>,
     #[serde(rename = "override")]
     pub away: Away,
+    #[serde(skip_serializing_if = "is_default")]
+    pub speaking: Speaking,
+    /// Each voice message shows its text
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub transcript: bool,
     pub control: Option<String>,
     pub owner: Option<String>,
     pub attached: Option<String>,
@@ -114,6 +144,12 @@ pub struct Pending {
     /// The thread of the prompt; none for the main timeline
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thread: Option<Thread>,
+    /// The last message is spoken too
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub spoken: bool,
+    /// From a call: the last message is said in it while it goes on
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub call: bool,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -367,6 +403,7 @@ mod tests {
             "started": false, "spawned": false, "polls": 0, "held": null, "at": 1.0});
         let pending: Pending = serde_json::from_value(saved.clone()).expect("a turn");
         assert_eq!(pending.thread, None);
+        assert!(!pending.spoken);
         assert!(pending.extra.is_empty());
         assert_eq!(serde_json::to_value(&pending).expect("JSON"), saved);
         let mut threaded = saved;
@@ -379,6 +416,67 @@ mod tests {
         assert_eq!(pending.thread, Some(thread));
         assert!(pending.extra.is_empty());
         assert_eq!(serde_json::to_value(&pending).expect("JSON"), threaded);
+    }
+
+    #[test]
+    fn spoken_turn_is_kept() {
+        let saved = serde_json::json!({"seen": [], "worked": false, "said": false, "slash": false,
+            "started": false, "spawned": false, "spoken": true, "polls": 0, "held": null, "at": 1.0});
+        let pending: Pending = serde_json::from_value(saved.clone()).expect("a turn");
+        assert!(pending.spoken && pending.extra.is_empty());
+        assert_eq!(serde_json::to_value(&pending).expect("JSON"), saved);
+    }
+
+    #[test]
+    fn call_turn_is_kept() {
+        let saved = serde_json::json!({"seen": [], "worked": false, "said": false, "slash": false,
+            "started": false, "spawned": false, "call": true, "polls": 0, "held": null, "at": 1.0});
+        let pending: Pending = serde_json::from_value(saved.clone()).expect("a turn");
+        assert!(pending.call && pending.extra.is_empty());
+        assert_eq!(serde_json::to_value(&pending).expect("JSON"), saved);
+    }
+
+    #[test]
+    fn speaking_is_left_out_while_off() {
+        let state: State =
+            serde_json::from_value(serde_json::json!({"since": "s"})).expect("a state");
+        assert_eq!(state.speaking, Speaking::Off);
+        assert_eq!(
+            serde_json::to_value(&state).expect("JSON").get("speaking"),
+            None
+        );
+        for (saved, speaking) in [("on", Speaking::On), ("voice", Speaking::Voice)] {
+            let state: State =
+                serde_json::from_value(serde_json::json!({"speaking": saved})).expect("a state");
+            assert_eq!(state.speaking, speaking);
+            assert_eq!(
+                serde_json::to_value(&state).expect("JSON")["speaking"],
+                saved
+            );
+        }
+        let state: State =
+            serde_json::from_value(serde_json::json!({"speaking": "loud"})).expect("a state");
+        assert_eq!(state.speaking, Speaking::Off);
+    }
+
+    #[test]
+    fn transcript_is_left_out_while_off() {
+        let state: State =
+            serde_json::from_value(serde_json::json!({"since": "s"})).expect("a state");
+        assert!(!state.transcript);
+        assert_eq!(
+            serde_json::to_value(&state)
+                .expect("JSON")
+                .get("transcript"),
+            None
+        );
+        let state: State =
+            serde_json::from_value(serde_json::json!({"transcript": true})).expect("a state");
+        assert!(state.transcript);
+        assert_eq!(
+            serde_json::to_value(&state).expect("JSON")["transcript"],
+            true
+        );
     }
 
     #[test]

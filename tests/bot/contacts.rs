@@ -357,6 +357,7 @@ fn contact_chat_takes_pictures() {
 fn contact_chat_takes_voice() {
     let mut t = T::new();
     t.set("wA:p1", "idle");
+    t.bot.state_mut().transcript = true;
     let chat = t.spawn("wA:p1", "repo-wA");
     t.poll();
     *t.transcript.borrow_mut() = "what changed".into();
@@ -370,7 +371,7 @@ fn contact_chat_takes_voice() {
     );
     assert_eq!(
         t.in_chat(&chat).last().expect("one"),
-        "\u{1F3A4} what changed"
+        "\u{1F5E3}\u{FE0F} what changed"
     );
     assert_eq!(
         t.herdr.did("prompt"),

@@ -145,11 +145,12 @@ fn broken_state_file_is_moved_aside() {
 fn state_file_with_every_key_round_trips() {
     let t = T::new();
     let file = json!({
-        "since": "s1", "override": "auto", "control": "!c:example.org", "owner": OWNER,
+        "since": "s1", "override": "auto", "speaking": "on", "transcript": true, "control": "!c:example.org", "owner": OWNER,
         "attached": "wA:p1", "profile": ["Claude", "c81e"],
         "pending": {"wA:p1": {"seen": ["u1", null], "worked": true, "said": false, "slash": false,
                               "started": false, "polls": 2, "held": ["text", 1000.5], "at": 1000.25,
-                              "voice": "en", "spawned": false, "last": "said"}},
+                              "voice": "en", "spawned": false, "last": "said", "spoken": true,
+                              "call": true}},
         "sent": {"$e1": "wA:p1", "$e0": "wB:p1"},
         "asked": {"wA:p1": ["$e1", "ab12"], "wB:p1": [null, null]},
         "talk": true,

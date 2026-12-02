@@ -2,7 +2,7 @@
 //! and reactions, from the main chat or an agent's own chat.
 
 use std::collections::HashSet;
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::fs;
 use std::io::{Read as _, Seek as _};
 use std::path::{Path, PathBuf};
@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 
 use super::contacts::Why;
 use super::{
-    Bot, FILES_WAIT, FOLLOW_UP, Here, MARK, POLL_EVERY, REPLY_HINT, RETRY_MAX, SENT_MAX, STALE,
-    SYNC_TURN, Sandbox, To, due, herdr_failed, not_running, same_dir,
+    Bot, FILES_WAIT, FOLLOW_UP, Here, MARK, POLL_EVERY, REPLY_HINT, RETRY_MAX, SENT_MAX, SPOKEN,
+    STALE, SYNC_TURN, Sandbox, To, due, herdr_failed, not_running, same_dir,
 };
 use crate::commands::{
     KEY_HINT, KEY_MAX, KEYS, direction_control, emoji, named, number, reaction, spoken, typed_key,
@@ -24,7 +24,8 @@ use crate::herdr::{self, Agent, Herdr, Status, Turn};
 use crate::inbox::{self, Prompt, Reaction, Upload};
 use crate::matrix::{Api as _, As, ENCRYPTED, Inbound, Media, SYNC_WAIT, Sync, What, unquoted};
 use crate::media;
-use crate::state::{Asked, Chat, Origin, Reacted, Thread};
+use crate::render::{cut, escape, transcript};
+use crate::state::{Asked, Chat, Origin, Reacted, Speaking, Thread};
 use crate::{Error, Result};
 
 /// What a message from the chat became for its agent, or what a note of
@@ -33,6 +34,8 @@ use crate::{Error, Result};
 enum Delivery {
     Prompt,
     Voice,
+    /// What the owner said in a call
+    Call,
     File,
     Key,
     Answer,
@@ -60,6 +63,7 @@ impl fmt::Display for Delivery {
         f.write_str(match self {
             Self::Prompt => "prompt",
             Self::Voice => "voice",
+            Self::Call => "call",
             Self::File => "file",
             Self::Key => "key",
             Self::Answer => "answer",
@@ -88,6 +92,11 @@ const GAP_LOST: &str = "Some of your messages did not reach me. Send them again.
 /// What the journal calls the reactions and redactions of the agents put
 /// again
 const REACT_AGAIN: &str = "react again";
+/// What a chat says to what the owner said in a call while a choice waits
+/// that only the chat answers
+const NOT_BY_VOICE: &str = "Not sent: answer the permission prompt in the chat, not by voice.";
+/// The lead of the text of a voice message or a call: a speaking head
+const TRANSCRIPT: &str = "\u{1F5E3}\u{FE0F}";
 /// What a chat says to an answer by reaction to a choice that is not open
 const CLOSED: &str = "That choice is no longer open. Nothing was sent.";
 /// The last line of a note about a reaction
@@ -282,6 +291,9 @@ impl Bot {
             self.notice(GAP_LOST, To::default());
         }
         self.act(&todo, None);
+        if !moved && self.state.control.is_some() {
+            self.calls(&resp, None)?;
+        }
         let panes: Vec<String> = self.state.spawned.keys().cloned().collect();
         for pane in panes {
             let Some(chat) = self.state.spawned.get(&pane).cloned() else {
@@ -327,7 +339,9 @@ impl Bot {
                 self.notice(GAP_LOST, To::chat(Some(&chat)));
             }
             self.act(&todo, Some(&pane));
+            self.calls(&resp, Some(&pane))?;
         }
+        self.keep_calls();
         Ok(())
     }
 
@@ -459,7 +473,7 @@ impl Bot {
     }
 
     /// Logs a failure, and says it in the chat with what to do about it.
-    fn failed(&mut self, verb: &str, err: &Error, chat: Option<&Chat>) {
+    pub(super) fn failed(&mut self, verb: &str, err: &Error, chat: Option<&Chat>) {
         self.log(&format!("error: {err}"));
         let mut said = format!("Failed to {verb}: {err}");
         if let Some(hint) = err.hint() {
@@ -642,7 +656,7 @@ impl Bot {
 
     /// A message about the batch being handled; one that fails is logged,
     /// so the rest of the batch is still handled.
-    fn notice(&mut self, text: &str, to: To) {
+    pub(super) fn notice(&mut self, text: &str, to: To) {
         if let Err(err) = self.say(text, to) {
             self.log(&format!("error: notice: {err}"));
         }
@@ -791,6 +805,8 @@ impl Bot {
                 spawned: contact.is_some(),
                 ..Origin::default()
             },
+            self.spoken(Delivery::Reaction),
+            false,
         );
         Ok(())
     }
@@ -1198,14 +1214,35 @@ impl Bot {
         Ok(())
     }
 
+    /// True when the answer to what the owner sent from the chat is spoken.
+    fn spoken(&self, kind: Delivery) -> bool {
+        match self.state.speaking {
+            Speaking::On => true,
+            Speaking::Off => false,
+            Speaking::Voice => matches!(kind, Delivery::Voice | Delivery::Call),
+        }
+    }
+
+    /// The mark of a prompt from the chat that reaches the agent as `kind`:
+    /// [`MARK`], and [`SPOKEN`] when its answer is spoken in the chat or the
+    /// call.
+    fn mark(&self, kind: Delivery) -> String {
+        if self.deps.speak.is_some() && (kind == Delivery::Call || self.spoken(kind)) {
+            format!("{MARK} {SPOKEN}")
+        } else {
+            MARK.to_owned()
+        }
+    }
+
     /// Sends a note, a prompt the bot writes for the owner, to `a`, and
     /// waits for its answer; a turn under way keeps its held message and
     /// its chat. True when it reached the agent.
     fn note(&mut self, a: &Agent, kind: Delivery, text: &str, chat: Option<&Chat>) -> Result<bool> {
         let pane = a.pane_id.as_str();
         let turn = self.turn(a);
+        let mark = self.mark(kind);
         let herdr = self.deps.herdr.as_mut();
-        match herdr::prompt(herdr, pane, &format!("{MARK} {text}")) {
+        match herdr::prompt(herdr, pane, &format!("{mark} {text}")) {
             Err(Error::Herdr(out)) => {
                 let said = herdr_failed("send to", &a.name, &out);
                 self.say(&said, To::chat(chat).pane(pane))?;
@@ -1219,7 +1256,7 @@ impl Bot {
                 spawned: chat.is_some(),
                 ..Origin::default()
             };
-            self.expect(pane, &turn, origin);
+            self.expect(pane, &turn, origin, self.spoken(kind), false);
         }
         Ok(true)
     }
@@ -1360,17 +1397,62 @@ impl Bot {
                 self.say("Could not understand the voice message.", To::chat(chat))?;
                 return Ok(None);
             }
-            let typed = spoken(&heard);
-            let echo = if typed == heard {
-                format!("\u{1F3A4} {heard}")
-            } else {
-                format!("\u{1F3A4} {heard} \u{2192} {typed}")
-            };
-            self.say(&echo, To::chat(chat).quiet())?;
-            Ok(Some(typed))
+            self.echo(&heard, id, chat, self.state.transcript).map(Some)
         });
         self.show_typing(chat, false);
         typed
+    }
+
+    /// What the owner said, as typed. What was heard shows first as a quiet
+    /// reply to the voice message `id`, when `shown` or when it became a key
+    /// or a command, with what it became.
+    fn echo(
+        &mut self,
+        heard: &str,
+        id: Option<&str>,
+        chat: Option<&Chat>,
+        shown: bool,
+    ) -> Result<String> {
+        let typed = spoken(heard);
+        if typed == heard && !shown {
+            return Ok(typed);
+        }
+        let parts = cut(heard, transcript_size);
+        let last = parts.len() - 1;
+        for (i, part) in parts.iter().enumerate() {
+            let mut body = format!("{TRANSCRIPT} {part}");
+            let mut html = format!("{TRANSCRIPT} {}", transcript(part));
+            if i == last && typed != heard {
+                let _ = write!(body, " \u{2192} {typed}");
+                let _ = write!(html, " \u{2192} <code>{}</code>", escape(&typed));
+            }
+            self.say_html(&body, &html, To::chat(chat).quiet().reply(id))?;
+        }
+        Ok(typed)
+    }
+
+    /// What the owner said in the call in `chat`, the own chat of the agent
+    /// in pane `contact` or the main chat: handled as a voice message, in
+    /// the main timeline. A failure is said in the chat.
+    pub(super) fn said_in_call(&mut self, heard: &str, chat: Option<&Chat>, contact: Option<&str>) {
+        self.hand_over(|held| held.to.contact() == contact);
+        self.here = Here::Main;
+        let done = self.echo(heard, None, chat, true).and_then(|typed| {
+            let ev = Inbound {
+                id: None,
+                ts: self.now(),
+                reply_to: None,
+                thread: None,
+                fallback: None,
+                kind: "call".into(),
+                what: What::Text(typed.clone()),
+            };
+            self.route(&ev, contact, chat, &typed, None, Delivery::Call)
+        });
+        if let Err(err) = done {
+            self.failed("deliver what you said", &err, chat);
+        }
+        self.here = Here::Turn;
     }
 
     /// What a voice message says.
@@ -1453,6 +1535,26 @@ impl Bot {
                 return Ok(());
             }
         };
+        let kind = if matches!(ev.what, What::Voice(_)) {
+            Delivery::Voice
+        } else {
+            Delivery::Prompt
+        };
+        self.route(ev, contact, chat.as_ref(), &text, files, kind)
+    }
+
+    /// The text or files of the owner's message `ev`, of `kind`, from the
+    /// chat or from the own chat of the agent in pane `contact`: a command,
+    /// else for that agent.
+    fn route(
+        &mut self,
+        ev: &Inbound,
+        contact: Option<&str>,
+        chat: Option<&Chat>,
+        text: &str,
+        files: Option<Unsent>,
+        kind: Delivery,
+    ) -> Result<()> {
         let agents = self.agents()?;
         let mine = contact.and_then(|c| agents.iter().find(|a| a.pane_id == c));
         // A space after `!`, trailing punctuation and capitals are slips
@@ -1468,17 +1570,12 @@ impl Bot {
         }
         if let Some(contact) = contact.filter(|_| mine.is_none()) {
             let name = self.chat_agent_name(contact);
-            self.say(&not_running(name.as_deref()), To::chat(chat.as_ref()))?;
+            self.say(&not_running(name.as_deref()), To::chat(chat))?;
             return Ok(());
         }
-        let kind = if matches!(ev.what, What::Voice(_)) {
-            Delivery::Voice
-        } else {
-            Delivery::Prompt
-        };
         let item = files
             .clone()
-            .unwrap_or_else(|| Unsent::Text(text.clone(), kind));
+            .unwrap_or_else(|| Unsent::Text(text.to_owned(), kind));
         let kept = Kept {
             items: vec![(ev.id.clone(), item)],
             at: self.now(),
@@ -1499,18 +1596,21 @@ impl Bot {
         let quote = if a.status == Status::Blocked || text.starts_with('/') {
             None
         } else {
-            self.reply_quote(ev, &a.pane_id, chat.as_ref())
+            self.reply_quote(ev, &a.pane_id, chat)
         };
-        let events: Vec<(String, String)> =
-            ev.id.iter().map(|id| (id.clone(), text.clone())).collect();
+        let events: Vec<(String, String)> = ev
+            .id
+            .iter()
+            .map(|id| (id.clone(), text.to_owned()))
+            .collect();
         self.deliver(
             a,
             &agents,
             Message {
                 events: &events,
-                text: &text,
+                text,
                 kind,
-                chat: chat.as_ref(),
+                chat,
                 quote: quote.as_deref(),
             },
         )
@@ -2232,6 +2332,8 @@ impl Bot {
                 spawned,
                 ..Origin::default()
             },
+            false,
+            false,
         );
         self.waiting(pane).local = true;
         if saved && let Err(err) = self.save() {
@@ -2313,14 +2415,19 @@ impl Bot {
     /// reached the agent.
     fn deliver(&mut self, a: &Agent, agents: &[Agent], message: Message) -> Result<bool> {
         let Message {
-            events,
             text,
             mut kind,
             chat,
             quote,
+            ..
         } = message;
         let pane = a.pane_id.as_str();
         let turn = self.turn(a);
+        if kind == Delivery::Call && self.not_by_voice(a, &turn) {
+            self.say(NOT_BY_VOICE, To::chat(chat).pane(pane).quiet())?;
+            self.call_say(chat, "Not by voice. Answer in the chat.");
+            return Ok(false);
+        }
         let mut key = text.to_lowercase();
         let mut written = None;
         let screen = self.on_its_screen(a);
@@ -2339,7 +2446,8 @@ impl Bot {
             let pressed = if asked.is_empty() {
                 typed_key(text)
             } else {
-                KEYS.iter().find(|k| **k == key).copied()
+                let named = option_named(asked, text).filter(|_| kind == Delivery::Call);
+                KEYS.iter().find(|k| **k == key).copied().or(named)
             };
             if let Some(pressed) = pressed {
                 key = pressed.to_owned();
@@ -2361,6 +2469,7 @@ impl Bot {
                 return Ok(false);
             }
         }
+        let mark = self.mark(kind);
         let herdr = self.deps.herdr.as_mut();
         let sent = match (kind, written) {
             (Delivery::Key, _) => herdr::send_keys(herdr, pane, &key),
@@ -2369,8 +2478,8 @@ impl Bot {
                 // Tells the agent where the owner reads; a slash command stays bare
                 let marked = match quote {
                     _ if text.starts_with('/') => text.to_owned(),
-                    Some(quote) => format!("{MARK} {text}\n\n{quote}"),
-                    None => format!("{MARK} {text}"),
+                    Some(quote) => format!("{mark} {text}\n\n{quote}"),
+                    None => format!("{mark} {text}"),
                 };
                 herdr::prompt(herdr, pane, &marked)
             }
@@ -2383,6 +2492,24 @@ impl Bot {
             }
             other => other?,
         }
+        self.delivered(a, &turn, message, kind, screen)?;
+        Ok(true)
+    }
+
+    /// What follows `message` that reached `a` as `kind`, while `a` waited
+    /// on `turn`; `screen` when the screen of a slash command was up.
+    fn delivered(
+        &mut self,
+        a: &Agent,
+        turn: &Turn,
+        message: Message,
+        kind: Delivery,
+        screen: bool,
+    ) -> Result<()> {
+        let Message {
+            events, text, chat, ..
+        } = message;
+        let pane = a.pane_id.as_str();
         self.log(&format!("{pane} {kind} {}", text.chars().count()));
         // A key may walk a choice that stays on screen: the next key goes to
         // it as shown, a reaction on its message no longer does
@@ -2413,9 +2540,20 @@ impl Bot {
             spawned: chat.is_some(),
             ..Origin::default()
         };
-        self.expect(pane, &turn, origin);
-        self.mark_read(events.last().map(|(id, _)| id.as_str()), chat)?;
-        Ok(true)
+        let call = message.kind == Delivery::Call;
+        self.expect(pane, turn, origin, self.spoken(message.kind), call);
+        if call {
+            self.call_cue(chat);
+        }
+        self.mark_read(events.last().map(|(id, _)| id.as_str()), chat)
+    }
+
+    /// True when `a` waits on a choice that the owner's voice in a call must
+    /// not answer: any but a question of the agent, such as a permission
+    /// prompt or the screen of a slash command.
+    fn not_by_voice(&self, a: &Agent, turn: &Turn) -> bool {
+        let question = turn.question.as_ref().is_some_and(|q| !q.list.is_empty());
+        self.on_its_screen(a) || (a.status == Status::Blocked && !question)
     }
 
     /// The key `text` names on the screen of a slash command in the pane of
@@ -2448,6 +2586,23 @@ impl Bot {
     }
 }
 
+/// The key of the option of the one question `asked` that `text` names by
+/// its label, capitals and a closing punctuation mark aside.
+fn option_named(asked: &[herdr::Question], text: &str) -> Option<&'static str> {
+    let [q] = asked else {
+        return None;
+    };
+    let said = text
+        .trim()
+        .trim_end_matches(|c: char| c.is_ascii_punctuation())
+        .to_lowercase();
+    let i = q
+        .options
+        .iter()
+        .position(|o| o.label.trim().to_lowercase() == said)?;
+    KEYS[..9].get(i).copied().filter(|_| !q.multi_select)
+}
+
 /// The agent a prompt from the machine is for: the one its `cwd` names,
 /// a trailing `/` aside, else the one its `agent` names; else how many
 /// match.
@@ -2475,6 +2630,11 @@ fn working_in<'a>(agents: &'a [Agent], dir: &str) -> std::result::Result<&'a Age
 /// True for a failure that may pass: no answer, or a 5xx answer.
 pub(super) fn transient(err: &Error) -> bool {
     matches!(err, Error::Transport(_) | Error::Http { status: 500.., .. })
+}
+
+/// Bytes of a part of a transcript as body and HTML.
+fn transcript_size(text: &str) -> usize {
+    text.len() + transcript(text).len()
 }
 
 /// A text as words to look for: without control characters, direction

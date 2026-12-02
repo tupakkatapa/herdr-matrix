@@ -15,7 +15,7 @@ use crate::files;
 use crate::herdr::{self, Agent, Status, Turn};
 use crate::matrix::Inbound;
 use crate::render::render;
-use crate::state::{Away, Chat, Origin};
+use crate::state::{Away, Chat, Origin, Speaking};
 
 /// Folders `!new` lists at most
 const FOLDERS_SHOWN: usize = 20;
@@ -104,6 +104,8 @@ impl Bot {
                     to,
                 )?;
             }
+            Cmd::Speak => self.set_speaking(rest, to)?,
+            Cmd::Transcript => self.set_transcript(rest, to)?,
             Cmd::Help => self.help(place, mine, to)?,
         }
         Ok(())
@@ -115,6 +117,78 @@ impl Bot {
         self.save()?;
         self.nick();
         self.say(said, to)?;
+        Ok(())
+    }
+
+    /// Sets which answers are spoken; anything but `on`, `off` or `voice`
+    /// says which are.
+    fn set_speaking(&mut self, rest: &str, to: To) -> Result<()> {
+        if self.deps.speak.is_none() {
+            self.say("Spoken answers are not set up: set speak.enable.", to)?;
+            return Ok(());
+        }
+        let (speaking, said) = match rest.to_lowercase().as_str() {
+            "on" => (
+                Speaking::On,
+                "Spoken answers are on: the answer to each message you send is spoken too.",
+            ),
+            "off" => (
+                Speaking::Off,
+                "Spoken answers are off: no answer is spoken.",
+            ),
+            "voice" => (
+                Speaking::Voice,
+                "Spoken answers are on for voice messages: the answer to a voice message is spoken too.",
+            ),
+            _ => {
+                let now = match self.state.speaking {
+                    Speaking::On => "on",
+                    Speaking::Off => "off",
+                    Speaking::Voice => "on for voice messages",
+                };
+                let said = format!(
+                    "Spoken answers are {now}. !speak on speaks the answer to each message, \
+                     !speak voice only to a voice message, !speak off none."
+                );
+                self.say(&said, to.quiet())?;
+                return Ok(());
+            }
+        };
+        self.state.speaking = speaking;
+        self.save()?;
+        self.say(said, to.quiet())?;
+        Ok(())
+    }
+
+    /// Shows the text of each voice message, or only of one that became a
+    /// key or a command; anything but `on` or `off` says which.
+    fn set_transcript(&mut self, rest: &str, to: To) -> Result<()> {
+        if self.deps.transcribe.is_none() {
+            self.say("Voice messages are not set up: set transcribe.model.", to)?;
+            return Ok(());
+        }
+        let (transcript, said) = match rest.to_lowercase().as_str() {
+            "on" => (
+                true,
+                "Transcripts are on: the text of each voice message shows as a reply to it.",
+            ),
+            "off" => (
+                false,
+                "Transcripts are off: the text of a voice message shows only when it became a key or a command.",
+            ),
+            _ => {
+                let now = if self.state.transcript { "on" } else { "off" };
+                let said = format!(
+                    "Transcripts are {now}. !transcript on shows the text of each voice message, \
+                     !transcript off only of one that became a key or a command."
+                );
+                self.say(&said, to.quiet())?;
+                return Ok(());
+            }
+        };
+        self.state.transcript = transcript;
+        self.save()?;
+        self.say(said, to.quiet())?;
         Ok(())
     }
 
@@ -337,6 +411,8 @@ impl Bot {
                 started: true,
                 ..Origin::default()
             },
+            false,
+            false,
         );
         let home = std::env::var("HOME").unwrap_or_default();
         let said = format!(

@@ -34,6 +34,9 @@ pub trait Source: Read + Seek {}
 impl<T: Read + Seek> Source for T {}
 
 pub trait Matrix {
+    /// A request to `path` under `/_matrix/client/v3`, or under the root
+    /// of the homeserver when it starts with `/_matrix/`.
+    ///
     /// # Errors
     /// When the request fails.
     fn call(
@@ -182,6 +185,34 @@ fn json(mut response: Response<Body>) -> Result<Value> {
     Ok(serde_json::from_reader(response.body_mut().as_reader())?)
 }
 
+/// POSTs `body` to a service off the homeserver, without the token; its
+/// answer.
+///
+/// # Errors
+/// When the service cannot be reached, or answers with an error status or
+/// no JSON.
+pub fn post_json(url: &str, body: &Value) -> Result<Value> {
+    let request = Request::builder()
+        .method("POST")
+        .uri(url)
+        .header("Content-Type", "application/json")
+        .body(body.to_string())
+        .map_err(|err| Error::Setting(err.to_string()))?;
+    let agent = agent();
+    let request = agent
+        .configure_request(request)
+        .timeout_global(Some(DEFAULT_TIMEOUT))
+        .build();
+    match checked(agent.run(request)) {
+        Ok(response) => json(response),
+        Err(Error::Http { status, code, .. }) => {
+            Err(Error::Tool(format!("{url} answered {status} {code}")))
+        }
+        Err(Error::Transport(why)) => Err(Error::Tool(format!("cannot reach {url}: {why}"))),
+        Err(err) => Err(err),
+    }
+}
+
 impl Matrix for Http {
     fn call(
         &mut self,
@@ -191,7 +222,10 @@ impl Matrix for Http {
         query: &[(&str, &str)],
         timeout: Duration,
     ) -> Result<Value> {
-        let mut url = format!("{}/client/v3{path}", self.root);
+        let mut url = match path.strip_prefix("/_matrix") {
+            Some(rest) => format!("{}{rest}", self.root),
+            None => format!("{}/client/v3{path}", self.root),
+        };
         if !query.is_empty() {
             url.push('?');
             url.push_str(&urlencode(query));
@@ -568,6 +602,63 @@ pub(crate) fn unquoted(body: &str, relates: Option<&Value>) -> String {
     lines[start..].join("\n").trim().to_owned()
 }
 
+/// The type of the state event that holds a device's membership of a call
+/// (MSC3401)
+pub const CALL_MEMBER: &str = "org.matrix.msc3401.call.member";
+/// How long a call membership lasts that names no `expires`, as in
+/// matrix-js-sdk
+pub const CALL_EXPIRES: Duration = Duration::from_hours(4);
+
+/// The membership of a user's device in a call.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CallMember {
+    pub sender: String,
+    pub state_key: String,
+    /// What it holds; none once the device left
+    pub content: Option<Value>,
+    /// When it ends, in seconds since the epoch: `expires` after
+    /// `created_ts`, else after the event
+    pub ends: f64,
+}
+
+impl CallMember {
+    /// A call membership; none for another event, and for one whose
+    /// content lacks what matrix-js-sdk requires.
+    #[must_use]
+    pub fn parse(ev: &Value) -> Option<Self> {
+        if ev.get("type").and_then(Value::as_str) != Some(CALL_MEMBER) {
+            return None;
+        }
+        let fields = ev.get("content")?.as_object()?;
+        let content = if fields.is_empty() {
+            None
+        } else {
+            for name in ["application", "call_id", "device_id"] {
+                fields.get(name)?.as_str()?;
+            }
+            fields.get("focus_active")?.get("type")?.as_str()?;
+            Some(Value::Object(fields.clone()))
+        };
+        let ms = |name: &str| fields.get(name).and_then(Value::as_f64);
+        let created = ms("created_ts")
+            .or_else(|| ev.get("origin_server_ts").and_then(Value::as_f64))
+            .unwrap_or(0.0);
+        let expires = ms("expires").unwrap_or(CALL_EXPIRES.as_secs_f64() * 1000.0);
+        Some(Self {
+            sender: ev.get("sender")?.as_str()?.to_owned(),
+            state_key: ev.get("state_key")?.as_str()?.to_owned(),
+            content,
+            ends: (created + expires) / 1000.0,
+        })
+    }
+
+    /// True while the device is in the call at `now`.
+    #[must_use]
+    pub fn active(&self, now: f64) -> bool {
+        self.content.is_some() && now < self.ends
+    }
+}
+
 /// The answer to a sync.
 pub struct Sync {
     pub next_batch: String,
@@ -665,6 +756,19 @@ impl Sync {
             .into_iter()
             .flatten()
             .filter_map(|ev| Inbound::parse(ev, owner))
+            .collect()
+    }
+
+    /// The call memberships in a joined room, the room's state before its
+    /// timeline.
+    #[must_use]
+    pub fn call_members(&self, room: &str) -> Vec<CallMember> {
+        let joined = self.rooms.get("join").and_then(|j| j.get(room));
+        ["state", "timeline"]
+            .iter()
+            .filter_map(|part| joined?.get(part)?.get("events")?.as_array())
+            .flatten()
+            .filter_map(CallMember::parse)
             .collect()
     }
 }
@@ -978,6 +1082,75 @@ pub trait Api: Matrix {
         }
     }
 
+    /// Puts the call membership `key` of a room. With `delay`, it is a
+    /// delayed event (MSC4140), whose `delay_id` the answer holds.
+    ///
+    /// # Errors
+    /// When the request fails.
+    fn call_member(
+        &mut self,
+        room: &str,
+        by: As,
+        key: &str,
+        content: &Value,
+        delay: Option<Duration>,
+    ) -> Result<Value> {
+        let delay = delay.map(|d| d.as_millis().to_string());
+        let mut query = by.query();
+        if let Some(ms) = &delay {
+            query.push(("org.matrix.msc4140.delay", ms));
+        }
+        self.call(
+            "PUT",
+            &format!("/rooms/{}/state/{CALL_MEMBER}/{}", quote(room), quote(key)),
+            Some(content),
+            &query,
+            DEFAULT_TIMEOUT,
+        )
+    }
+
+    /// `restart`, `cancel` or `send` the delayed event `id`, as matrix-js-sdk
+    /// does: the action in the path, else in the body.
+    ///
+    /// # Errors
+    /// When the request fails.
+    fn delayed(&mut self, id: &str, by: As, action: &str) -> Result<()> {
+        let path = format!("{DELAYED_EVENTS}/{}", quote(id));
+        let query = by.query();
+        let first = self.call(
+            "POST",
+            &format!("{path}/{action}"),
+            Some(&json!({})),
+            &query,
+            DEFAULT_TIMEOUT,
+        );
+        match first {
+            Err(err) if unrecognized(&err) => {
+                let body = json!({"action": action});
+                self.call("POST", &path, Some(&body), &query, DEFAULT_TIMEOUT)?;
+            }
+            done => {
+                done?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A token of `user` for a service off the homeserver to check, as
+    /// `OpenID` has it.
+    ///
+    /// # Errors
+    /// When the request fails.
+    fn openid(&mut self, user: &str, by: As) -> Result<Value> {
+        self.call(
+            "POST",
+            &format!("/user/{}/openid/request_token", quote(user)),
+            Some(&json!({})),
+            &by.query(),
+            DEFAULT_TIMEOUT,
+        )
+    }
+
     /// New events since `since`, waiting up to `wait` for some; the first
     /// sync skips history.
     ///
@@ -999,6 +1172,16 @@ pub trait Api: Matrix {
 }
 
 impl<T: Matrix + ?Sized> Api for T {}
+
+/// Where the delayed events of MSC4140 are restarted, cancelled and sent
+const DELAYED_EVENTS: &str = "/_matrix/client/unstable/org.matrix.msc4140/delayed_events";
+
+/// True for a request the homeserver does not know.
+#[must_use]
+pub fn unrecognized(err: &Error) -> bool {
+    matches!(err, Error::Http { status: 404, .. })
+        || matches!(err, Error::Http { code, .. } if code == "M_UNRECOGNIZED")
+}
 
 #[cfg(test)]
 mod tests {
@@ -1552,6 +1735,133 @@ mod tests {
                 "{kind}"
             );
         }
+    }
+
+    fn call_member(content: &Value) -> Value {
+        json!({"type": CALL_MEMBER, "sender": "@o:e.org", "origin_server_ts": 1_000_000,
+            "state_key": "_@o:e.org_PHONE_m.call", "content": content})
+    }
+
+    /// The content of a membership as Element Call sends it.
+    fn joined() -> Value {
+        json!({"application": "m.call", "call_id": "", "scope": "m.room", "device_id": "PHONE",
+            "focus_active": {"type": "livekit", "focus_selection": "oldest_membership"},
+            "foci_preferred": [{"type": "livekit",
+                "livekit_service_url": "https://rtc.e.org/jwt", "livekit_alias": "!r:e.org"}],
+            "expires": 14_400_000, "m.call.intent": "audio"})
+    }
+
+    #[test]
+    fn call_member_holds_its_content_until_it_ends() {
+        let member = CallMember::parse(&call_member(&joined())).expect("a membership");
+        assert_eq!(member.sender, "@o:e.org");
+        assert_eq!(member.state_key, "_@o:e.org_PHONE_m.call");
+        assert_eq!(member.content, Some(joined()));
+        assert!((member.ends - 15_400.0).abs() < f64::EPSILON);
+        assert!(member.active(15_399.0));
+        assert!(!member.active(15_400.0));
+        let mut renewed = joined();
+        renewed["created_ts"] = json!(2_000_000);
+        renewed["expires"] = json!(60_000);
+        let member = CallMember::parse(&call_member(&renewed)).expect("a membership");
+        assert!((member.ends - 2060.0).abs() < f64::EPSILON);
+        let mut bare = joined();
+        bare.as_object_mut().expect("an object").remove("expires");
+        let member = CallMember::parse(&call_member(&bare)).expect("a membership");
+        assert!((member.ends - (1000.0 + 4.0 * 3600.0)).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn empty_call_member_has_left() {
+        let member = CallMember::parse(&call_member(&json!({}))).expect("a membership");
+        assert_eq!(member.content, None);
+        assert!(!member.active(0.0));
+    }
+
+    #[test]
+    fn call_member_without_what_matrix_js_sdk_requires_is_none() {
+        for name in ["application", "call_id", "device_id", "focus_active"] {
+            let mut content = joined();
+            content.as_object_mut().expect("an object").remove(name);
+            assert_eq!(CallMember::parse(&call_member(&content)), None, "{name}");
+        }
+        let mut odd = joined();
+        odd["focus_active"] = json!({"focus_selection": "x"});
+        assert_eq!(CallMember::parse(&call_member(&odd)), None);
+        let mut other = call_member(&joined());
+        other["type"] = json!("m.room.member");
+        assert_eq!(CallMember::parse(&other), None);
+        let mut keyless = call_member(&joined());
+        keyless
+            .as_object_mut()
+            .expect("an object")
+            .remove("state_key");
+        assert_eq!(CallMember::parse(&keyless), None);
+    }
+
+    #[test]
+    fn call_members_of_a_room_come_state_first() {
+        let left = call_member(&json!({}));
+        let sync = Sync::parse(json!({"next_batch": "n", "rooms": {"join": {"!r:e.org": {
+            "state": {"events": [call_member(&joined())]},
+            "timeline": {"events": [left, {"type": "m.room.message", "content": {}}]}}}}}))
+        .expect("a sync");
+        let members = sync.call_members("!r:e.org");
+        assert_eq!(
+            members
+                .iter()
+                .map(|m| m.content.is_some())
+                .collect::<Vec<_>>(),
+            [true, false]
+        );
+        assert!(sync.call_members("!x:e.org").is_empty());
+    }
+
+    #[test]
+    fn delayed_event_action_falls_back_to_the_body() {
+        struct Old(Vec<(String, Option<Value>)>);
+        impl Matrix for Old {
+            fn call(
+                &mut self,
+                _: &str,
+                path: &str,
+                body: Option<&Value>,
+                _: &[(&str, &str)],
+                _: Duration,
+            ) -> Result<Value> {
+                self.0.push((path.to_owned(), body.cloned()));
+                if path.ends_with("/restart") {
+                    return Err(Error::Http {
+                        status: 400,
+                        code: "M_UNRECOGNIZED".into(),
+                        body: Vec::new(),
+                    });
+                }
+                Ok(json!({}))
+            }
+            fn upload(&mut self, _: &mut dyn Source, _: u64, _: &str) -> Result<String> {
+                Ok(String::new())
+            }
+            fn download(&mut self, _: &str, _: &mut dyn io::Write) -> Result<()> {
+                Ok(())
+            }
+            fn upload_limit(&mut self) -> Result<Option<u64>> {
+                Ok(None)
+            }
+            fn next_txn(&mut self) -> String {
+                String::new()
+            }
+        }
+        let mut old = Old(Vec::new());
+        old.delayed("d/1", As::Bot, "restart").expect("restarted");
+        let path = "/_matrix/client/unstable/org.matrix.msc4140/delayed_events/d%2F1";
+        assert_eq!(
+            old.0,
+            [
+                (format!("{path}/restart"), Some(json!({}))),
+                (path.to_owned(), Some(json!({"action": "restart"}))),
+            ]
+        );
     }
 
     #[test]

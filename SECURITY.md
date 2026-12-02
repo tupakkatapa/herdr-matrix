@@ -3,6 +3,7 @@
 Who can command the bot, what the agents can reach, and what is not enforced. [REFERENCE.md](REFERENCE.md) holds the other rules of the bot.
 
 - [Who can command the bot](#who-can-command-the-bot)
+- [Calls](#calls)
 - [Chats for the agents](#chats-for-the-agents)
 - [Confined agents](#confined-agents), [What is not enforced](#what-is-not-enforced)
 
@@ -11,6 +12,21 @@ Who can command the bot, what the agents can reach, and what is not enforced. [R
 - The owner's Matrix login is the only guard: whoever holds it has a shell as the bot's user, and so does whoever holds the appservice token. The agents run as that user and can read the token.
 - The bot uses only rooms of the owner and itself, joined by invite. When anyone else joins the main chat or is invited, it leaves and makes a new one; for an own chat, see [Own chats](REFERENCE.md#own-chats). The bot works only in rooms without encryption: it does not read encrypted rooms or files.
 - herdr takes prompts as command-line arguments: on a host whose `/proc` lacks `hidepid`, other local users can read them.
+
+## Calls
+
+With `call.enable`, the bot joins calls ([Calls](REFERENCE.md#calls)).
+
+- The bot joins only a call that the owner's membership started, in the main chat or an own chat. It ignores the memberships of everyone else.
+- The bot never starts or rings a call.
+- The bot sends an OpenID token of its user only to `call.serviceUrl`. The owner's call names the service; a call that names another URL is refused. Without `call.serviceUrl`, the bot joins no call.
+- The helper gets the token of the media server on its stdin. It gets no Matrix token: its environment holds only `PATH`, `HOME` and `LANG`. It runs as the bot's user, so it can read what that user reads, also the token file.
+- The media of a call is not end-to-end encrypted: it is encrypted to the media server (DTLS-SRTP) and plain on that server, as the messages of the chat are plain on the homeserver.
+- The helper receives only the audio of a participant whose identity starts with the owner's user id and `:`. The authorization service sets that identity from the OpenID token of the user. The helper does not subscribe to the audio of anyone else.
+- What the owner says in a call has the standing of a typed prompt. The chat shows each utterance as a notice before the bot acts on it. An utterance gives no consent for an irreversible step.
+- What the owner says in a call never answers a permission prompt or another choice on the screen: only a tap or a typed answer in the chat does. A voice message "yes" does answer one, as a typed "yes" would. A call differs because its microphone is open all the time, and speech near the owner can be heard as "yes". A spoken number or option label answers only a question of the agent.
+- The bot never approves anything by itself.
+- The audio of a call is in a private directory of the bot's user (mode `0700`). The bot removes each file after use, and the directory when the call ends.
 
 ## Chats for the agents
 

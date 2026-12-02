@@ -242,6 +242,9 @@ pub struct MatrixState {
     pub answered: HashMap<String, Value>,
     /// Who made a room the bot made, or the user of an agent's own chat
     pub made: HashMap<String, String>,
+    /// True for a homeserver without delayed events, which sends a delayed
+    /// event at once
+    pub no_delays: bool,
 }
 
 impl MatrixState {
@@ -343,6 +346,29 @@ impl MatrixState {
             self.answered.insert(path.into(), json!({}));
         }
         Ok(json!({}))
+    }
+
+    /// The answer to a request for a token of a user, or to a delayed event;
+    /// none for another request.
+    fn rtc(&self, path: &str, user: Option<&str>) -> Option<Value> {
+        if path.ends_with("/openid/request_token") {
+            return Some(
+                json!({"access_token": format!("oid-{}", user.unwrap_or(BOT)),
+                "token_type": "Bearer", "matrix_server_name": "example.org", "expires_in": 3600}),
+            );
+        }
+        let delayed = self
+            .calls
+            .last()
+            .is_some_and(|c| c.3.iter().any(|(k, _)| k == "org.matrix.msc4140.delay"));
+        if !delayed {
+            return None;
+        }
+        Some(if self.no_delays {
+            json!({"event_id": "$state"})
+        } else {
+            json!({"delay_id": format!("d{}", self.calls.len())})
+        })
     }
 
     /// The answer to `/messages`: the next page the test queued, else an
@@ -489,6 +515,9 @@ impl Matrix for FakeMatrix {
             .push((method.into(), path.into(), body.cloned(), query));
         if let Some(err) = s.refused(path) {
             return Err(err);
+        }
+        if let Some(answer) = s.rtc(path, user.as_deref()) {
+            return Ok(answer);
         }
         if path == "/createRoom" {
             s.rooms += 1;
@@ -765,6 +794,7 @@ impl T {
                     heard.borrow_mut().push(std::fs::read(path)?);
                     Ok(transcript.borrow().clone())
                 })),
+                speak: None,
                 log: Box::new(move |line| lines.borrow_mut().push(line.to_owned())),
                 files: self.dir.path().join("files"),
                 workspace: self.dir.path().join("ws"),
@@ -776,6 +806,7 @@ impl T {
                 uploads: Some(self.uploads()),
                 reactions: Some(self.reactions()),
                 agents: Vec::new(),
+                calls: None,
             },
         )
     }

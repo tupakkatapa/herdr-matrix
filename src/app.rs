@@ -7,13 +7,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::bot::{AgentSettings, Bot, Deps, Transcribe};
+use crate::bot::{AgentSettings, Bot, Deps, Speak, Transcribe};
+use crate::call::{self, Calls};
 use crate::commands::emoji;
 use crate::inbox::{self, Prompt, Reaction, Upload};
-use crate::matrix::Http;
+use crate::matrix::{Http, post_json};
 use crate::state::Store;
 use crate::voice::{self, Bins, whisper};
-use crate::{Error, Result};
+use crate::{Error, Result, files};
 
 /// The shortest time between two ticks
 pub const MIN_TICK: Duration = Duration::from_millis(500);
@@ -38,9 +39,20 @@ pub struct Settings {
     pub vocabulary: Option<PathBuf>,
     /// The GPU that whisper.cpp uses, by its number
     pub gpu: Option<u32>,
+    /// The Silero VAD model with which whisper.cpp hears only speech
+    pub vad: Option<PathBuf>,
+    /// Mark the words that whisper.cpp is unsure of
+    pub mark_unsure: bool,
+    /// The unix socket of the audio.cpp server that speaks
+    pub speak_socket: Option<PathBuf>,
     pub agents: Vec<AgentSettings>,
     /// Where `!new` looks for folders
     pub workspace: PathBuf,
+    /// The program that carries the audio of a call; none leaves calls
+    /// alone
+    pub call_helper: Option<PathBuf>,
+    /// The authorization service of the media server that a call may name
+    pub call_service: Option<String>,
 }
 
 impl fmt::Debug for Settings {
@@ -58,8 +70,13 @@ impl fmt::Debug for Settings {
             .field("whisper", &self.whisper)
             .field("vocabulary", &self.vocabulary)
             .field("gpu", &self.gpu)
+            .field("vad", &self.vad)
+            .field("mark_unsure", &self.mark_unsure)
+            .field("speak_socket", &self.speak_socket)
             .field("agents", &self.agents)
             .field("workspace", &self.workspace)
+            .field("call_helper", &self.call_helper)
+            .field("call_service", &self.call_service)
             .finish()
     }
 }
@@ -139,15 +156,14 @@ pub fn settings(env: &dyn Fn(&str) -> Option<String>) -> Result<Settings> {
         )));
     }
     let state = PathBuf::from(need("HERDR_MATRIX_STATE")?);
-    let spawn_prefix = match env("HERDR_MATRIX_SPAWN_PREFIX").as_deref() {
-        None | Some("true") => true,
-        Some("false") => false,
-        Some(other) => {
-            return Err(Error::Setting(format!(
-                "HERDR_MATRIX_SPAWN_PREFIX {other} is not true or false"
-            )));
-        }
+    let flag = |name: &str| match env(name).as_deref() {
+        None | Some("true") => Ok(true),
+        Some("false") => Ok(false),
+        Some(other) => Err(Error::Setting(format!(
+            "{name} {other} is not true or false"
+        ))),
     };
+    let spawn_prefix = flag("HERDR_MATRIX_SPAWN_PREFIX")?;
     let gpu = match env("HERDR_MATRIX_WHISPER_GPU").filter(|gpu| !gpu.is_empty()) {
         None => None,
         Some(gpu) => Some(gpu.parse().map_err(|_| {
@@ -161,6 +177,12 @@ pub fn settings(env: &dyn Fn(&str) -> Option<String>) -> Result<Settings> {
             .and_then(|data| serde_json::from_slice(&data).map_err(|err| err.to_string()))
             .map_err(|err| Error::Setting(format!("HERDR_MATRIX_AGENTS {path}: {err}")))?,
     };
+    let call_service = env("HERDR_MATRIX_CALL_SERVICE").filter(|url| !url.is_empty());
+    if let Some(url) = call_service.as_deref().filter(|url| !safe_url(url)) {
+        return Err(Error::Setting(format!(
+            "HERDR_MATRIX_CALL_SERVICE {url} is not https://, and not on this host"
+        )));
+    }
     let token = match env("HERDR_MATRIX_TOKEN") {
         None if env("CREDENTIALS_DIRECTORY").is_some() => credential(env, "token")?,
         _ => need("HERDR_MATRIX_TOKEN")?,
@@ -185,6 +207,13 @@ pub fn settings(env: &dyn Fn(&str) -> Option<String>) -> Result<Settings> {
             .filter(|path| !path.is_empty())
             .map(PathBuf::from),
         gpu,
+        vad: env("HERDR_MATRIX_WHISPER_VAD")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from),
+        mark_unsure: flag("HERDR_MATRIX_WHISPER_MARK_UNSURE")?,
+        speak_socket: env("HERDR_MATRIX_SPEAK_SOCKET")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from),
         agents,
         workspace: env("HERDR_MATRIX_WORKSPACE")
             .filter(|dir| !dir.is_empty())
@@ -192,12 +221,17 @@ pub fn settings(env: &dyn Fn(&str) -> Option<String>) -> Result<Settings> {
                 || Path::new(&env("HOME").unwrap_or_default()).join("Workspace"),
                 PathBuf::from,
             ),
+        call_helper: env("HERDR_MATRIX_CALL_HELPER")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from),
+        call_service,
     })
 }
 
 /// The bot as the service's environment sets it up. The
-/// `herdr-matrix-models` service fetches the whisper model; until it is
-/// there, voice messages are refused.
+/// `herdr-matrix-models` service fetches the whisper model, and until it is
+/// there, voice messages are refused; until the voice server listens, no
+/// answer is spoken.
 ///
 /// # Errors
 /// When a setting is missing or malformed, or the state cannot be read.
@@ -222,6 +256,8 @@ pub fn from_env(env: &dyn Fn(&str) -> Option<String>) -> Result<Bot> {
             let model = model.clone();
             let bins = Bins {
                 gpu: s.gpu,
+                vad: s.vad.clone(),
+                mark_unsure: s.mark_unsure,
                 ..Bins::default()
             };
             move |path: &Path, hint: &str| whisper(&bins, path, &model, &language, hint)
@@ -229,9 +265,20 @@ pub fn from_env(env: &dyn Fn(&str) -> Option<String>) -> Result<Bot> {
         deps.transcribe = Some(transcriber(
             model,
             s.vocabulary,
+            s.vad,
             |line| eprintln!("{line}"),
             hear,
         ));
+    }
+    if let Some(socket) = s.speak_socket {
+        deps.speak = Some(speaker(socket, deps.files.join("speech")));
+    }
+    if let Some(helper) = s.call_helper {
+        deps.calls = Some(Calls {
+            service: s.call_service,
+            post: Box::new(post_json),
+            start: Box::new(move |first| call::spawn(&helper, first)),
+        });
     }
     let store = Store::new(s.state_path);
     let state = store.load(&*deps.log)?;
@@ -245,14 +292,16 @@ pub fn from_env(env: &dyn Fn(&str) -> Option<String>) -> Result<Bot> {
 
 /// Hears a voice message with `hear` and the words of `vocabulary`, read
 /// at each message; a vocabulary that cannot be read is logged once and
-/// left out.
+/// left out. A `vad` model that is not there yet is logged once; `hear`
+/// hears without it.
 fn transcriber(
     model: String,
     vocabulary: Option<PathBuf>,
+    vad: Option<PathBuf>,
     log: impl Fn(&str) + 'static,
     hear: impl Fn(&Path, &str) -> Result<String> + 'static,
 ) -> Transcribe {
-    let logged: RefCell<Option<String>> = RefCell::new(None);
+    let logged: RefCell<[Option<String>; 2]> = RefCell::default();
     Box::new(move |path| {
         if !Path::new(&model).exists() {
             return Err(Error::Refused(
@@ -275,13 +324,32 @@ fn transcriber(
                 }
             },
         };
-        if note != *logged.borrow() {
-            if let Some(line) = &note {
-                log(line);
+        let missing = vad
+            .as_ref()
+            .filter(|vad| !vad.exists())
+            .map(|vad| format!("vad: {}: missing; voice is heard without it", vad.display()));
+        for (logged, note) in logged.borrow_mut().iter_mut().zip([note, missing]) {
+            if note != *logged {
+                if let Some(line) = &note {
+                    log(line);
+                }
+                *logged = note;
             }
-            logged.replace(note);
         }
         hear(path, &hint)
+    })
+}
+
+/// Speaks by the voice server on `socket`, by way of files at `out`, in
+/// the private directory of the files from the chat.
+fn speaker(socket: PathBuf, out: PathBuf) -> Speak {
+    let bins = Bins {
+        timeout: voice::SPEAK_TIMEOUT,
+        ..Bins::default()
+    };
+    Box::new(move |text, audio| {
+        files::private_dir(out.parent().unwrap_or(&out))?;
+        voice::speak(&bins, &socket, text, &out, audio)
     })
 }
 
@@ -514,8 +582,44 @@ mod tests {
             ("@kari:example.org", "Claude")
         );
         assert_eq!((s.whisper, s.spawn_avatar, s.avatar), (None, None, None));
+        assert_eq!((s.vad, s.mark_unsure), (None, true));
         let bot = from_env(&|k| env.get(k).cloned()).expect("bot");
         assert!(bot.deps().transcribe.is_none() && bot.deps().spawn_avatar.is_none());
+        assert!(s.speak_socket.is_none() && bot.deps().speak.is_none());
+        assert!(bot.deps().calls.is_none());
+    }
+
+    #[test]
+    fn calls_need_the_helper_and_a_safe_service() {
+        let dir = TempDir::new();
+        let env = env(
+            dir.path(),
+            &[
+                ("HERDR_MATRIX_CALL_HELPER", "/bin/helper".into()),
+                ("HERDR_MATRIX_CALL_SERVICE", "https://rtc.e.org/jwt".into()),
+            ],
+        );
+        let bot = from_env(&|k| env.get(k).cloned()).expect("bot");
+        let calls = bot.deps().calls.as_ref().expect("calls on");
+        assert_eq!(calls.service.as_deref(), Some("https://rtc.e.org/jwt"));
+        let env = self::env(
+            dir.path(),
+            &[("HERDR_MATRIX_CALL_SERVICE", "https://rtc.e.org/jwt".into())],
+        );
+        let bot = from_env(&|k| env.get(k).cloned()).expect("bot");
+        assert!(bot.deps().calls.is_none());
+        let env = self::env(
+            dir.path(),
+            &[
+                ("HERDR_MATRIX_CALL_HELPER", "/bin/helper".into()),
+                ("HERDR_MATRIX_CALL_SERVICE", "http://rtc.e.org/jwt".into()),
+            ],
+        );
+        let err = settings(&|k| env.get(k).cloned()).expect_err("plain http");
+        assert_eq!(
+            err.to_string(),
+            "HERDR_MATRIX_CALL_SERVICE http://rtc.e.org/jwt is not https://, and not on this host"
+        );
     }
 
     #[test]
@@ -540,6 +644,26 @@ mod tests {
         let hear = bot.deps().transcribe.as_ref().expect("a transcriber");
         let err = hear(&dir.path().join("a.ogg")).expect_err("no model yet");
         assert!(err.to_string().contains("still downloading"), "{err}");
+    }
+
+    #[test]
+    fn missing_voice_server_is_said_to_be_not_ready() {
+        let dir = TempDir::new();
+        let socket = dir.path().join("speak.sock");
+        let env = env(
+            dir.path(),
+            &[("HERDR_MATRIX_SPEAK_SOCKET", socket.display().to_string())],
+        );
+        let s = settings(&|k| env.get(k).cloned()).expect("settings");
+        assert_eq!(s.speak_socket.as_deref(), Some(socket.as_path()));
+        let bot = from_env(&|k| env.get(k).cloned()).expect("bot");
+        let speak = bot.deps().speak.as_ref().expect("a speaker");
+        let err = speak("Hello.", voice::Audio::Ogg).expect_err("no server yet");
+        assert!(matches!(err, Error::Refused(_)), "{err}");
+        assert!(err.to_string().contains("not ready"), "{err}");
+        let env = self::env(dir.path(), &[("HERDR_MATRIX_SPEAK_SOCKET", String::new())]);
+        let bot = from_env(&|k| env.get(k).cloned()).expect("bot");
+        assert!(bot.deps().speak.is_none());
     }
 
     #[test]
@@ -594,6 +718,7 @@ mod tests {
         let hear = transcriber(
             s.whisper.expect("a model").0,
             s.vocabulary,
+            None,
             log,
             |_, hint| Ok(hint.to_owned()),
         );
@@ -623,6 +748,67 @@ mod tests {
         );
         let s = settings(&|k| env.get(k).cloned()).expect("settings");
         assert_eq!(s.vocabulary, None);
+    }
+
+    #[test]
+    fn missing_vad_model_is_logged_once() {
+        let dir = TempDir::new();
+        let model = dir.path().join("ggml.bin");
+        fs::write(&model, "").expect("write");
+        let vad = dir.path().join("silero.bin");
+        let env = env(
+            dir.path(),
+            &[
+                ("HERDR_MATRIX_WHISPER_MODEL", model.display().to_string()),
+                ("HERDR_MATRIX_WHISPER_VAD", vad.display().to_string()),
+            ],
+        );
+        let s = settings(&|k| env.get(k).cloned()).expect("settings");
+        assert_eq!(s.vad.as_deref(), Some(vad.as_path()));
+        let lines = Rc::new(RefCell::new(Vec::new()));
+        let log = {
+            let lines = Rc::clone(&lines);
+            move |line: &str| lines.borrow_mut().push(line.to_owned())
+        };
+        let hear = transcriber(s.whisper.expect("a model").0, None, s.vad, log, |_, _| {
+            Ok("heard".to_owned())
+        });
+        let audio = dir.path().join("a.ogg");
+        assert_eq!(hear(&audio).expect("heard"), "heard");
+        assert_eq!(hear(&audio).expect("heard"), "heard");
+        fs::write(&vad, "").expect("write");
+        hear(&audio).expect("heard");
+        fs::remove_file(&vad).expect("rm");
+        hear(&audio).expect("heard");
+        let missing = format!("vad: {}: missing; voice is heard without it", vad.display());
+        assert_eq!(*lines.borrow(), [missing.clone(), missing]);
+        let env = self::env(dir.path(), &[("HERDR_MATRIX_WHISPER_VAD", String::new())]);
+        let s = settings(&|k| env.get(k).cloned()).expect("settings");
+        assert_eq!(s.vad, None);
+    }
+
+    #[test]
+    fn mark_unsure_is_true_or_false() {
+        let dir = TempDir::new();
+        for (value, want) in [
+            ("true", Ok(true)),
+            ("false", Ok(false)),
+            (
+                "no",
+                Err("HERDR_MATRIX_WHISPER_MARK_UNSURE no is not true or false".to_owned()),
+            ),
+        ] {
+            let env = env(
+                dir.path(),
+                &[("HERDR_MATRIX_WHISPER_MARK_UNSURE", value.to_owned())],
+            );
+            let s = settings(&|k| env.get(k).cloned());
+            assert_eq!(
+                s.map(|s| s.mark_unsure).map_err(|e| e.to_string()),
+                want,
+                "{value}"
+            );
+        }
     }
 
     #[test]

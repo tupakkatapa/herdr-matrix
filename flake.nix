@@ -215,6 +215,22 @@
                   };
                 };
               };
+              server = pkgs.writeShellScriptBin "audiocpp_server" "";
+              speaks = eval {
+                programs.herdr = {
+                  enable = true;
+                  matrix = matrix // {
+                    speak = {
+                      enable = true;
+                      package = server;
+                      voice = {
+                        url = "https://e.org/v.safetensors";
+                        hash = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+                      };
+                    };
+                  };
+                };
+              };
               # Prints the arguments the prompt units call it with, one per line
               echo = pkgs.writeShellScriptBin "herdr-matrix" ''printf '%s\n' "$@"'';
               agents = eval {
@@ -275,6 +291,18 @@
                 HOME=$TMPDIR cargo-audit audit -n -d ${inputs.advisory-db} -f ${./Cargo.lock}
                 touch $out
               '';
+              # The pre-commit clippy for the call helper: its build needs
+              # libwebrtc, which the development shell does not carry
+              call-clippy = self'.packages.herdr-matrix-call.overrideAttrs (old: {
+                pname = "herdr-matrix-call-clippy";
+                nativeBuildInputs = old.nativeBuildInputs ++ [ pkgs.clippy ];
+                buildPhase = ''
+                  cargo clippy --offline --all-targets -- -D clippy::pedantic -D clippy::cognitive_complexity
+                '';
+                doCheck = false;
+                installPhase = "touch $out";
+                postFixup = "";
+              });
               # Every option's description and defaultText evaluate
               module-options =
                 (pkgs.nixosOptionsDoc {
@@ -327,6 +355,104 @@
                   && lib.elem "\"HERDR_MATRIX_WHISPER_GPU=0\"" (service hears).Service.Environment
                   && !(lib.any (lib.hasPrefix "\"HERDR_MATRIX_WHISPER_VOCABULARY=") (service bare).Service.Environment)
                   && agents.home.packages == [ echo ]
+                  && !(lib.any (lib.hasInfix "SPEAK") ((service bare).Service.Environment ++ (service hears).Service.Environment))
+                  && !(bare.systemd.user.services ? herdr-matrix-speak)
+                  && !(hears.systemd.user.services ? herdr-matrix-speak)
+                );
+              # Speech: ffmpeg on the PATH, without whisper; the socket of the voice
+              # server for the bot; the voice, then the model, downloaded; the server
+              # with its config, on Vulkan, else on the CPU
+              module-speak =
+                let
+                  empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+                  voice = "/home/u/.config/herdr/models/${empty}-v.safetensors";
+                  model = "/home/u/.config/herdr/models/0545ad0c500015477b4fbef004810d8d1ba6aca5ccc7cbcde1dc9c7ba9556b05-phonon-31m-en-q8_0.gguf";
+                  unit = speaks.systemd.user.services.herdr-matrix-speak;
+                  default = (eval { programs.herdr = { enable = true; matrix = matrix // { speak.enable = true; }; }; }).programs.herdr.matrix.speak;
+                in
+                assert (service speaks).Unit.Wants == [ "herdr-matrix-models.service" ];
+                assert lib.hasInfix "ffmpeg" (path speaks) && !(lib.hasInfix "whisper" (path speaks));
+                assert !(lib.hasInfix "audiocpp" (path speaks));
+                assert lib.elem "\"HERDR_MATRIX_SPEAK_SOCKET=%t/herdr-matrix/speak.sock\"" (service speaks).Service.Environment;
+                assert unit.Unit.After == [ "herdr-matrix-models.service" ] && unit.Unit.Wants == unit.Unit.After;
+                assert unit.Service.Restart == "on-failure" && unit.Install.WantedBy == [ "default.target" ];
+                assert unit.Service.Environment == [ "GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1" ];
+                assert lib.getName default.package == "audio-cpp" && default.threads == 8;
+                assert lib.hasSuffix "/4SZHfMpw-p46Ywgs.safetensors" default.voice.url;
+                pkgs.runCommand "herdr-matrix-module-speak" { nativeBuildInputs = [ pkgs.jq ]; } ''
+                  models=${speaks.systemd.user.services.herdr-matrix-models.Service.ExecStart}
+                  v=$(grep -nxF ${lib.escapeShellArg "${voice} https://e.org/v.safetensors ${empty}"} "$models" | cut -d: -f1)
+                  m=$(grep -nxF ${lib.escapeShellArg "${model} ${default.model.url} ${lib.head (lib.splitString "-" (baseNameOf model))}"} "$models" | cut -d: -f1)
+                  test "$v" -lt "$m"
+                  script=${unit.Service.ExecStart}
+                  bash -n "$script"
+                  for want in \
+                    'sock=$XDG_RUNTIME_DIR/herdr-matrix/speak.sock' \
+                    ${lib.escapeShellArg "for file in ${voice} ${model}; do"} \
+                    '--host "unix:$sock" --no-ui --backend "$1"' \
+                    'if ! serve vulkan; then'
+                  do
+                    grep -qF -- "$want" "$script" || { echo "missing: $want"; exit 1; }
+                  done
+                  grep -qxF '  serve cpu' "$script"
+                  mkdir run
+                  if XDG_RUNTIME_DIR=$PWD/run "$script" > said; then exit 1; fi
+                  test "$(cat said)" = ${lib.escapeShellArg "${voice} is missing; it may still download"}
+                  test -d run/herdr-matrix
+                  jq -e '. == {"threads": 8, "lazy_load": false, "models": [{"id": "phonon", "family": "gradium_phonon",
+                    "path": "${model}", "task": "tts", "mode": "offline",
+                    "default_request_options": {"voice_embedding_file": "${voice}"}}]}' \
+                    "$(grep -o -- '--config [^ ]*' "$script" | cut -d' ' -f2)"
+                  touch $out
+                '';
+              # VAD and unsure marks: by default, the unit is as without them; a
+              # VAD model is downloaded beside the whisper model, its path for the bot
+              module-transcribe =
+                let
+                  empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+                  model = { url = "https://e.org/ggml.bin"; hash = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="; };
+                  withTranscribe = transcribe: eval { programs.herdr = { enable = true; matrix = matrix // { transcribe = { inherit model; } // transcribe; }; }; };
+                  plain = withTranscribe { };
+                  vadded = withTranscribe {
+                    vad = { url = "https://e.org/silero.bin"; inherit (model) hash; };
+                    markUnsure = false;
+                  };
+                  vad = "/home/u/.config/herdr/models/${empty}-silero.bin";
+                  env = name: lib.any (lib.hasPrefix "\"HERDR_MATRIX_WHISPER_${name}=");
+                in
+                assert service plain == service (withTranscribe { vad = null; markUnsure = true; });
+                assert !(env "VAD" (service plain).Service.Environment);
+                assert !(env "MARK_UNSURE" (service plain).Service.Environment);
+                assert lib.elem "\"HERDR_MATRIX_WHISPER_VAD=${vad}\"" (service vadded).Service.Environment;
+                assert lib.elem "\"HERDR_MATRIX_WHISPER_MARK_UNSURE=false\"" (service vadded).Service.Environment;
+                pkgs.runCommand "herdr-matrix-module-transcribe" { } ''
+                  grep -qxF ${lib.escapeShellArg "${vad} https://e.org/silero.bin ${empty}"} ${vadded.systemd.user.services.herdr-matrix-models.Service.ExecStart}
+                  if grep -qF silero ${plain.systemd.user.services.herdr-matrix-models.Service.ExecStart}; then exit 1; fi
+                  touch $out
+                '';
+              # Calls: off, the unit is the same whatever else `call` sets; on, the
+              # helper and the service are in its environment
+              module-call =
+                let
+                  withCall = call: eval { programs.herdr = { enable = true; matrix = matrix // { inherit call; }; }; };
+                  helper = pkgs.writeShellScriptBin "herdr-matrix-call" "";
+                  url = "https://rtc.example.org/livekit/jwt";
+                  on = withCall { enable = true; package = helper; serviceUrl = url; };
+                  unset = withCall { enable = true; package = helper; };
+                  plain = "http://rtc.example.org";
+                in
+                pass "herdr-matrix-module-call" (
+                  service (withCall { package = helper; serviceUrl = url; }) == service bare
+                  && lib.elem "\"HERDR_MATRIX_CALL_HELPER=${helper}/bin/herdr-matrix-call\"" (service on).Service.Environment
+                  && lib.elem "\"HERDR_MATRIX_CALL_SERVICE=${url}\"" (service on).Service.Environment
+                  && ok on
+                  && lib.elem "\"HERDR_MATRIX_CALL_HELPER=${helper}/bin/herdr-matrix-call\"" (service unset).Service.Environment
+                  && !(lib.any (lib.hasPrefix "\"HERDR_MATRIX_CALL_SERVICE=") (service unset).Service.Environment)
+                  && lib.elem "\"HERDR_MATRIX_CALL_HELPER=${lib.getExe self'.packages.herdr-matrix-call}\"" (service (withCall { enable = true; })).Service.Environment
+                  && fails "programs.herdr.matrix.call.package = null: a call needs the helper that carries its audio. Set programs.herdr.matrix.call.package, or set programs.herdr.matrix.call.enable = false."
+                    (withCall { enable = true; package = null; })
+                  && fails "programs.herdr.matrix.call.serviceUrl = ${builtins.toJSON plain}: the bot sends an OpenID token to it, so the URL must be https://, or http:// to localhost, 127.0.0.1 or [::1]. Use the https:// URL of the service."
+                    (withCall { enable = true; package = helper; serviceUrl = plain; })
                 );
               # Per-agent settings: none, no file and no prompt units; else the
               # file, and a service and timer per prompt that pass its text whole.
@@ -762,6 +888,8 @@
           # Packages -> 'nix build' or 'nix run'
           packages = {
             herdr-matrix = pkgs.callPackage ./package.nix { };
+            herdr-matrix-call = pkgs.callPackage ./call/package.nix { };
+            audio-cpp = pkgs.callPackage ./speak/package.nix { };
             default = self'.packages.herdr-matrix;
           };
         };

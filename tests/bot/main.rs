@@ -1,5 +1,6 @@
 //! The bot against herdr and a homeserver in memory, scenario by scenario.
 
+mod calls;
 mod chat;
 mod choices;
 mod confined;

@@ -4,6 +4,7 @@
 
 pub mod app;
 pub mod bot;
+pub mod call;
 pub mod chats;
 pub mod commands;
 pub mod error;

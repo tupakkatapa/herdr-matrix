@@ -16,7 +16,7 @@ let
   stateDir = "${config.xdg.configHome}/herdr";
 
   # Models stay out of the closure: the service downloads them to the state directory
-  download = lib.types.submodule {
+  downloadOptions = {
     options = {
       url = lib.mkOption {
         type = lib.types.str;
@@ -28,6 +28,7 @@ let
       };
     };
   };
+  download = lib.types.submodule downloadOptions;
   prompt = lib.types.submodule {
     options = {
       text = lib.mkOption {
@@ -371,11 +372,50 @@ let
     cfg.matrix.agents);
   models = "${stateDir}/models";
   transcribes = cfg.matrix.transcribe.model != null;
+  speaks = cfg.matrix.speak.enable;
   # One `Environment=` entry, quoted, with `%` kept from specifier expansion
   env = name: value: "\"${name}=${lib.replaceStrings [ "\\" "\"" "%" ] [ "\\\\" "\\\"" "%%" ] value}\"";
   sha256 = hash: builtins.convertHash { inherit hash; toHashFormat = "base16"; hashAlgo = "sha256"; };
   modelPath = file: "${models}/${sha256 file.hash}-${baseNameOf file.url}";
-  modelFiles = lib.optional transcribes (cfg.matrix.transcribe.model // { path = modelPath cfg.matrix.transcribe.model; });
+  # The voice comes before the model: the voice server starts once the model is there
+  modelFiles = map (file: file // { path = modelPath file; }) (
+    lib.optional transcribes cfg.matrix.transcribe.model
+    ++ lib.optional (transcribes && cfg.matrix.transcribe.vad != null) cfg.matrix.transcribe.vad
+    ++ lib.optionals speaks [ cfg.matrix.speak.voice cfg.matrix.speak.model ]
+  );
+  speakSocket = "herdr-matrix/speak.sock";
+  speakConfig = pkgs.writeText "herdr-matrix-speak.json" (builtins.toJSON {
+    inherit (cfg.matrix.speak) threads;
+    # The model loads as the server starts, so a backend that cannot run it fails there
+    lazy_load = false;
+    models = [{
+      id = "phonon";
+      family = "gradium_phonon";
+      path = modelPath cfg.matrix.speak.model;
+      task = "tts";
+      mode = "offline";
+      default_request_options.voice_embedding_file = modelPath cfg.matrix.speak.voice;
+    }];
+  });
+  speakServer = pkgs.writeShellScript "herdr-matrix-speak" ''
+    set -u
+    sock=$XDG_RUNTIME_DIR/${speakSocket}
+    mkdir -p -m 0700 "$(dirname "$sock")"
+    for file in ${lib.escapeShellArgs [ (modelPath cfg.matrix.speak.voice) (modelPath cfg.matrix.speak.model) ]}; do
+      if [ ! -e "$file" ]; then
+        echo "$file is missing; it may still download"
+        exit 1
+      fi
+    done
+    serve() {
+      rm -f "$sock"
+      ${lib.getExe cfg.matrix.speak.package} --config ${speakConfig} --host "unix:$sock" --no-ui --backend "$1"
+    }
+    if ! serve vulkan; then
+      echo "the Vulkan backend failed; the CPU speaks"
+      serve cpu
+    fi
+  '';
   fetchModels = pkgs.callPackage ./models.nix {
     dir = models;
     files = map (file: { inherit (file) path url; sha256 = sha256 file.hash; }) modelFiles;
@@ -481,6 +521,24 @@ in
           The bot reads it at each voice message. Keep it out of the Nix store when the words are private.
         '';
       };
+      transcribe.vad = lib.mkOption {
+        type = lib.types.nullOr download;
+        default = null;
+        example = {
+          url = "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v6.2.0.bin";
+          hash = "sha256-KqJpt4XutTqCmDogUB3ffB2cSOM6tjpBORrGyff7aYc=";
+        };
+        description = ''
+          A Silero VAD model for whisper.cpp, downloaded by the `herdr-matrix-models` service.
+          With one, whisper.cpp hears only speech: silence and noise give no invented text, and a stretch without speech is left out.
+          While it downloads, voice messages are heard without it.
+        '';
+      };
+      transcribe.markUnsure = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Mark each word that whisper.cpp is unsure of as `[word?]`, so that the agent can check it against the context.";
+      };
       transcribe.package = lib.mkPackageOption pkgs "whisper-cpp" {
         extraDescription = "Set a build with GPU support, for example `pkgs.whisper-cpp.override { vulkanSupport = true; }`, together with {option}`programs.herdr.matrix.transcribe.gpu`.";
       };
@@ -494,6 +552,70 @@ in
           A voice message that the GPU cannot hear is heard on the CPU.
           With `null`, the bot leaves the choice to `whisper-cli`.
         '';
+      };
+      speak.enable = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = ''
+          Spoken answers and speech in calls. Gradium Phonon speaks on audio.cpp, in the user service `herdr-matrix-speak`.
+          `!speak` in the chat turns spoken answers on: the last message of a turn also comes as a voice message, without code blocks and addresses. A call speaks its answers.
+          Until the server runs, the answer comes as text only.
+        '';
+      };
+      speak.model = lib.mkOption {
+        type = download;
+        default = {
+          url = "https://huggingface.co/gradium/phonon-31m-en-audiocpp/resolve/2431a0781d54814ea1ddb067849a8c6f24f4aaae/phonon-31m-en-q8_0.gguf";
+          hash = "sha256-BUWtDFAAFUd7T77wBIENjRumrKXMx8vN4dyce6lVawU=";
+        };
+        description = "The Phonon model, a GGUF file for audio.cpp, downloaded by the `herdr-matrix-models` service.";
+      };
+      speak.voice = lib.mkOption {
+        type = download;
+        default = {
+          url = "https://huggingface.co/gradium/phonon-voices/resolve/0ee17205f254b5abc43b266c8a0f215565c352f7/voices/4SZHfMpw-p46Ywgs.safetensors";
+          hash = "sha256-az2m4teWogxRr4ksSCvWUJ+4gmeiIa/4PIcIQ97ioSM=";
+        };
+        example = {
+          url = "https://huggingface.co/gradium/phonon-voices/resolve/0ee17205f254b5abc43b266c8a0f215565c352f7/voices/bXwrkHhURL1VFJdG.safetensors";
+          hash = "sha256-qHmTiqmi3wqCIL2t74gTeSn3Hoh72R59sgW9X6EWYdI=";
+        };
+        description = ''
+          The voice, a `.safetensors` file of <https://huggingface.co/gradium/phonon-voices>, downloaded by the `herdr-matrix-models` service. The default is Harper; the example is Hadley.
+          To change the voice, set the URL and hash of another file of that repository.
+        '';
+      };
+      speak.threads = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 8;
+        description = "The CPU threads of the voice server.";
+      };
+      speak.package = lib.mkOption {
+        type = lib.types.package;
+        default = pkgs.callPackage ./speak/package.nix { };
+        defaultText = lib.literalExpression "pkgs.callPackage ./speak/package.nix { }";
+        description = ''
+          The audio.cpp server, with Gradium Phonon. It runs on the first Vulkan GPU, else on the CPU.
+          A GPU that has no working Vulkan device makes it start again on the CPU, as the journal of `herdr-matrix-speak` says.
+        '';
+      };
+      call = {
+        enable = lib.mkEnableOption "joining the calls that the owner starts in the main chat or an agent's own chat: the bot hears the owner, and says the answers. Experimental";
+        package = lib.mkOption {
+          type = lib.types.nullOr lib.types.package;
+          default = pkgs.callPackage ./call/package.nix { };
+          defaultText = lib.literalExpression "pkgs.callPackage ./call/package.nix { }";
+          description = "The helper that carries the audio of a call. The bot starts it for each call and gives it the URL of the media server, a token, the start of the owner's identity in the call and a directory for its audio files on its stdin. The helper gets no Matrix token.";
+        };
+        serviceUrl = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          example = "https://matrix-rtc.example.org/livekit/jwt";
+          description = ''
+            The authorization service of the media server (lk-jwt-service), as the owner's call names it in `livekit_service_url`. The bot sends an OpenID token of its user to this URL only.
+            Unset, the bot joins no call, and says why in the chat.
+          '';
+        };
       };
       guide = lib.mkOption {
         type = lib.types.path;
@@ -584,6 +706,14 @@ in
         {
           assertion = cfg.matrix.tokenFile != null || cfg.matrix.environmentFile != null;
           message = "programs.herdr.matrix.tokenFile = null: the bot needs its as_token from tokenFile or environmentFile. Set programs.herdr.matrix.tokenFile.";
+        }
+        {
+          assertion = !cfg.matrix.call.enable || cfg.matrix.call.package != null;
+          message = "programs.herdr.matrix.call.package = null: a call needs the helper that carries its audio. Set programs.herdr.matrix.call.package, or set programs.herdr.matrix.call.enable = false.";
+        }
+        {
+          assertion = cfg.matrix.call.serviceUrl == null || safeUrl cfg.matrix.call.serviceUrl;
+          message = "programs.herdr.matrix.call.serviceUrl = ${show cfg.matrix.call.serviceUrl}: the bot sends an OpenID token to it, so the URL must be https://, or http:// to localhost, 127.0.0.1 or [::1]. Use the https:// URL of the service.";
         }
         {
           assertion = cfg.matrix.tokenFile == null || cfg.matrix.environmentFile == null;
@@ -690,13 +820,15 @@ in
         Unit = {
           Description = "herdr Matrix bot";
           After = [ "herdr.service" ];
-          Wants = lib.optional transcribes "herdr-matrix-models.service";
+          Wants = lib.optional (modelFiles != [ ]) "herdr-matrix-models.service";
         };
         Service = {
           ExecStart = lib.getExe cfg.matrix.package;
-          Environment = lib.mapAttrsToList env ({
+          # `%t` is systemd's, the runtime directory
+          Environment = lib.optional speaks "\"HERDR_MATRIX_SPEAK_SOCKET=%t/${speakSocket}\"" ++ lib.mapAttrsToList env ({
             PATH = lib.makeBinPath ([ cfg.package ]
-              ++ lib.optionals transcribes [ pkgs.ffmpeg-headless cfg.matrix.transcribe.package ]);
+              ++ lib.optional (transcribes || speaks) pkgs.ffmpeg-headless
+              ++ lib.optional transcribes cfg.matrix.transcribe.package);
             HERDR_MATRIX_STATE = stateDir;
             HERDR_MATRIX_HOMESERVER = cfg.matrix.homeserver;
             HERDR_MATRIX_OWNER = cfg.matrix.owner;
@@ -716,8 +848,20 @@ in
           // lib.optionalAttrs (transcribes && cfg.matrix.transcribe.gpu != null) {
             HERDR_MATRIX_WHISPER_GPU = toString cfg.matrix.transcribe.gpu;
           }
+          // lib.optionalAttrs (transcribes && cfg.matrix.transcribe.vad != null) {
+            HERDR_MATRIX_WHISPER_VAD = modelPath cfg.matrix.transcribe.vad;
+          }
+          // lib.optionalAttrs (transcribes && !cfg.matrix.transcribe.markUnsure) {
+            HERDR_MATRIX_WHISPER_MARK_UNSURE = "false";
+          }
           // lib.optionalAttrs (cfg.matrix.agents != { }) {
             HERDR_MATRIX_AGENTS = "${agentsFile}";
+          }
+          // lib.optionalAttrs (cfg.matrix.call.enable && cfg.matrix.call.package != null) {
+            HERDR_MATRIX_CALL_HELPER = lib.getExe cfg.matrix.call.package;
+          }
+          // lib.optionalAttrs (cfg.matrix.call.enable && cfg.matrix.call.serviceUrl != null) {
+            HERDR_MATRIX_CALL_SERVICE = cfg.matrix.call.serviceUrl;
           });
           Restart = "on-failure";
           RestartSec = 10;
@@ -730,9 +874,25 @@ in
         };
         Install.WantedBy = [ "default.target" ];
       };
+      systemd.user.services.herdr-matrix-speak = lib.mkIf speaks {
+        Unit = {
+          Description = "herdr Matrix bot voice";
+          Wants = [ "herdr-matrix-models.service" ];
+          After = [ "herdr-matrix-models.service" ];
+        };
+        Service = {
+          ExecStart = "${speakServer}";
+          # The integer dot product of ggml's Vulkan backend failed in audio.cpp on an RDNA2 GPU
+          Environment = [ "GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1" ];
+          # Until the models are there
+          Restart = "on-failure";
+          RestartSec = 10;
+        };
+        Install.WantedBy = [ "default.target" ];
+      };
       # Not ordered before the bot, which starts without the models it lacks
-      systemd.user.services.herdr-matrix-models = lib.mkIf transcribes {
-        Unit.Description = "herdr Matrix bot whisper model";
+      systemd.user.services.herdr-matrix-models = lib.mkIf (modelFiles != [ ]) {
+        Unit.Description = "herdr Matrix bot models";
         Service = {
           Type = "oneshot";
           ExecStart = lib.getExe fetchModels;

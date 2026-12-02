@@ -3,8 +3,10 @@
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::io::Cursor;
 
 use indexmap::IndexMap;
+use serde_json::json;
 
 use std::time::Duration;
 
@@ -13,7 +15,9 @@ use super::{Bot, FOLLOW_UP, HOLD, PENDING_TTL, Post, To, due, silent};
 use crate::Result;
 use crate::herdr::{Agent, Status, Turn};
 use crate::matrix::{Api as _, TYPING_TIMEOUT};
-use crate::state::{Chat, Origin, Pending, Progress};
+use crate::render::speech;
+use crate::state::{Chat, Origin, Pending, Progress, Speaking};
+use crate::voice::Audio;
 
 /// Polls and time a pane is missing before its own chat ends
 const GONE_POLLS: u32 = 3;
@@ -520,6 +524,7 @@ impl Bot {
                 self.say(&said, To::chat(chat).pane(pane))?;
             } else if !silent(&text) {
                 self.post(a, "", Post::new(agents, chat).text(Some(&text)).no_hint())?;
+                self.speak(&text, chat, pane);
             }
             self.done(pane)?;
             if let Some((uuid, _)) = turn.messages.last() {
@@ -555,6 +560,39 @@ impl Bot {
         }
         self.done(pane)?;
         Ok(true)
+    }
+
+    /// `text` said in the call that the turn of the agent in `pane` came
+    /// from, while the bot is in it; else as a voice message, in the chat
+    /// and thread of the turn, when that turn is spoken. A failure is
+    /// logged. Outside a call, nothing when the bot has no voice, speaking
+    /// is off, or the text has nothing to say.
+    fn speak(&mut self, text: &str, chat: Option<&Chat>, pane: &str) {
+        let Some((spoken, call)) = self.state.pending.get(pane).map(|w| (w.spoken, w.call)) else {
+            return;
+        };
+        if (call && self.call_say(chat, text)) || self.state.speaking == Speaking::Off || !spoken {
+            return;
+        }
+        let said = speech(text);
+        let Some(speak) = self.deps.speak.as_ref().filter(|_| !said.is_empty()) else {
+            return;
+        };
+        let spoken = speak(&said, Audio::Ogg).and_then(|(ogg, ms)| {
+            let len = ogg.len() as u64;
+            let url = self
+                .matrix
+                .upload(&mut Cursor::new(ogg), len, "audio/ogg")?;
+            let content = json!({"msgtype": "m.audio", "body": "Voice message", "url": url,
+                "info": {"mimetype": "audio/ogg", "size": len, "duration": ms},
+                "org.matrix.msc1767.audio": {"duration": ms}, "org.matrix.msc3245.voice": {}});
+            let sent = self.send(&content, To::chat(chat).pane(pane), &url);
+            self.txns.shift_remove(&url);
+            sent
+        });
+        if let Err(err) = spoken {
+            self.log(&format!("error: {pane} voice reply: {err}"));
+        }
     }
 
     /// Posts the held message as progress.
@@ -607,11 +645,19 @@ impl Bot {
         Ok(())
     }
 
-    /// Waits for the answer to a prompt from `origin`, in the thread of the
-    /// event of the owner the bot handles. The prompt reached its agent: a
-    /// failed save is logged, not a failed delivery. A message held for a
-    /// turn under way stays held. True when it saved.
-    pub(super) fn expect(&mut self, pane: &str, turn: &Turn, origin: Origin) -> bool {
+    /// Waits for the answer to a prompt from `origin`, spoken when
+    /// `spoken`, from a call when `call`, in the thread of the event of the
+    /// owner the bot handles. The prompt reached its agent: a failed save is
+    /// logged, not a failed delivery. A message held for a turn under way
+    /// stays held. True when it saved.
+    pub(super) fn expect(
+        &mut self,
+        pane: &str,
+        turn: &Turn,
+        origin: Origin,
+        spoken: bool,
+        call: bool,
+    ) -> bool {
         let said = turn.earlier.iter().chain(&turn.messages);
         let held = self.state.pending.get(pane).and_then(|w| w.held.clone());
         let pending = Pending {
@@ -624,6 +670,8 @@ impl Bot {
             origin,
             at: self.now(),
             thread: self.here.thread(),
+            spoken,
+            call,
             ..Pending::default()
         };
         self.state.pending.insert(pane.to_owned(), pending);

@@ -1,9 +1,10 @@
-//! The programs the bot runs: herdr, ffmpeg and whisper-cli, as scripts.
+//! The programs the bot runs: herdr, ffmpeg and whisper-cli, as scripts,
+//! and the voice server, as a fake on a unix socket.
 //! One test at a time, so no test forks while another writes a script it
 //! runs.
 
 use std::fs;
-use std::io::{BufRead as _, BufReader, Write as _};
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
@@ -12,8 +13,9 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use herdr_matrix::Error;
 use herdr_matrix::herdr::{Herdr as _, RunHerdr};
-use herdr_matrix::voice::{Bins, TOOL_TIMEOUT, whisper};
+use herdr_matrix::voice::{Audio, Bins, TOOL_TIMEOUT, speak, whisper};
 
 #[path = "../src/testutil.rs"]
 mod testutil;
@@ -39,6 +41,8 @@ fn bins(dir: &Path) -> Bins {
         whisper: dir.join("whisper-cli"),
         timeout: TOOL_TIMEOUT,
         gpu: None,
+        vad: None,
+        mark_unsure: false,
     }
 }
 
@@ -400,6 +404,423 @@ fn empty_hint_is_no_prompt() {
         whisper(&bins(dir.path()), &audio, "model", "auto", "").expect("whisper"),
         "none"
     );
+}
+
+/// What whisper-cli prints with `-ojf -of -`: a word of two tokens below
+/// the bound, one at it, punctuation and special tokens heard unsure.
+const HEARD_JSON: &str = r#"{"transcription": [
+  {"text": " Restart herdr on Vladow, now.", "tokens": [
+    {"text": "[_BEG_]", "p": 0.1},
+    {"text": " Restart", "p": 0.9},
+    {"text": " her", "p": 0.95},
+    {"text": "dr", "p": 0.4},
+    {"text": " on", "p": 0.99},
+    {"text": " Vlad", "p": 0.8},
+    {"text": "ow", "p": 0.39},
+    {"text": ",", "p": 0.01},
+    {"text": " now", "p": 0.97},
+    {"text": ".", "p": 0.2},
+    {"text": "[_TT_150]", "p": 0.01}
+  ]},
+  {"text": " [BLANK_AUDIO]", "tokens": [{"text": " [BLANK_AUDIO]", "p": 0.1}]}
+]}"#;
+
+/// A whisper-cli that prints [`HEARD_JSON`] for `-ojf -of -`, else
+/// `plain`.
+fn json_whisper(dir: &Path) {
+    let json = dir.join("heard.json");
+    fs::write(&json, HEARD_JSON).expect("write");
+    script(
+        dir,
+        "whisper-cli",
+        &format!(
+            r#"case " $* " in *" -ojf -of - "*) cat {};; *) echo plain;; esac"#,
+            json.display()
+        ),
+    );
+}
+
+#[test]
+fn unsure_words_are_marked() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    script(dir.path(), "ffmpeg", FFMPEG);
+    json_whisper(dir.path());
+    let bins = Bins {
+        mark_unsure: true,
+        ..bins(dir.path())
+    };
+    assert_eq!(
+        whisper(&bins, &audio(dir.path()), "model", "auto", "").expect("whisper"),
+        "Restart herdr on [Vladow?], now."
+    );
+}
+
+#[test]
+fn unmarked_text_is_plain() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    script(dir.path(), "ffmpeg", FFMPEG);
+    json_whisper(dir.path());
+    assert_eq!(
+        whisper(&bins(dir.path()), &audio(dir.path()), "model", "auto", "").expect("whisper"),
+        "plain"
+    );
+}
+
+#[test]
+fn unreadable_json_fails() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    script(dir.path(), "ffmpeg", FFMPEG);
+    script(dir.path(), "whisper-cli", "echo plain");
+    let bins = Bins {
+        mark_unsure: true,
+        ..bins(dir.path())
+    };
+    let err = whisper(&bins, &audio(dir.path()), "model", "auto", "").expect_err("no JSON");
+    assert!(err.to_string().starts_with("whisper-cli: "), "{err}");
+    assert_eq!(wavs(dir.path()), Vec::<PathBuf>::new());
+}
+
+/// A whisper-cli that names its VAD arguments, or `none`.
+const VAD_ARGS: &str = r#"while [ $# -gt 0 ] && [ "$1" != --vad ]; do shift; done
+echo "${*:-none}""#;
+
+#[test]
+fn vad_model_is_used_once_it_is_there() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    script(dir.path(), "ffmpeg", FFMPEG);
+    script(dir.path(), "whisper-cli", VAD_ARGS);
+    let vad = dir.path().join("silero.bin");
+    let with_vad = Bins {
+        vad: Some(vad.clone()),
+        ..bins(dir.path())
+    };
+    let audio = audio(dir.path());
+    assert_eq!(
+        whisper(&with_vad, &audio, "model", "auto", "").expect("whisper"),
+        "none"
+    );
+    fs::write(&vad, "").expect("write");
+    assert_eq!(
+        whisper(&with_vad, &audio, "model", "auto", "").expect("whisper"),
+        format!("--vad -vm {} -vsd 1000 -vp 200", vad.display())
+    );
+    assert_eq!(
+        whisper(&bins(dir.path()), &audio, "model", "auto", "").expect("whisper"),
+        "none"
+    );
+}
+
+#[test]
+fn stretch_without_speech_is_left_out() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    pausing_ffmpeg(
+        dir.path(),
+        &dir.path().join("runs"),
+        "lavfi.silence_start=2.0 lavfi.silence_end=3.5 lavfi.silence_start=6.0 lavfi.silence_end=7.25",
+    );
+    script(
+        dir.path(),
+        "whisper-cli",
+        r#"case "$*" in
+  *.0.wav*--vad*) ;;
+  *.0.wav*) echo " Sous-titrage Société Radio-Canada";;
+  *.1.wav*) echo " restart it";;
+  *) echo " restart it now";;
+esac"#,
+    );
+    let vad = dir.path().join("silero.bin");
+    fs::write(&vad, "").expect("write");
+    let audio = audio(dir.path());
+    assert_eq!(
+        whisper(&bins(dir.path()), &audio, "model", "en", "").expect("whisper"),
+        "Sous-titrage Société Radio-Canada … restart it … restart it now"
+    );
+    let bins = Bins {
+        vad: Some(vad),
+        ..bins(dir.path())
+    };
+    assert_eq!(
+        whisper(&bins, &audio, "model", "en", "").expect("whisper"),
+        "restart it … restart it now"
+    );
+    assert_eq!(wavs(dir.path()), Vec::<PathBuf>::new());
+}
+
+/// A 16-bit mono wav of `ms` of silence at 24 kHz, with a `LIST` chunk
+/// before its data.
+fn speech_wav(ms: u32) -> Vec<u8> {
+    let size = ms * 48;
+    let mut wav = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
+    wav.extend(24_000_u32.to_le_bytes());
+    wav.extend(48_000_u32.to_le_bytes());
+    wav.extend(b"\x02\0\x10\0LIST\x05\0\0\0INFOx\0data");
+    wav.extend(size.to_le_bytes());
+    wav.resize(wav.len() + size as usize, 0);
+    wav
+}
+
+/// A voice server on `socket` that answers one request with `reply`; the
+/// request it got.
+fn voice_server(socket: &Path, reply: Vec<u8>) -> thread::JoinHandle<String> {
+    let listener = UnixListener::bind(socket).expect("bind");
+    thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut request = Vec::new();
+        let mut buf = [0; 4096];
+        loop {
+            let n = stream.read(&mut buf).expect("read");
+            request.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&request);
+            let whole = text.split_once("\r\n\r\n").is_some_and(|(head, body)| {
+                head.lines()
+                    .find_map(|l| l.strip_prefix("Content-Length: "))
+                    .and_then(|n| n.parse::<usize>().ok())
+                    == Some(body.len())
+            });
+            if n == 0 || whole {
+                break;
+            }
+        }
+        stream.write_all(&reply).expect("write");
+        String::from_utf8(request).expect("utf-8")
+    })
+}
+
+fn http(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
+    let mut reply = format!("HTTP/1.1 {status}\r\n{headers}\r\n").into_bytes();
+    reply.extend_from_slice(body);
+    reply
+}
+
+#[test]
+fn voice_server_speaks_a_wav() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    let socket = dir.path().join("speak.sock");
+    let wav = speech_wav(1500);
+    let headers = format!(
+        "Content-Type: audio/wav\r\nContent-Length: {}\r\n",
+        wav.len()
+    );
+    let server = voice_server(&socket, http("200 OK", &headers, &wav));
+    let out = dir.path().join("reply");
+    let spoken = speak(
+        &bins(dir.path()),
+        &socket,
+        "Hello \"you\".",
+        &out,
+        Audio::Wav,
+    );
+    assert_eq!(spoken.expect("spoken"), (wav, 1500));
+    let request = server.join().expect("server");
+    assert!(
+        request.starts_with("POST /v1/audio/speech HTTP/1.1\r\n"),
+        "{request}"
+    );
+    assert!(request.contains("\r\nConnection: close\r\n"), "{request}");
+    assert!(
+        request.ends_with(r#"{"model":"phonon","input":"Hello \"you\"."}"#),
+        "{request}"
+    );
+}
+
+#[test]
+fn chunked_wav_is_spoken_through_ffmpeg_and_cleans_up() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    let socket = dir.path().join("speak.sock");
+    let wav = speech_wav(500);
+    let mut body = Vec::new();
+    for part in wav.chunks(7000) {
+        body.extend(format!("{:x}\r\n", part.len()).bytes());
+        body.extend_from_slice(part);
+        body.extend(b"\r\n");
+    }
+    body.extend(b"0\r\n\r\n");
+    let server = voice_server(
+        &socket,
+        http("200 OK", "Transfer-Encoding: chunked\r\n", &body),
+    );
+    let runs = dir.path().join("runs");
+    script(
+        dir.path(),
+        "ffmpeg",
+        &format!(
+            r#"echo "$*" >> {runs}; while [ "$1" != -i ]; do shift; done; cmp "$2" {dir}/sent.wav >> {runs}
+for a; do out=$a; done; echo opus > "$out""#,
+            runs = runs.display(),
+            dir = dir.path().display()
+        ),
+    );
+    fs::write(dir.path().join("sent.wav"), &wav).expect("write");
+    let out = dir.path().join("reply");
+    let (ogg, ms) = speak(&bins(dir.path()), &socket, "Hi.", &out, Audio::Ogg).expect("spoken");
+    assert_eq!((ogg.as_slice(), ms), (&b"opus\n"[..], 500));
+    server.join().expect("server");
+    let o = out.display();
+    assert_eq!(
+        fs::read_to_string(&runs).expect("runs"),
+        format!(
+            "-nostdin -loglevel error -i {o}.wav -ac 1 -c:a libopus -b:a 24k -application voip -y {o}.ogg\n"
+        )
+    );
+    let left: Vec<_> = fs::read_dir(dir.path())
+        .expect("list")
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|name| name.starts_with("reply"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+#[test]
+fn voice_server_error_carries_its_message() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    let socket = dir.path().join("speak.sock");
+    let body = br#"{"error":{"message":"unknown model id","type":"invalid_request_error"}}"#;
+    let headers = format!("Content-Length: {}\r\n", body.len());
+    let server = voice_server(&socket, http("400 Bad Request", &headers, body));
+    let err = speak(
+        &bins(dir.path()),
+        &socket,
+        "Hi.",
+        &dir.path().join("reply"),
+        Audio::Wav,
+    )
+    .expect_err("fails");
+    server.join().expect("server");
+    assert_eq!(
+        err.to_string(),
+        "the voice server answered 400: unknown model id"
+    );
+}
+
+#[test]
+fn voice_server_reply_without_a_wav_fails() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    let socket = dir.path().join("speak.sock");
+    let server = voice_server(&socket, http("200 OK", "", b"busy\n"));
+    let err = speak(
+        &bins(dir.path()),
+        &socket,
+        "Hi.",
+        &dir.path().join("reply"),
+        Audio::Wav,
+    )
+    .expect_err("fails");
+    server.join().expect("server");
+    assert_eq!(err.to_string(), "the voice server sent no wav: busy");
+}
+
+#[test]
+fn missing_voice_server_is_refused() {
+    let dir = TempDir::new();
+    let err = speak(
+        &bins(dir.path()),
+        &dir.path().join("speak.sock"),
+        "Hi.",
+        &dir.path().join("reply"),
+        Audio::Wav,
+    )
+    .expect_err("refused");
+    assert!(matches!(err, Error::Refused(_)), "{err:?}");
+    assert_eq!(
+        err.to_string(),
+        "the voice is not ready; it may still start or download"
+    );
+}
+
+#[test]
+fn hung_voice_server_times_out() {
+    let dir = TempDir::new();
+    let socket = dir.path().join("speak.sock");
+    let _listener = UnixListener::bind(&socket).expect("bind");
+    let bins = Bins {
+        timeout: Duration::from_millis(200),
+        ..bins(dir.path())
+    };
+    let started = Instant::now();
+    let err =
+        speak(&bins, &socket, "Hi.", &dir.path().join("reply"), Audio::Wav).expect_err("times out");
+    assert_eq!(err.to_string(), "the voice server timed out");
+    assert!(started.elapsed() < Duration::from_secs(4));
+}
+
+#[test]
+fn failed_ffmpeg_of_speech_is_named_and_cleans_up() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    let socket = dir.path().join("speak.sock");
+    let wav = speech_wav(100);
+    let headers = format!("Content-Length: {}\r\n", wav.len());
+    let server = voice_server(&socket, http("200 OK", &headers, &wav));
+    script(
+        dir.path(),
+        "ffmpeg",
+        "echo 'Unknown encoder libopus' >&2; exit 1",
+    );
+    let err = speak(
+        &bins(dir.path()),
+        &socket,
+        "Hello.",
+        &dir.path().join("reply"),
+        Audio::Ogg,
+    )
+    .expect_err("fails");
+    server.join().expect("server");
+    assert_eq!(err.to_string(), "ffmpeg: Unknown encoder libopus");
+    for suffix in ["wav", "ogg"] {
+        assert!(
+            !dir.path().join(format!("reply.{suffix}")).exists(),
+            "{suffix}"
+        );
+    }
+}
+
+/// The root mean square of the 16-bit samples of `wav`.
+fn rms(wav: &[u8]) -> f64 {
+    let at = wav.windows(4).position(|w| w == b"data").expect("data") + 8;
+    let samples: Vec<f64> = wav[at..]
+        .chunks_exact(2)
+        .map(|s| f64::from(i16::from_le_bytes([s[0], s[1]])))
+        .collect();
+    let n = f64::from(u32::try_from(samples.len().max(1)).expect("short"));
+    (samples.iter().map(|s| s * s).sum::<f64>() / n).sqrt()
+}
+
+/// The real voice server, when `HERDR_MATRIX_TEST_SPEAK_SOCKET` names its
+/// socket: a wav that is not silent, and an Ogg of it by the ffmpeg on
+/// `PATH`.
+#[test]
+fn real_voice_server_speaks() {
+    let Some(socket) = std::env::var_os("HERDR_MATRIX_TEST_SPEAK_SOCKET") else {
+        return;
+    };
+    let dir = TempDir::new();
+    let bins = Bins {
+        timeout: Duration::from_mins(1),
+        ..Bins::default()
+    };
+    let text = "Hello. The tests pass, and the build is ready for tonight.";
+    let out = dir.path().join("reply");
+    let started = Instant::now();
+    let (wav, ms) = speak(&bins, Path::new(&socket), text, &out, Audio::Wav).expect("wav");
+    let took = started.elapsed();
+    let rms = rms(&wav);
+    eprintln!(
+        "real voice: {ms} ms of audio in {} ms, RTF {:.3}, RMS {rms:.0}",
+        took.as_millis(),
+        took.as_secs_f64() / Duration::from_millis(ms).as_secs_f64()
+    );
+    assert!(ms > 1000 && rms > 300.0, "{ms} ms, RMS {rms}");
+    let (ogg, ogg_ms) = speak(&bins, Path::new(&socket), text, &out, Audio::Ogg).expect("ogg");
+    assert!(ogg.starts_with(b"OggS") && ogg_ms > 1000, "{ogg_ms}");
 }
 
 /// The binary, with `XDG_CACHE_HOME` alone set, so it can start no bot;
@@ -959,7 +1380,11 @@ fn guide_is_printed_without_settings() {
 fn guide_names_each_marker_and_agent_command() {
     let _serial = serial();
     let (_, usage, _) = run(&["help"], &[], "");
-    for word in [herdr_matrix::bot::MARK, herdr_matrix::bot::SILENT] {
+    for word in [
+        herdr_matrix::bot::MARK,
+        herdr_matrix::bot::SPOKEN,
+        herdr_matrix::bot::SILENT,
+    ] {
         assert!(GUIDE.contains(word), "{word}");
     }
     for command in ["send", "react", "chats", "guide"] {

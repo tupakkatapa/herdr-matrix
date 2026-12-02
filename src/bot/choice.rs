@@ -1,6 +1,8 @@
 //! The choice an agent waits on, as the chat shows it, and what the owner
 //! was shown of it.
 
+use std::fmt::Write as _;
+
 use serde_json::{Value, json};
 
 use super::inbound::transient;
@@ -17,6 +19,12 @@ const NUMBERS_MAX: usize = 9;
 /// The line under the screen of a slash command
 const SCREEN_KEYS: &str = "Keys work on this screen: write esc or enter.";
 const SCREEN_NUMBERS: &str = "Keys work on this screen: write esc or enter, or a number.";
+/// What a call hears of a choice that it cannot answer
+const IN_THE_CHAT: &str = "Answer in the chat.";
+/// The numbers of the options as a call hears them
+const NUMBER_WORDS: [&str; NUMBERS_MAX] = [
+    "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine",
+];
 
 /// The choice an agent waits on, as the chat shows it.
 pub(super) enum Shown {
@@ -47,6 +55,35 @@ impl Shown {
             Self::Nothing => 0,
         };
         options.min(NUMBERS_MAX)
+    }
+
+    /// What a call hears of it: a question with its options by number; any
+    /// other choice with its question, to be answered in the chat.
+    fn read_out(&self) -> String {
+        match self {
+            Self::Question(q) => {
+                let mut said: Vec<String> = q
+                    .list
+                    .iter()
+                    .map(|q| {
+                        let mut line = q.question.clone();
+                        for (i, option) in q.options.iter().enumerate() {
+                            let n = NUMBER_WORDS
+                                .get(i)
+                                .map_or_else(|| (i + 1).to_string(), |w| (*w).to_owned());
+                            let _ = write!(line, " {n}: {}.", option.label);
+                        }
+                        line
+                    })
+                    .collect();
+                if self.numbered() == 0 {
+                    said.push(IN_THE_CHAT.into());
+                }
+                said.join("\n")
+            }
+            Self::Choice(c) => format!("{} {IN_THE_CHAT}", c.question),
+            Self::Nothing => format!("The agent waits on a choice. {IN_THE_CHAT}"),
+        }
     }
 }
 
@@ -135,6 +172,13 @@ impl Bot {
                 how,
             )?,
         };
+        if how.chat.is_some()
+            || self
+                .attached(how.agents)
+                .is_some_and(|x| x.pane_id == a.pane_id)
+        {
+            self.call_say(how.chat, &shown.read_out());
+        }
         self.show_choice(&a.pane_id, events, shown, how.chat)
     }
 
