@@ -99,6 +99,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Italics show: `*x*` and `_x_` are italic, `***x***` bold and italic. Before, the marks showed as typed. `_` inside a word, as in `snake_case`, stays as it is.
 - The last message of a turn is not lost when the owner writes during that turn. The agent starts the prompt that waited as soon as the turn ends, before the bot reads the end; the bot now posts the messages of the turn before the newest prompt too. A message that the bot held back when the new prompt came is posted, not dropped. These messages come where the newest prompt is: its thread, or the main timeline.
 - A key after a slash command goes to the agent as a key, not as a prompt. A slash command such as `/fast` can open a dialog that waits for a key while herdr reports the agent idle. Before, `esc` or `enter` from the chat went into the dialog as typed text. Now the screen that the bot posts says `Keys work on this screen: write esc or enter.`, and a key with a name goes as that key until another message, `!stop`, or the agent works or waits. A screen with numbered options shows as a choice with tap numbers. `!stop` sends `esc` on that screen too.
 - A message of a kind the bot cannot read is logged, and an unknown kind of event is answered, not dropped. The journal shows `unread <type>`, with the msgtype of a message. A message without `msgtype` or `body` gets the notice `The bot cannot read that kind of message.` too.

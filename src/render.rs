@@ -41,6 +41,12 @@ static HEADING: LazyLock<Regex> = LazyLock::new(|| re(r"(?m)^#{1,6} +(.+)$"));
 static LINK: LazyLock<Regex> = LazyLock::new(|| re(r"\[([^\]\n]+)\]\((https?://[^)\s<]+)\)"));
 static CODE: LazyLock<Regex> = LazyLock::new(|| re(r"`([^`\n]+)`"));
 static BOLD: LazyLock<Regex> = LazyLock::new(|| re(r"\*\*(.+?)\*\*"));
+static BOLD_ITALIC: LazyLock<Regex> =
+    LazyLock::new(|| re(r"\*\*\*([^*\s](?:[^*\n]*?[^*\s])?)\*\*\*"));
+static STAR_ITALIC: LazyLock<Regex> = LazyLock::new(|| re(r"\*([^*\s](?:[^*\n]*?[^*\s])?)\*"));
+/// `_` inside a word, as in `snake_case`, is no mark
+static UNDER_ITALIC: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(^|[^\w])_([^_\s](?:[^_\n]*?[^_\s])?)_($|[^\w])"));
 /// A code span in prose while the rest is changed, by its number
 static SPAN: LazyLock<Regex> = LazyLock::new(|| re(r"\x00(\d+)\x00"));
 
@@ -84,6 +90,18 @@ fn lone_code(text: &str) -> Option<&str> {
     Some(code.strip_suffix('\n').unwrap_or(code)).filter(|code| !code.is_empty())
 }
 
+/// Bold and italic marks of `prose` replaced: `***x***`, `**x**`, then
+/// `*x*` and `_x_`, each by its template of the text between.
+fn emphasis(prose: &str, bold_italic: &str, bold: &str, italic: &str) -> String {
+    let prose = BOLD_ITALIC.replace_all(prose, bold_italic);
+    let prose = BOLD.replace_all(&prose, bold);
+    let prose = STAR_ITALIC.replace_all(&prose, italic);
+    let under = italic.replace("${1}", "${2}");
+    UNDER_ITALIC
+        .replace_all(&prose, format!("${{1}}{under}${{3}}").as_str())
+        .into_owned()
+}
+
 /// A message as plain text, for clients that show no HTML: no bold,
 /// heading or link marks; code is left as written. A message that is one
 /// code block is its code alone: a client copies the plain text.
@@ -112,7 +130,7 @@ pub fn plain(text: &str) -> String {
                         format!("{} ({})", &c[1], &c[2])
                     }
                 });
-                BOLD.replace_all(&prose, "${1}").into_owned()
+                emphasis(&prose, "${1}", "${1}", "${1}")
             },
             |code| format!("`{code}`"),
         );
@@ -148,7 +166,12 @@ pub fn md(text: &str) -> String {
                             format!("<a href=\"{url}\">{label}</a> ({})", host(url))
                         }
                     });
-                    BOLD.replace_all(&prose, "<b>${1}</b>").into_owned()
+                    emphasis(
+                        &prose,
+                        "<b><em>${1}</em></b>",
+                        "<b>${1}</b>",
+                        "<em>${1}</em>",
+                    )
                 },
                 |code| format!("<code>{code}</code>"),
             );
@@ -346,6 +369,23 @@ mod tests {
     #[test]
     fn plain_bold_spans_a_code_span() {
         assert_eq!(plain("**a `b` c** `**d**`"), "a `b` c `**d**`");
+    }
+
+    #[test]
+    fn markdown_italics() {
+        assert_eq!(
+            md("*one* and _two_, ***three*** and *a b*"),
+            "<em>one</em> and <em>two</em>, <b><em>three</em></b> and <em>a b</em>"
+        );
+        assert_eq!(
+            md("snake_case_name, 2 * 3 * 4, a * b, `*x*` and _x_y"),
+            "snake_case_name, 2 * 3 * 4, a * b, <code>*x*</code> and _x_y"
+        );
+        assert_eq!(md("* item *one*"), "• item <em>one</em>");
+        assert_eq!(
+            plain("*one* _two_ ***three*** snake_case_name"),
+            "one two three snake_case_name"
+        );
     }
 
     #[test]
