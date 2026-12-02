@@ -29,14 +29,19 @@ let
     fi
     absent $home/secret $home/.config /run/agenix /nix/var
     [ "$(cat /proc/$PPID/comm)" = bwrap ] || fail "started by $(cat /proc/$PPID/comm)"
-    for agent in bare nora mia; do
+    for agent in bare nora mia olga; do
       [ "$agent" = "$me" ] || absent "$home/$agent"
     done
     [ "$PWD" = "$home/$me" ] || fail "in $PWD"
     touch "$home/$me/made"
     case $me in
-      bare) kind=pi state=''${PI_CODING_AGENT_DIR-} other=''${CLAUDE_CONFIG_DIR-} instructions=AGENTS.md ;;
-      *) kind=claude state=''${CLAUDE_CONFIG_DIR-} other=''${PI_CODING_AGENT_DIR-} instructions=CLAUDE.md ;;
+      bare) kind=pi state=''${PI_CODING_AGENT_DIR-} other=''${CLAUDE_CONFIG_DIR-}''${XDG_DATA_HOME-} instructions=AGENTS.md ;;
+      olga)
+        kind=opencode state=$home/.local/state/herdr-matrix/agents/olga/opencode other=''${CLAUDE_CONFIG_DIR-}''${PI_CODING_AGENT_DIR-} instructions=config/opencode/AGENTS.md
+        xdg=''${XDG_CONFIG_HOME-}:''${XDG_DATA_HOME-}:''${XDG_STATE_HOME-}:''${XDG_CACHE_HOME-}
+        [ "$xdg" = "$state/config:$state/data:$state/state:$state/cache" ] || fail "XDG $xdg"
+        ;;
+      *) kind=claude state=''${CLAUDE_CONFIG_DIR-} other=''${PI_CODING_AGENT_DIR-}''${XDG_DATA_HOME-} instructions=CLAUDE.md ;;
     esac
     [ "$state" = "$home/.local/state/herdr-matrix/agents/$me/$kind" ] || fail "state $state"
     [ -z "$other" ] || fail "state of another kind: $other"
@@ -233,6 +238,15 @@ pkgs.testers.runNixOSTest {
               allow = { chats = { read = true; send = true; }; sendFiles = true; network = true; };
             };
           };
+          olga = {
+            cwd = "/home/alice/olga";
+            kind = "opencode";
+            sandbox = {
+              enable = true;
+              program = [ "${probe}" ];
+              allow = { network = false; sendFiles = false; react = false; };
+            };
+          };
         };
       };
     };
@@ -294,7 +308,7 @@ pkgs.testers.runNixOSTest {
 
     machine.succeed("mkdir -p /run/agenix /run/user && echo s > /run/agenix/secret && test -e /nix/var/nix")
     machine.succeed(
-        "sudo -u alice sh -c 'umask 077 && mkdir -p ~/bare ~/nora ~/mia ~/.config/herdr ~/.cache/herdr-matrix/prompts && echo s > ~/secret'"
+        "sudo -u alice sh -c 'umask 077 && mkdir -p ~/bare ~/nora ~/mia ~/olga ~/.config/herdr ~/.cache/herdr-matrix/prompts && echo s > ~/secret'"
     )
     machine.wait_for_open_port(8080)
     machine.wait_for_unit("herdr-matrix-port-bare-11434.socket", "alice")
@@ -305,7 +319,7 @@ pkgs.testers.runNixOSTest {
     assert down.strip() == "herdr-matrix-agent-bare: the sockets of allow.ports are not up: no /tmp/herdr-matrix/ports/bare", down
     machine.execute("sudo -u alice sleep 600 >/dev/null 2>&1 &")
     machine.wait_until_succeeds("pgrep -u alice -x sleep")
-    for agent, kind in [("bare", "pi"), ("nora", "claude"), ("mia", "claude")]:
+    for agent, kind in [("bare", "pi"), ("nora", "claude"), ("mia", "claude"), ("olga", "opencode")]:
         probed = machine.succeed(
             "sudo -u alice env HERDR_PANE_ID=w1:p1 XDG_RUNTIME_DIR=/run/user/1000"
             f" /etc/profiles/per-user/alice/bin/herdr-matrix-agent-{agent} {agent} 2>&1"

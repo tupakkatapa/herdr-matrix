@@ -7,6 +7,7 @@ All notable changes to this project are in this file. The format follows [Keep a
 ### Added
 
 - **pi** beside Claude Code. `agents.<id>.kind` sets what `!new` starts.
+- **OpenCode** beside Claude Code and pi: `kind = "opencode"`. The bot reads its answers from OpenCode's database; see [Agent kinds](docs/REFERENCE.md#agent-kinds) for what works.
 - **Agent settings** in `agents.<id>`: name, avatar, own chat (on by default), `autostart`, and scheduled `prompts`.
 - **Confined agents**: `agents.<id>.sandbox` runs an agent in bubblewrap, with only its folder, its state and what `allow` grants. See [SECURITY.md](docs/SECURITY.md).
 - **Chat gate**: `programs.herdr.matrix.gate` and `herdr-matrix chats`. Agents read and send in your bridged chats, and only the gate holds your token.

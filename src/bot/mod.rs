@@ -19,7 +19,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::herdr::{self, Agent, Herdr, RunHerdr, Status, Turn};
-use crate::kind::{self, Kind, pi};
+use crate::kind::{self, Kind};
 use crate::matrix::{Api as _, As, Matrix};
 use crate::render::{EVENT_MAX, chunks, cut, escape, md, plain, screen_size, size};
 use crate::state::{Away, Chat, State, Store, Thread};
@@ -1028,11 +1028,10 @@ impl Bot {
                     kind::confined_turn(kind, &sandbox.state)
                 };
             }
-        } else if a.kind == Kind::Pi
-            && pi::reported(a).is_none()
+        } else if kind::by_folder(a)
             && others
                 .iter()
-                .any(|b| b.kind == Kind::Pi && pi::reported(b).is_none())
+                .any(|b| b.kind == a.kind && kind::by_folder(b))
         {
             return None;
         }

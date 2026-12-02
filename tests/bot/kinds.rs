@@ -1,5 +1,6 @@
 //! Agents of other kinds than Claude Code: pi's answers come from its
-//! session file; a kind without a reader shows its screen.
+//! session file, OpenCode's from its database; a kind without a reader
+//! shows its screen.
 
 use std::fs;
 use std::io::Write as _;
@@ -282,6 +283,170 @@ fn slash_command_to_a_kind_without_a_reader_shows_its_screen() {
         t.herdr.did("send-keys"),
         vec![c(&["agent", "send-keys", "wA:p1", "esc"])]
     );
+}
+
+/// The database OpenCode 1.15.10 wrote in `/tmp/hm-opencode/work`: a
+/// plain answer, then a text, a tool call that reads a file, and a text.
+const OPENCODE: &[u8] = include_bytes!("../fixtures/opencode/opencode.db");
+const OPENCODE_CWD: &str = "/tmp/hm-opencode/work";
+/// The user message of the tool turn, and the part that ends its first step
+const TOOL_PROMPT: &str = "msg_22f2b0093001LCaJGTk2H7T4oD";
+const FIRST_STEP: &str = "prt_22f2c04d1001oTWjqkXsJiwZCH";
+
+fn sql(db: &Path, sql: &str) {
+    let ran = std::process::Command::new("sqlite3")
+        .arg(db)
+        .arg(sql)
+        .output()
+        .expect("sqlite3");
+    assert!(ran.status.success(), "{ran:?}");
+}
+
+/// The fixture at `db` as it was before the tool turn; the whole one
+/// beside it, whose rows `grow` adds.
+fn opencode_db(db: &Path) {
+    fs::create_dir_all(db.parent().expect("a directory")).expect("mkdir");
+    fs::write(db, OPENCODE).expect("write");
+    fs::write(db.with_extension("whole"), OPENCODE).expect("write");
+    sql(
+        db,
+        &format!(
+            "DELETE FROM part WHERE message_id >= '{TOOL_PROMPT}';
+             DELETE FROM message WHERE id >= '{TOOL_PROMPT}';"
+        ),
+    );
+}
+
+/// Adds the rows of the whole fixture to `db`, up to the part `last`.
+fn grow(db: &Path, last: &str) {
+    let whole = db.with_extension("whole");
+    sql(
+        db,
+        &format!(
+            "ATTACH '{}' AS f;
+             INSERT OR IGNORE INTO message SELECT * FROM f.message
+               WHERE id <= (SELECT message_id FROM f.part WHERE id = '{last}');
+             INSERT OR IGNORE INTO part SELECT * FROM f.part WHERE id <= '{last}';",
+            whole.display()
+        ),
+    );
+}
+
+/// `panes` are OpenCode agents in the folder of the fixture, read as the
+/// bot reads them; the path of their database, before the tool turn.
+fn opencode(t: &mut T, panes: &[&str]) -> PathBuf {
+    let mut herdr = t.herdr.0.borrow_mut();
+    for pane in panes {
+        herdr.kinds.insert((*pane).into(), "opencode".into());
+        herdr.cwd.insert((*pane).into(), OPENCODE_CWD.into());
+    }
+    drop(herdr);
+    let home = t.dir.path().join("home");
+    let db = home.join(".local/share/opencode/opencode-stable.db");
+    opencode_db(&db);
+    t.bot.deps_mut().answer = Box::new(move |a| kind::turn(a, Some(&home)));
+    db
+}
+
+#[test]
+fn opencode_turn_posts_progress_and_its_last_message() {
+    let mut t = T::new();
+    let db = opencode(&mut t, &["wA:p1"]);
+    t.set("wA:p1", "idle");
+    t.poll();
+    t.tell("Read the note please");
+    t.set("wA:p1", "working");
+    t.poll();
+    grow(&db, FIRST_STEP);
+    t.poll();
+    assert!(t.new_msgs().is_empty(), "{:?}", t.new_msgs());
+    grow(&db, "prt_~");
+    t.poll();
+    t.set("wA:p1", "idle");
+    t.poll();
+    t.poll();
+    assert_eq!(
+        t.new_msgs(),
+        [
+            "I will read the file note.txt from the current directory.\n\n",
+            "hello fixture"
+        ]
+    );
+    assert_eq!(
+        t.matrix.sent_key("msgtype", None)[t.start..],
+        ["m.notice", "m.text"]
+    );
+}
+
+#[test]
+fn confined_opencode_turn_comes_from_its_data_directory() {
+    let mut t = T::new();
+    t.herdr
+        .0
+        .borrow_mut()
+        .cwd
+        .insert("wA:p1".into(), "/w/a".into());
+    let state = t.dir.path().join("state/nora/opencode");
+    t.bot.deps_mut().agents = vec![AgentSettings {
+        cwd: "/w/a".into(),
+        kind: Kind::OpenCode,
+        sandbox: Some(Sandbox {
+            id: "nora".into(),
+            state: state.clone(),
+            uploads: t.uploads().join("nora"),
+            files: t.files().join("agents/nora"),
+            reactions: None,
+        }),
+        ..AgentSettings::default()
+    }];
+    t.said("wA:p1", &[("u1", "from elsewhere")], None);
+    let db = state.join("data/opencode/opencode-stable.db");
+    opencode_db(&db);
+    grow(&db, "prt_~");
+    t.working_then("idle", "wA:p1");
+    assert_eq!(t.new_msgs(), ["hello fixture"]);
+}
+
+#[test]
+fn opencode_noop_posts_nothing_and_last_shows_it() {
+    let mut t = T::new();
+    let db = opencode(&mut t, &["wA:p1"]);
+    t.set("wA:p1", "idle");
+    t.poll();
+    t.tell("Anything new?");
+    t.set("wA:p1", "working");
+    t.poll();
+    grow(&db, "prt_~");
+    sql(
+        &db,
+        "DELETE FROM part WHERE id = 'prt_22f2c00fe001BG5Y8dmHeAeQo8';
+         UPDATE part SET data = json_set(data, '$.text', 'NOOP')
+           WHERE id = 'prt_22f2c7139001oHNV64KdykTD0r';",
+    );
+    t.set("wA:p1", "idle");
+    t.poll();
+    t.poll();
+    assert!(t.new_msgs().is_empty(), "{:?}", t.new_msgs());
+    assert!(t.bot.state().pending.is_empty());
+    t.tell("!last");
+    assert_eq!(t.new_msgs(), ["NOOP"]);
+}
+
+#[test]
+fn two_opencode_agents_in_one_folder_show_their_screens() {
+    let mut t = T::new();
+    let db = opencode(&mut t, &["wA:p1", "wA:p2"]);
+    grow(&db, "prt_~");
+    t.set("wA:p1", "idle");
+    t.set("wA:p2", "idle");
+    t.poll();
+    t.tell("!attach wA:p1");
+    t.tell("Hello");
+    t.set("wA:p1", "working");
+    t.poll();
+    t.set("wA:p1", "idle");
+    t.poll();
+    assert_eq!(t.last_msg(), "screen of wA:p1");
 }
 
 #[test]

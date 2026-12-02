@@ -72,6 +72,7 @@
               rustfmt
               rust-analyzer
               pre-commit
+              sqlite
             ];
             shellHook = config.pre-commit.installationScript;
           };
@@ -312,8 +313,9 @@
                       specialArgs = { inherit pkgs; };
                     }).options.programs.herdr.matrix;
                 }).optionsJSON;
-              # The unit: `"`, `\\` and `%` escaped for systemd, tools on PATH and
-              # the model service only with a model; the command on the user's PATH;
+              # The unit: `"`, `\\` and `%` escaped for systemd, `sqlite3` on PATH,
+              # other tools and the model service only with a model; the command
+              # on the user's PATH;
               # the token from either file; the old names of `ownChat` with a warning
               module-config =
                 let
@@ -348,6 +350,7 @@
                   && (service bare).Unit.Wants == [ ]
                   && !(bare.systemd.user.services ? herdr-matrix-models)
                   && !(lib.hasInfix "whisper" (path bare))
+                  && lib.hasInfix "sqlite" (path bare)
                   && (service hears).Unit.Wants == [ "herdr-matrix-models.service" ]
                   && lib.hasInfix "whisper-cpp" (path hears)
                   && lib.hasInfix "ffmpeg" (path hears)
@@ -611,8 +614,19 @@
                   unguided = nora { enable = true; guide = false; } { };
                   owned = nora { enable = true; files."CLAUDE.md" = "/c.md"; } { };
                   piOwned = nora { enable = true; files."CLAUDE.md" = "/c.md"; } { kind = "pi"; };
+                  opencode = nora { enable = true; } { kind = "opencode"; };
+                  ocState = "/home/u/.local/state/herdr-matrix/agents/nora/opencode";
+                  # The kinds of the option are those of the table
+                  labels = ((lib.evalModules {
+                    modules = [ self.homeModules.default { _module.check = false; } ];
+                    specialArgs = { inherit pkgs; };
+                  }).options.programs.herdr.matrix.agents.type.getSubOptions [ ]).kind.type.functor.payload.values;
                 in
-                assert ok full
+                assert labels == lib.attrNames (lib.importJSON "${self}/src/kind/kinds.json")
+                && labels == [ "claude" "opencode" "pi" ]
+                && ok opencode
+                && ok (nora { program = [ "opencode" ]; } { kind = "opencode"; })
+                && ok full
                 && ok bare
                 && map lib.getName full.home.packages == [ "herdr-matrix" "herdr-matrix-agent-nora" ]
                 && unconfined "sandbox.allow.sendFiles is set" (nora { allow.sendFiles = false; } { })
@@ -736,6 +750,20 @@
                     grep -qF -- "$want" "$pi" || { echo "missing: $want"; exit 1; }
                   done
                   if grep -qF -- CLAUDE_CONFIG_DIR "$pi"; then exit 1; fi
+                  jq -e '.[0].kind == "opencode" and .[0].sandbox.state == "${ocState}"' ${file opencode}
+                  opencode=${wrapper opencode}
+                  for want in \
+                    "--bind ${ocState} ${ocState}" \
+                    "--setenv HOME /home/u --setenv XDG_CACHE_HOME ${ocState}/cache --setenv XDG_CONFIG_HOME ${ocState}/config --setenv XDG_DATA_HOME ${ocState}/data --setenv XDG_STATE_HOME ${ocState}/state --setenv HERDR_AGENT opencode" \
+                    "if [ ! -L ${ocState}/config/opencode/AGENTS.md ] && [ ! -s ${ocState}/config/opencode/AGENTS.md ]; then" \
+                    "guide=(--ro-bind ${guide} ${ocState}/config/opencode/AGENTS.md)" \
+                    "-- opencode \"\$@\""
+                  do
+                    grep -qF -- "$want" "$opencode" || { echo "missing: $want"; exit 1; }
+                  done
+                  for absent in CLAUDE_CONFIG_DIR PI_CODING_AGENT_DIR; do
+                    if grep -qF -- "$absent" "$opencode"; then echo "present: $absent"; exit 1; fi
+                  done
                   for want in \
                     "if [ ! -L ${piState}/AGENTS.md ] && [ ! -s ${piState}/AGENTS.md ] && [ ! -L ${piState}/AGENTS.MD ] && [ ! -s ${piState}/AGENTS.MD ] && [ ! -L ${piState}/CLAUDE.md ] && [ ! -s ${piState}/CLAUDE.md ] && [ ! -L ${piState}/CLAUDE.MD ] && [ ! -s ${piState}/CLAUDE.MD ]; then" \
                     "guide=(--ro-bind ${guide} ${piState}/AGENTS.md)"

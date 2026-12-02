@@ -7,8 +7,27 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::{TAIL, entries, newest, tail};
+use super::{Reader, TAIL, entries, newest, newest_session, tail};
 use crate::herdr::{Agent, Turn};
+
+/// Reads the session file herdr reports, else the newest of the agent's
+/// folder; a confined agent's newest one in `sessions` of its state
+/// directory.
+pub struct Pi;
+
+impl Reader for Pi {
+    fn turn(&self, agent: &Agent, home: Option<&Path>) -> Option<Turn> {
+        turn(agent, &home.map_or_else(dir, default_dir))
+    }
+
+    fn confined_turn(&self, state: &Path) -> Option<Turn> {
+        Some(parse(&newest_session(state, "sessions")?))
+    }
+
+    fn by_folder(&self, agent: &Agent) -> bool {
+        reported(agent).is_none()
+    }
+}
 
 /// What pi did since the last prompt, from the session file herdr reports,
 /// else the newest one of the agent's directory under `dir`, pi's own

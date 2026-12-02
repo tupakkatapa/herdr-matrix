@@ -1,14 +1,18 @@
-//! Kinds of agents, and a reader for each kind whose own record of a turn
-//! the bot knows: Claude Code's transcripts and pi's sessions.
+//! Kinds of agents, as `kinds.json` names them, and a reader for each kind
+//! whose own record of a turn the bot knows: Claude Code's transcripts,
+//! pi's sessions and OpenCode's database.
 
 pub mod claude;
+pub mod opencode;
 pub mod pi;
 
 use std::fmt;
 use std::fs;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
+use indexmap::IndexMap;
 use serde::Deserialize;
 
 use crate::files::open_inside;
@@ -17,6 +21,22 @@ use crate::herdr::{Agent, Turn};
 /// Bytes of a session file read from its end
 pub const TAIL: u64 = 512 * 1024;
 
+/// The kinds by herdr's label; `module.nix` reads the same file
+static KINDS: LazyLock<IndexMap<String, Facts>> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("kinds.json")).expect("kinds.json is a table of kinds")
+});
+
+/// What `kinds.json` says of a kind that the bot needs.
+#[derive(Deserialize)]
+struct Facts {
+    /// The name the chat gives it
+    name: String,
+    program: String,
+    /// The variables of its state directory, each a path under it, empty
+    /// for the directory itself
+    variables: IndexMap<String, String>,
+}
+
 /// The agent program in a pane, as herdr names it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "String")]
@@ -24,26 +44,59 @@ pub enum Kind {
     #[default]
     Claude,
     Pi,
+    OpenCode,
     Other(String),
 }
+
+/// The kinds with a reader
+const READ: [Kind; 3] = [Kind::Claude, Kind::Pi, Kind::OpenCode];
 
 impl Kind {
     #[must_use]
     pub fn parse(label: &str) -> Self {
-        match label {
-            "claude" => Self::Claude,
-            "pi" => Self::Pi,
-            other => Self::Other(other.to_owned()),
+        READ.into_iter()
+            .find(|kind| kind.label() == label)
+            .unwrap_or_else(|| Self::Other(label.to_owned()))
+    }
+
+    /// herdr's name of it.
+    #[must_use]
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Claude => "claude",
+            Self::Pi => "pi",
+            Self::OpenCode => "opencode",
+            Self::Other(label) => label,
         }
+    }
+
+    fn facts(&self) -> Option<&'static Facts> {
+        KINDS.get(self.label())
     }
 
     /// The command that starts it.
     #[must_use]
     pub fn program(&self) -> &str {
+        self.facts().map_or(self.label(), |f| f.program.as_str())
+    }
+
+    /// The directory `variable` names in `state`, the state directory of a
+    /// confined agent of this kind.
+    fn dir(&self, variable: &str, state: &Path) -> Option<PathBuf> {
+        let below = self.facts()?.variables.get(variable)?;
+        Some(if below.is_empty() {
+            state.to_path_buf()
+        } else {
+            state.join(below)
+        })
+    }
+
+    fn reader(&self) -> Option<&'static dyn Reader> {
         match self {
-            Self::Claude => "claude",
-            Self::Pi => "pi",
-            Self::Other(label) => label,
+            Self::Claude => Some(&claude::Claude),
+            Self::Pi => Some(&pi::Pi),
+            Self::OpenCode => Some(&opencode::OpenCode),
+            Self::Other(_) => None,
         }
     }
 }
@@ -63,35 +116,59 @@ impl TryFrom<String> for Kind {
 /// The name the chat gives it.
 impl fmt::Display for Kind {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str(match self {
-            Self::Claude => "Claude Code",
-            other => other.program(),
-        })
+        f.write_str(
+            self.facts()
+                .map_or(self.label(), |facts| facts.name.as_str()),
+        )
     }
+}
+
+/// How the bot reads the record of a turn that agents of one kind keep.
+/// Each message of a turn has an id that stays the same while the record
+/// grows, as the bot posts a message once by its id. A kind without an id
+/// of its own for a message takes one from where the message starts in
+/// the record, never from where it ends.
+trait Reader {
+    /// What `agent`, as herdr lists it, did since the last prompt; None
+    /// when its record is not found. `home` stands for `$HOME`, and for
+    /// the variables of the kind's own directories.
+    fn turn(&self, agent: &Agent, home: Option<&Path>) -> Option<Turn>;
+
+    /// What a confined agent did since the last prompt, from its newest
+    /// session in `state`, its state directory. The agent writes there:
+    /// what it holds is read as untrusted.
+    fn confined_turn(&self, state: &Path) -> Option<Turn>;
+
+    /// True when the record of `agent` is found by its folder, with no id
+    /// from herdr: two such agents in one folder cannot be told apart.
+    fn by_folder(&self, agent: &Agent) -> bool;
 }
 
 /// What the agent did since the last prompt, from its own record; None for
-/// a kind without a reader. `home` stands for `$HOME`, and for pi's
-/// variable too.
+/// a kind without a reader. `home` stands for `$HOME`, and for the
+/// variables of the kind's own directories.
 #[must_use]
 pub fn turn(agent: &Agent, home: Option<&Path>) -> Option<Turn> {
-    match agent.kind {
-        Kind::Claude => claude::turn(agent, home),
-        Kind::Pi => pi::turn(agent, &home.map_or_else(pi::dir, pi::default_dir)),
-        Kind::Other(_) => None,
-    }
+    agent.kind.reader()?.turn(agent, home)
 }
 
-/// What a confined agent of `kind` did since the last prompt, from the
-/// newest session file in `state`, its state directory. The agent writes
-/// there: no symlink is followed and only regular files are read.
+/// What a confined agent of `kind` did since the last prompt, from its
+/// state directory `state`.
 #[must_use]
 pub fn confined_turn(kind: &Kind, state: &Path) -> Option<Turn> {
-    let (sessions, parse): (&str, fn(&str) -> Turn) = match kind {
-        Kind::Claude => ("projects", claude::parse),
-        Kind::Pi => ("sessions", pi::parse),
-        Kind::Other(_) => return None,
-    };
+    kind.reader()?.confined_turn(state)
+}
+
+/// True when the record of `agent` is found by its folder alone: another
+/// agent of its kind there would read the same record.
+#[must_use]
+pub fn by_folder(agent: &Agent) -> bool {
+    agent.kind.reader().is_some_and(|r| r.by_folder(agent))
+}
+
+/// The end of the newest session file two levels below `sessions` in
+/// `state`. No symlink is followed and only regular files are read.
+fn newest_session(state: &Path, sessions: &str) -> Option<String> {
     let sessions = state.join(sessions);
     if !fs::symlink_metadata(&sessions).ok()?.is_dir() {
         return None;
@@ -101,7 +178,7 @@ pub fn confined_turn(kind: &Kind, state: &Path) -> Option<Turn> {
             .filter(|dir| dir.file_type().is_ok_and(|t| t.is_dir()))
             .flat_map(|dir| entries(&dir.path()).collect::<Vec<_>>()),
     )?;
-    Some(parse(&tail(open_inside(state, &newest).ok()?, TAIL)?))
+    tail(open_inside(state, &newest).ok()?, TAIL)
 }
 
 /// The entries of a directory, but hidden ones.
@@ -170,5 +247,34 @@ mod tests {
             [Kind::Claude, Kind::Pi, Kind::parse("codex")].map(|k| k.to_string()),
             ["Claude Code", "pi", "codex"]
         );
+    }
+
+    #[test]
+    fn each_kind_of_the_table_has_a_reader_and_the_reverse() {
+        let labels: Vec<String> = KINDS.keys().cloned().collect();
+        assert_eq!(labels, READ.map(|k| k.label().to_owned()));
+        for kind in READ {
+            assert!(kind.reader().is_some(), "{kind:?}");
+            assert_eq!(Kind::parse(kind.label()), kind);
+        }
+        assert_eq!(
+            READ.map(|k| (k.to_string(), k.program().to_owned())),
+            [
+                ("Claude Code".into(), "claude".into()),
+                ("pi".into(), "pi".into()),
+                ("OpenCode".into(), "opencode".into())
+            ]
+        );
+        let state = Path::new("/s");
+        assert_eq!(
+            Kind::Pi.dir("PI_CODING_AGENT_DIR", state),
+            Some(state.into())
+        );
+        assert_eq!(
+            Kind::OpenCode.dir("XDG_DATA_HOME", state),
+            Some(state.join("data"))
+        );
+        assert_eq!(Kind::Claude.dir("XDG_DATA_HOME", state), None);
+        assert_eq!(Kind::parse("codex").dir("HOME", state), None);
     }
 }

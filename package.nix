@@ -1,5 +1,6 @@
 { rustPlatform
 , lib
+, sqlite
 }:
 let
   manifest = (lib.importTOML ./Cargo.toml).package;
@@ -19,6 +20,9 @@ rustPlatform.buildRustPackage {
   ];
 
   cargoLock.lockFile = ./Cargo.lock;
+
+  # The OpenCode reader's tests run it
+  nativeCheckInputs = [ sqlite ];
 
   postInstall = ''
     install -Dm644 docs/guide.md $out/share/herdr-matrix/guide.md

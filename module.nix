@@ -43,18 +43,30 @@ let
       };
     };
   };
-  # The variable that names the state directory of each kind
-  stateVariable = { claude = "CLAUDE_CONFIG_DIR"; pi = "PI_CODING_AGENT_DIR"; };
-  # The files in the state directory that each kind reads as its own
-  # instructions; pi reads the first that exists
-  instructionFiles = { claude = [ "CLAUDE.md" ]; pi = [ "AGENTS.md" "AGENTS.MD" "CLAUDE.md" "CLAUDE.MD" ]; };
+  # The kinds by herdr's label, as the bot knows them: the name the chat
+  # shows, the program, the variables of the state directory with a path in
+  # it each (empty for the directory itself), and the files in the state
+  # directory that the kind reads as its own instructions (pi reads the
+  # first that exists)
+  kinds = lib.importJSON ./src/kind/kinds.json;
+  code = name: "`${name}`";
+  # The kinds as the descriptions name them
+  kindNames = either (lib.catAttrs "name" (lib.attrValues kinds));
+  instructionsText = lib.concatStringsSep "; " (lib.mapAttrsToList
+    (_: k: "${either (map code k.instructions)} for ${k.name}")
+    kinds);
+  variablesText = lib.concatStringsSep "; " (lib.mapAttrsToList
+    (_: k: "for ${k.name}, " + sentence (lib.mapAttrsToList
+      (name: path: "${code name} is " + (if path == "" then "the state directory" else "${code path} in it"))
+      k.variables))
+    kinds);
   sandbox = kind: lib.types.submodule {
     options = {
       enable = lib.mkEnableOption "the sandbox: the command `herdr-matrix-agent-<name>` runs {option}`programs.herdr.matrix.agents.<name>.sandbox.program` in bubblewrap";
       program = lib.mkOption {
         type = lib.types.nonEmptyListOf lib.types.str;
-        default = [ kind ];
-        defaultText = lib.literalExpression ''[ kind ]'';
+        default = [ kinds.${kind}.program ];
+        defaultText = lib.literalMD "the program of {option}`programs.herdr.matrix.agents.<name>.kind`";
         example = [ "pi" "--provider" "ollama" "--model" "qwen3:8b" ];
         description = "The agent program and its arguments. A name is looked up in `PATH` inside the sandbox; a store path always works.";
       };
@@ -62,7 +74,7 @@ let
         type = lib.types.attrsOf lib.types.str;
         default = { };
         example = { ANTHROPIC_BASE_URL = "http://127.0.0.1:11434"; };
-        description = "Environment variables inside the sandbox. The agent gets only these, `HOME`, `PATH`, `TERM`, `LANG`, `HERDR_AGENT`, the variable of its state directory, and the variables of what {option}`programs.herdr.matrix.agents.<name>.sandbox.allow` grants. The values are in the Nix store: each user and each confined agent on the host can read them. Do not put a secret here.";
+        description = "Environment variables inside the sandbox. The agent gets only these, `HOME`, `PATH`, `TERM`, `LANG`, `HERDR_AGENT`, the variables of its state directory, and the variables of what {option}`programs.herdr.matrix.agents.<name>.sandbox.allow` grants. The values are in the Nix store: each user and each confined agent on the host can read them. Do not put a secret here.";
       };
       files = lib.mkOption {
         type = lib.types.attrsOf lib.types.path;
@@ -79,8 +91,8 @@ let
         type = lib.types.bool;
         default = true;
         description = ''
-          Give the agent {option}`programs.herdr.matrix.guide`, how the chat works, as its instructions: `CLAUDE.md` in the state directory for Claude Code, `AGENTS.md` for pi. The command binds it read-only at each start.
-          The command leaves it out when {option}`programs.herdr.matrix.agents.<name>.sandbox.files` sets an instruction file of the kind (`CLAUDE.md` for Claude Code; `AGENTS.md`, `AGENTS.MD`, `CLAUDE.md` or `CLAUDE.MD` for pi), and when such a file in the state directory is not empty or is a symlink. Then import or append the guide in that file.
+          Give the agent {option}`programs.herdr.matrix.guide`, how the chat works, as its instructions, in the state directory: ${sentence (lib.mapAttrsToList (_: k: "${code (lib.head k.instructions)} for ${k.name}") kinds)}. The command binds it read-only at each start.
+          The command leaves it out when {option}`programs.herdr.matrix.agents.<name>.sandbox.files` sets an instruction file of the kind (${instructionsText}), and when such a file in the state directory is not empty or is a symlink. Then import or append the guide in that file.
         '';
       };
       allow = {
@@ -151,9 +163,9 @@ let
         '';
       };
       kind = lib.mkOption {
-        type = lib.types.enum [ "claude" "pi" ];
+        type = lib.types.enum (lib.attrNames kinds);
         default = "claude";
-        description = "The agent program: Claude Code or pi. `!new` starts it in {option}`programs.herdr.matrix.agents.<name>.cwd`. It sets the default of {option}`programs.herdr.matrix.agents.<name>.sandbox.program` and the state directory in the sandbox. For an agent without a sandbox, the bot takes the kind from herdr.";
+        description = "The agent program: ${kindNames}. `!new` starts it in {option}`programs.herdr.matrix.agents.<name>.cwd`. It sets the default of {option}`programs.herdr.matrix.agents.<name>.sandbox.program` and the state directory in the sandbox. For an agent without a sandbox, the bot takes the kind from herdr.";
       };
       displayName = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
@@ -212,7 +224,7 @@ let
           The confinement of the agent. Without {option}`programs.herdr.matrix.agents.<name>.sandbox.enable`, the agent has full trust: it runs as this user and can do what this user can.
           With it, the command `herdr-matrix-agent-<name>` runs {option}`programs.herdr.matrix.agents.<name>.sandbox.program` in bubblewrap, and `!new` starts it for {option}`programs.herdr.matrix.agents.<name>.cwd`. Start it in a pane with `exec herdr-matrix-agent-<name>`, or let {option}`programs.herdr.matrix.agents.<name>.autostart` start it. An agent started without the command is not confined.
           Inside, the agent has {option}`programs.herdr.matrix.agents.<name>.cwd` and its own state directory, read and write; the Nix store, `/etc`, `/run/current-system` and {option}`programs.herdr.matrix.agents.<name>.sandbox.allow.readPaths`, read-only; an empty `/tmp` and home; no other process of the host; and only what {option}`programs.herdr.matrix.agents.<name>.sandbox.allow` grants.
-          Its state directory is `$XDG_STATE_HOME/herdr-matrix/agents/<name>/<kind>`, in `CLAUDE_CONFIG_DIR` for Claude Code and `PI_CODING_AGENT_DIR` for pi. Files from the owner are in `$XDG_CACHE_HOME/herdr-matrix/agents/<name>`, read-only.
+          Its state directory is `$XDG_STATE_HOME/herdr-matrix/agents/<name>/<kind>`. Variables of the kind name it or directories in it: ${variablesText}. Files from the owner are in `$XDG_CACHE_HOME/herdr-matrix/agents/<name>`, read-only.
           `HERDR_AGENT` names the kind, so herdr knows the agent.
           `!new` and a start by hand run this user's shell in {option}`programs.herdr.matrix.agents.<name>.cwd` before the command starts. A shell hook that runs code from the folder, such as direnv with an allowed `.envrc`, runs it outside the sandbox.
         '';
@@ -255,7 +267,7 @@ let
   chats = s: s.allow.chats.read || s.allow.chats.send;
   customised = a:
     let s = a.sandbox; in
-    lib.optional (s.program != [ a.kind ]) "sandbox.program"
+    lib.optional (s.program != [ kinds.${a.kind}.program ]) "sandbox.program"
     ++ lib.optional (s.environment != { }) "sandbox.environment"
     ++ lib.optional (s.files != { }) "sandbox.files"
     ++ lib.optional (!s.guide) "sandbox.guide"
@@ -271,6 +283,7 @@ let
   show = lib.generators.toPretty { multiline = false; };
   agentOption = id: "programs.herdr.matrix.agents.${lib.strings.escapeNixIdentifier id}";
   sentence = xs: if lib.length xs < 2 then lib.concatStrings xs else "${lib.concatStringsSep ", " (lib.init xs)} and ${lib.last xs}";
+  either = xs: if lib.length xs < 2 then lib.concatStrings xs else "${lib.concatStringsSep ", " (lib.init xs)} or ${lib.last xs}";
   # A name with each character outside `[A-Za-z0-9_-]` replaced by `-`
   rename = name: lib.concatMapStrings (c: if builtins.match "[A-Za-z0-9_-]" c != null then c else "-") (lib.stringToCharacters name);
   # As the bot's `safe_url`: the token goes in clear text over plain HTTP
@@ -286,8 +299,9 @@ let
       s = a.sandbox;
       p = confined id a.kind;
       ported = s.allow.ports != { };
-      instructions = map (name: "${p.state}/${name}") instructionFiles.${a.kind};
-      guided = s.guide && !lib.any (name: s.files ? ${name}) instructionFiles.${a.kind};
+      k = kinds.${a.kind};
+      instructions = map (name: "${p.state}/${name}") k.instructions;
+      guided = s.guide && !lib.any (name: s.files ? ${name}) k.instructions;
       home = config.home.homeDirectory;
       bind = flag: path: [ flag path path ];
       setenv = name: value: [ "--setenv" name value ];
@@ -308,7 +322,7 @@ let
         ++ lib.concatMap (bind "--ro-bind") s.allow.readPaths
         ++ [ "--chdir" a.cwd ]
         ++ setenv "HOME" home
-        ++ setenv stateVariable.${a.kind} p.state
+        ++ lib.concatLists (lib.mapAttrsToList (name: path: setenv name (if path == "" then p.state else "${p.state}/${path}")) k.variables)
         ++ setenv "HERDR_AGENT" a.kind
         ++ lib.optionals (chats s) (setenv "HERDR_MATRIX_GATE_SOCKET" "${p.gate}/socket")
         ++ lib.optionals s.allow.sendFiles (setenv "HERDR_MATRIX_UPLOADS" p.uploads)
@@ -826,7 +840,7 @@ in
           ExecStart = lib.getExe cfg.matrix.package;
           # `%t` is systemd's, the runtime directory
           Environment = lib.optional speaks "\"HERDR_MATRIX_SPEAK_SOCKET=%t/${speakSocket}\"" ++ lib.mapAttrsToList env ({
-            PATH = lib.makeBinPath ([ cfg.package ]
+            PATH = lib.makeBinPath ([ cfg.package pkgs.sqlite ]
               ++ lib.optional (transcribes || speaks) pkgs.ffmpeg-headless
               ++ lib.optional transcribes cfg.matrix.transcribe.package);
             HERDR_MATRIX_STATE = stateDir;

@@ -6,8 +6,26 @@ use std::path::{Path, PathBuf};
 use indexmap::IndexMap;
 use serde_json::Value;
 
-use super::{TAIL, tail};
+use super::{Reader, TAIL, newest_session, tail};
 use crate::herdr::{Agent, Questions, Session, Turn};
+
+/// Reads the transcript of the session herdr reports; a confined agent's
+/// newest one in `projects` of its state directory.
+pub struct Claude;
+
+impl Reader for Claude {
+    fn turn(&self, agent: &Agent, home: Option<&Path>) -> Option<Turn> {
+        turn(agent, home)
+    }
+
+    fn confined_turn(&self, state: &Path) -> Option<Turn> {
+        Some(parse(&newest_session(state, "projects")?))
+    }
+
+    fn by_folder(&self, _: &Agent) -> bool {
+        false
+    }
+}
 
 /// What Claude did since the last prompt, from its transcript. None for
 /// other agents.

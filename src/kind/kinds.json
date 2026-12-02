@@ -1,0 +1,25 @@
+{
+  "claude": {
+    "name": "Claude Code",
+    "program": "claude",
+    "variables": { "CLAUDE_CONFIG_DIR": "" },
+    "instructions": ["CLAUDE.md"]
+  },
+  "pi": {
+    "name": "pi",
+    "program": "pi",
+    "variables": { "PI_CODING_AGENT_DIR": "" },
+    "instructions": ["AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"]
+  },
+  "opencode": {
+    "name": "OpenCode",
+    "program": "opencode",
+    "variables": {
+      "XDG_CONFIG_HOME": "config",
+      "XDG_DATA_HOME": "data",
+      "XDG_STATE_HOME": "state",
+      "XDG_CACHE_HOME": "cache"
+    },
+    "instructions": ["config/opencode/AGENTS.md"]
+  }
+}

@@ -21,12 +21,24 @@ A Matrix chat with the coding agents that [herdr](https://github.com/ogulcanceli
 - **Settings per agent**: the name, picture, own chat and start of the agent that works in a folder
 - **Chats for the agents**: agents read, search and send in your bridged chats, through a gate that alone holds your token; see [SECURITY.md](docs/SECURITY.md#chats-for-the-agents)
 - **Confined agents**: an agent in a bubblewrap sandbox gets only what you grant; see [SECURITY.md](docs/SECURITY.md#confined-agents)
-- **Agent kinds**: full support for Claude Code and pi; the screen of each other agent that herdr knows
+- **Agent kinds**: Claude Code, pi and OpenCode, as the table below shows; the screen of each other agent that herdr knows
 - **Agent guide**: `herdr-matrix guide` tells an agent how the chat works
+
+What works per kind. `Untested` means that no test and no real run showed it yet; see [Agent kinds](docs/REFERENCE.md#agent-kinds).
+
+| Feature | Claude Code | pi | OpenCode |
+|---|---|---|---|
+| Prompts, keys, `!screen` and `!stop` | Yes | Yes | Untested |
+| Progress and the last message of a turn | Yes | Yes | Yes |
+| Silent `NOOP` turns | Yes | Yes | Yes |
+| Questions of the agent | Yes | No | Untested |
+| Permission prompts and other choices on the screen | Yes | No | Untested |
+| Files, voice and reactions | Yes | Yes | Untested |
+| Confined, with the guide as its instructions | Yes | Yes | Yes |
 
 ## How it works
 
-- An agent is a coding agent, Claude Code or pi, that runs in a pane of herdr. The bot runs beside herdr as your user, and talks with one Matrix user only: you, the `owner`.
+- An agent is a coding agent, such as Claude Code, pi or OpenCode, that runs in a pane of herdr. The bot runs beside herdr as your user, and talks with one Matrix user only: you, the `owner`.
 - The main chat is attached to one agent at a time. What you write goes to that agent. When only one agent runs, it counts as attached.
 - The name of the main chat shows the agent that `!attach` or `!new` attached, as `herdr → repo`. With no agent attached, it is `herdr` alone, also when only one agent runs. The name follows the agent when herdr renames it, and goes back to `herdr` when the agent ends or `!exit` closes it.
 - An agent with settings in `agents.<id>` gets a chat of its own when the bot starts it. `!chat <name>` gives any other agent a chat of its own, fixed to that agent. See [Own chats](docs/REFERENCE.md#own-chats).

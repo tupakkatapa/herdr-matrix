@@ -55,9 +55,9 @@ The detailed rules of the bot. [README.md](../README.md) explains the model and 
 The [agent guide](guide.md) is short, because the agent reads it in each session: what the chat shows, how to answer and to ask there, and the commands. Your own rules for the agent, such as its tone, go in its own instructions.
 
 - The read-only option `programs.herdr.matrix.guide` is its path in the package.
-- A confined agent gets it by default: `sandbox.guide` binds it read-only in the agent's state directory, as `CLAUDE.md` for Claude Code and `AGENTS.md` for pi. Each kind reads that file as its own instructions.
+- A confined agent gets it by default: `sandbox.guide` binds it read-only in the agent's state directory, as `CLAUDE.md` for Claude Code, `AGENTS.md` for pi and `config/opencode/AGENTS.md` for OpenCode. Each kind reads that file as its own instructions.
 - The command leaves the guide out when `sandbox.files` sets an instruction file of the kind (for pi: `AGENTS.md`, `AGENTS.MD`, `CLAUDE.md` or `CLAUDE.MD`), or when such a file in the state directory is not empty or is a symlink. Then put the guide in that file yourself, as for an agent without a sandbox. `/nix/store` is readable in the sandbox.
-- An agent without a sandbox gets the guide from you. Claude Code imports it with one `@<path>` line in `~/.claude/CLAUDE.md`. pi has no import: the guide is its `~/.pi/agent/AGENTS.md`, or you append it to yours.
+- An agent without a sandbox gets the guide from you. Claude Code imports it with one `@<path>` line in `~/.claude/CLAUDE.md`. pi has no import: the guide is its `~/.pi/agent/AGENTS.md`, or you append it to yours. For OpenCode, the guide is its `~/.config/opencode/AGENTS.md`, or you append it to yours.
 - Add the import line to the `CLAUDE.md` that you keep. Its path is the value of `programs.herdr.matrix.guide`:
 
   ```text
@@ -79,6 +79,8 @@ home.file.".claude/CLAUDE.md".text = builtins.readFile ./CLAUDE.md + ''
 home.file.".pi/agent/AGENTS.md".source = config.programs.herdr.matrix.guide;
 # pi, with an AGENTS.md of your own
 home.file.".pi/agent/AGENTS.md".source = pkgs.concatText "AGENTS.md" [ ./AGENTS.md config.programs.herdr.matrix.guide ];
+# OpenCode
+xdg.configFile."opencode/AGENTS.md".source = config.programs.herdr.matrix.guide;
 ```
 
 ## Choices
@@ -426,29 +428,37 @@ herdr-matrix prompt --cwd <dir> <text>...
 
 ## Agent kinds
 
-The bot works with every agent that herdr knows: it sends prompts and keys, and it shows the status and the screen. It reads the answers of Claude Code and pi from their own session files. An agent of another kind posts its screen at the end of a turn.
+The bot works with every agent that herdr knows: it sends prompts and keys, and it shows the status and the screen. It reads the answers of Claude Code and pi from their own session files, and those of OpenCode from its database. An agent of another kind posts its screen at the end of a turn.
 
-herdr names the kind of each agent. `agents.<id>.kind` (`"claude"`, the default, or `"pi"`) sets what `!new` starts in the folder, and the program and state directory of a confined agent.
+herdr names the kind of each agent. `agents.<id>.kind` (`"claude"`, the default, `"pi"` or `"opencode"`) sets what `!new` starts in the folder, and the program and state directory of a confined agent. `src/kind/kinds.json` holds what the bot and the module know of each kind.
 
-What carries over to pi:
+What carries over to pi and OpenCode. `Untested` means that no test and no real run showed it yet.
 
-| Feature | pi | Note |
-|---|---|---|
-| Messages in, with `[Matrix]` | Yes | A text that starts with `/` goes bare, as for Claude; pi runs it as its own command |
-| Progress and final answer | Yes | pi writes each message when it ends, so progress comes per message |
-| Silent `NOOP` turns | Yes | |
-| Files from the owner | Yes | The path is in the prompt; pi reads it with its `read` tool |
-| Files to the owner | Yes | `herdr-matrix send`, as for any pane |
-| Reactions | Yes | `herdr-matrix react`, as for any pane; your reactions come as notes |
-| Voice | Yes | |
-| `!away`, `!here`, notices | Yes | |
-| Prompts on a schedule | Yes | A prompt that starts with `!` runs as a shell command in pi; do not write one |
-| `!stop`, `!screen`, `!last`, `!attach`, `!chat` | Yes | |
-| Choices and permission prompts | No | pi has none: it runs its tools without asking. A dialog of a pi extension shows on `!screen` only |
-| Blocked state | No | herdr learns it only from pi's herdr extension, which needs herdr's socket |
-| A branch made with `/tree` | Partly | The bot reads the file in order; after a jump to an older point it can show a message of the other branch |
+| Feature | pi | OpenCode | Note |
+|---|---|---|---|
+| Messages in, with `[Matrix]` | Yes | Untested | A text that starts with `/` goes bare, as for Claude; pi runs it as its own command |
+| Progress and final answer | Yes | Yes | pi writes each message when it ends, so progress comes per message. OpenCode writes a text when it starts and again when it ends; the bot posts it once it ends |
+| Silent `NOOP` turns | Yes | Yes | |
+| Files from the owner | Yes | Untested | The path is in the prompt; pi reads it with its `read` tool |
+| Files to the owner | Yes | Untested | `herdr-matrix send`, as for any pane |
+| Reactions | Yes | Untested | `herdr-matrix react`, as for any pane; your reactions come as notes |
+| Voice | Yes | Untested | |
+| `!away`, `!here`, notices | Yes | Untested | |
+| Prompts on a schedule | Yes | Untested | A prompt that starts with `!` runs as a shell command in pi; do not write one |
+| `!stop`, `!screen`, `!last`, `!attach`, `!chat` | Yes | Untested | |
+| Questions of the agent | No | Untested | OpenCode keeps an open question in memory, not in its database: a question can show only from the screen |
+| Choices and permission prompts | No | Untested | pi has none: it runs its tools without asking. A dialog of a pi extension shows on `!screen` only |
+| Blocked state | No | Untested | herdr learns it only from pi's herdr extension, which needs herdr's socket |
+| A branch or an undo in the session | Partly | Untested | pi: the bot reads the file in order; after a jump to an older point with `/tree` it can show a message of the other branch |
+| Confined, with the guide | Yes | Yes | |
 
 The bot reads the pi session that herdr reports, else the newest one for the agent's folder in `~/.pi/agent/sessions`. It does not read sessions that `PI_CODING_AGENT_DIR` or `--session-dir` puts elsewhere.
+
+The bot reads the OpenCode session that herdr reports, else the newest main session of the agent's folder, from `opencode/opencode-stable.db` in `$XDG_DATA_HOME`, else in `~/.local/share`. It does not read a database that the agent's own `XDG_DATA_HOME` puts elsewhere.
+
+- It runs `sqlite3` read-only and stops it after 2 s. The service of the bot has `sqlite3` on its `PATH`.
+- The bot knows the database of OpenCode 1.15.10. A database of another version with other tables gives no answer, and the journal says so once.
+- The answer of a turn is each text of OpenCode since your last message, once the text ends. The bot does not post OpenCode's thinking or its tool calls.
 
 A pi agent:
 
@@ -456,6 +466,19 @@ A pi agent:
 programs.herdr.matrix.agents.nora = {
   cwd = "${config.home.homeDirectory}/Workspace/nora";
   kind = "pi"; # default: "claude"
+};
+```
+
+A confined OpenCode agent keeps its configuration in `config/opencode` of its state directory. `sandbox.files` puts its `opencode.json` there:
+
+```nix
+programs.herdr.matrix.agents.olga = {
+  cwd = "${config.home.homeDirectory}/Workspace/olga";
+  kind = "opencode";
+  sandbox = {
+    enable = true;
+    files."config/opencode/opencode.json" = ./opencode.json;
+  };
 };
 ```
 

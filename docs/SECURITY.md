@@ -107,11 +107,11 @@ Home Manager puts the command `herdr-matrix-agent-nora` on your `PATH`. Start th
 Inside the sandbox, the agent has:
 
 - its `cwd`, read and write;
-- its own state directory, `$XDG_STATE_HOME/herdr-matrix/agents/nora/<kind>`, read and write, as `CLAUDE_CONFIG_DIR` for Claude Code or `PI_CODING_AGENT_DIR` for pi;
+- its own state directory, `$XDG_STATE_HOME/herdr-matrix/agents/nora/<kind>`, read and write, as `CLAUDE_CONFIG_DIR` for Claude Code or `PI_CODING_AGENT_DIR` for pi; for OpenCode, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME` and `XDG_CACHE_HOME` are `config`, `data`, `state` and `cache` in it;
 - files you send to it, in `$XDG_CACHE_HOME/herdr-matrix/agents/nora`, read-only;
 - the Nix store, `/etc`, `/run/current-system` and `allow.readPaths`, read-only;
 - an empty home and `/tmp`, its own `/proc` and `/dev`, and its terminal;
-- only the environment variables `HOME`, `PATH`, `TERM`, `LANG`, the variable of its state directory, `HERDR_AGENT`, `environment`, and those of its grants. `HERDR_AGENT` names the kind, so herdr knows the agent.
+- only the environment variables `HOME`, `PATH`, `TERM`, `LANG`, the variables of its state directory, `HERDR_AGENT`, `environment`, and those of its grants. `HERDR_AGENT` names the kind, so herdr knows the agent.
 
 It does not see the rest of your home, `/run/user`, `/run/agenix`, herdr's socket, the Nix daemon, the bot's files and queues, other agents' folders, or the processes of the host.
 
@@ -129,6 +129,16 @@ Each grant is one path that only this sandbox holds:
 - `allow.react`, on by default, gives `herdr-matrix react`. The reaction goes to the queue `$XDG_CACHE_HOME/herdr-matrix/reactions/nora`, and the bot puts it as the agent working in `cwd`, on a message that this agent got. The queue names the agent, never what the agent writes in it. The bot checks the emoji again.
 
 The bot reads the agent's answers from the newest session file in its state directory. It reads what the agent writes there and in its queue as untrusted: it follows no symlink and opens only regular files.
+
+A confined OpenCode agent writes its answers in an SQLite database, `data/opencode/opencode-stable.db` in its state directory. The bot reads it with the `sqlite3` program, in a process of its own, so a database that breaks `sqlite3` stops that process and not the bot:
+
+- The database is a regular file, with no symlink in its path below the state directory, and 256 MiB at most. Its log, the `-wal` file, is a regular file of 256 MiB at most, or absent.
+- `sqlite3` opens it read-only (`-readonly`), refuses a symlink (`-nofollow`), loads no extension and attaches no other file (`-safe`), and reads no `~/.sqliterc` (`-noinit`). The query runs with `trusted_schema` off, so the schema of the database cannot call a function with side effects.
+- The query reads only when `session`, `message` and `part` are tables. A view in their place gives no answer.
+- The bot stops `sqlite3` after 2 s. That poll gives no answer.
+- The database and its files belong to your user, so `sqlite3` can open its shared memory (`-shm`) to read a database in WAL mode. `sqlite3` does not follow a symlink there.
+
+The agent can change a directory of the path into a symlink between the check and the start of `sqlite3`. Then `sqlite3` reads another SQLite database that your user can read, with the same query and bounds. What it finds goes to your chat with the agent, not to the agent.
 
 The agent in the sandbox starts with a state directory of its own that holds only `files` and the guide.
 
