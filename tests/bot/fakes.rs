@@ -219,6 +219,8 @@ pub struct MatrixState {
     pub creators: HashMap<String, String>,
     /// How a room is joined; by invite by default
     pub join_rules: HashMap<String, String>,
+    /// More state events of a room
+    pub state: HashMap<String, Vec<Value>>,
     /// The messages the bot sent, by event id
     pub ids: Vec<String>,
     /// The reactions the bot put, by event id
@@ -584,6 +586,7 @@ impl Matrix for FakeMatrix {
                 json!({"type": "m.room.member", "sender": creator, "state_key": m,
                        "content": {"membership": "join"}})
             }));
+            events.extend(s.state.get(&room).into_iter().flatten().cloned());
             return Ok(Value::Array(events));
         }
         if let Some(answer) = s.event(method, path).or_else(|| s.page(path).map(Ok)) {
@@ -789,7 +792,7 @@ impl T {
                 owner: OWNER.into(),
                 herdr: Box::new(herdr),
                 now: Box::new(move || clock.get()),
-                answer: Box::new(move |a| answers.borrow().get(&a.pane_id).cloned()),
+                answer: Box::new(move |a| Ok(answers.borrow().get(&a.pane_id).cloned())),
                 transcribe: Some(Box::new(move |path| {
                     heard.borrow_mut().push(std::fs::read(path)?);
                     Ok(transcript.borrow().clone())
@@ -827,10 +830,37 @@ impl T {
         self.herdr.set(pane, status);
     }
 
+    /// `messages` since the last prompt `pane` got.
     pub fn said(&self, pane: &str, messages: &[(&str, &str)], question: Option<Value>) {
+        self.said_after(self.prompted_times(pane), pane, messages, question);
+    }
+
+    /// `messages` written before the last prompt `pane` got starts.
+    pub fn said_late(&self, pane: &str, messages: &[(&str, &str)]) {
+        let before = self.prompted_times(pane).saturating_sub(1);
+        self.said_after(before, pane, messages, None);
+    }
+
+    /// How many prompts `pane` got: the id of the last one's entry.
+    fn prompted_times(&self, pane: &str) -> usize {
+        self.herdr
+            .did("prompt")
+            .iter()
+            .filter(|c| c[2] == pane)
+            .count()
+    }
+
+    fn said_after(
+        &self,
+        prompt: usize,
+        pane: &str,
+        messages: &[(&str, &str)],
+        question: Option<Value>,
+    ) {
         self.answers.borrow_mut().insert(
             pane.into(),
             Turn {
+                prompt: Some(format!("p{prompt}")),
                 messages: messages
                     .iter()
                     .map(|(u, t)| (Some((*u).into()), (*t).into()))

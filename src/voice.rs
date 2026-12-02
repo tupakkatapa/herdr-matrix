@@ -116,6 +116,22 @@ pub fn hint(text: &str) -> (String, usize) {
     (hint, left)
 }
 
+/// True for a transcript without words: empty, or marks such as
+/// `[BLANK_AUDIO]` or `(silence)` alone.
+#[must_use]
+pub fn no_words(text: &str) -> bool {
+    let mut depth = 0_u32;
+    for c in text.chars() {
+        match c {
+            '[' | '(' => depth += 1,
+            ']' | ')' => depth = depth.saturating_sub(1),
+            c if depth == 0 && c.is_alphanumeric() => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
 /// Seconds as ffmpeg prints them, in ms; a negative or unreadable value
 /// is 0.
 fn millis(seconds: &str) -> u64 {
@@ -240,7 +256,8 @@ fn seconds(ms: u64) -> String {
 /// no speech is left out. With `bins.mark_unsure`, a word that whisper is
 /// unsure of shows as `[word?]`.
 ///
-/// With a GPU set, a run of whisper-cli that fails runs again on the CPU.
+/// A run of whisper-cli with the VAD model that fails runs again without
+/// it. With a GPU set, a run that fails then runs again on the CPU.
 ///
 /// # Errors
 /// When ffmpeg or whisper-cli fails.
@@ -254,12 +271,25 @@ pub fn whisper(
     let wav = suffixed(audio, ".wav");
     let mut pieces = Vec::new();
     let heard = hear(bins, audio, &wav, model, language, hint, &mut pieces);
-    for file in std::iter::once(&wav).chain(&pieces) {
-        if file.exists() {
-            fs::remove_file(file)?;
+    let removed = remove_all(std::iter::once(&wav).chain(&pieces));
+    let heard = heard?;
+    removed?;
+    Ok(heard)
+}
+
+/// Removes those of `files` that are there; the first failure is the
+/// error, after the others are removed.
+fn remove_all<'a>(files: impl IntoIterator<Item = &'a PathBuf>) -> Result<()> {
+    let mut removed = Ok(());
+    for file in files {
+        if let Err(err) = fs::remove_file(file)
+            && err.kind() != std::io::ErrorKind::NotFound
+            && removed.is_ok()
+        {
+            removed = Err(err.into());
         }
     }
-    heard
+    removed
 }
 
 /// [`whisper`] by way of `wav`, with each stretch of speech it cuts in
@@ -328,29 +358,35 @@ fn hear(
         if !hint.is_empty() {
             args.extend(["--prompt", hint]);
         }
-        if let Some(vad) = &vad {
-            args.extend(["--vad", "-vm", vad, "-vsd", &pause, "-vp", &pad]);
-        }
         // The JSON goes to stdout in place of the text
         if bins.mark_unsure {
             args.extend(["-ojf", "-of", "-"]);
         }
         let left = || deadline.saturating_duration_since(Instant::now());
+        // A VAD model that fails, such as a corrupt one or one that the build
+        // cannot use, must not lose the recording
+        let run = |on: &[&str]| {
+            let Some(vad) = &vad else {
+                return run_tool(&bins.whisper, &[&args[..], on].concat(), left());
+            };
+            let with_vad = ["--vad", "-vm", vad, "-vsd", &pause, "-vp", &pad];
+            run_tool(&bins.whisper, &[&args[..], on, &with_vad].concat(), left()).or_else(|err| {
+                eprintln!("error: {err}; heard again without VAD");
+                run_tool(&bins.whisper, &[&args[..], on].concat(), left())
+            })
+        };
         let device = bins.gpu.map(|gpu| gpu.to_string());
         let ran = match &device {
-            None => run_tool(&bins.whisper, &args, left())?,
-            Some(device) => {
-                let on_gpu = [&args[..], &["-dev", device]].concat();
-                match run_tool(&bins.whisper, &on_gpu, left()) {
-                    Ok(ran) => ran,
-                    // A GPU that is absent, full or broken must not lose
-                    // the recording
-                    Err(err) => {
-                        eprintln!("error: {err}; the CPU hears it");
-                        run_tool(&bins.whisper, &[&args[..], &["-ng"]].concat(), left())?
-                    }
+            None => run(&[])?,
+            Some(device) => match run(&["-dev", device]) {
+                Ok(ran) => ran,
+                // A GPU that is absent, full or broken must not lose the
+                // recording
+                Err(err) => {
+                    eprintln!("error: {err}; the CPU hears it");
+                    run(&["-ng"])?
                 }
-            }
+            },
         };
         let heard = if bins.mark_unsure {
             marked(&ran.stdout)?
@@ -480,12 +516,10 @@ pub fn speak(
     }
     let files = [".wav", ".ogg"].map(|suffix| suffixed(out, suffix));
     let encoded = encode(bins, &wav, &files, deadline);
-    for file in &files {
-        if file.exists() {
-            fs::remove_file(file)?;
-        }
-    }
-    Ok((encoded?, length))
+    let removed = remove_all(&files);
+    let encoded = encoded?;
+    removed?;
+    Ok((encoded, length))
 }
 
 /// `wav` in Ogg Opus by ffmpeg, by way of the wav and ogg `files`.
@@ -573,6 +607,9 @@ fn synthesize(socket: &Path, text: &str, deadline: Instant) -> Result<Vec<u8>> {
     Ok(body)
 }
 
+/// Bytes of a reply of the voice server at most: some 20 minutes of speech
+const REPLY_MAX: usize = 64 * 1024 * 1024;
+
 /// The position of `needle` in `data`.
 fn find(data: &[u8], needle: &[u8]) -> Option<usize> {
     data.windows(needle.len()).position(|w| w == needle)
@@ -582,6 +619,9 @@ fn find(data: &[u8], needle: &[u8]) -> Option<usize> {
 /// server closed the connection after it when `closed`.
 fn reply(data: &[u8], closed: bool) -> Result<Option<(u16, Vec<u8>)>> {
     let bad = |why: &str| Error::Tool(format!("the voice server: {why}"));
+    if data.len() > REPLY_MAX {
+        return Err(bad("the reply is too long"));
+    }
     let Some(end) = find(data, b"\r\n\r\n") else {
         return if closed {
             Err(bad("no reply"))
@@ -625,29 +665,34 @@ fn reply(data: &[u8], closed: bool) -> Result<Option<(u16, Vec<u8>)>> {
 }
 
 /// The body of the chunked `data` once its last chunk is there, else
-/// none.
+/// none. The chunks are copied once, when all are there.
 ///
 /// # Errors
 /// When `data` is no chunked body.
-fn dechunk(mut data: &[u8]) -> Result<Option<Vec<u8>>> {
+fn dechunk(data: &[u8]) -> Result<Option<Vec<u8>>> {
     let bad = || Error::Tool("the voice server: bad chunk".into());
-    let mut body = Vec::new();
+    let mut chunks = Vec::new();
+    let mut at = 0;
     loop {
-        let Some(eol) = find(data, b"\r\n") else {
+        let Some(eol) = find(&data[at..], b"\r\n") else {
             return Ok(None);
         };
-        let size = std::str::from_utf8(&data[..eol]).map_err(|_| bad())?;
+        let size = std::str::from_utf8(&data[at..at + eol]).map_err(|_| bad())?;
         let size = size.split(';').next().unwrap_or_default().trim();
         let size = usize::from_str_radix(size, 16).map_err(|_| bad())?;
-        data = &data[eol + 2..];
+        at += eol + 2;
         if size == 0 {
-            return Ok(Some(body));
+            return Ok(Some(chunks.concat()));
         }
-        let Some(chunk) = data.get(..size) else {
+        let end = at.checked_add(size).ok_or_else(bad)?;
+        let Some(eol) = data.get(end..).and_then(|rest| rest.get(..2)) else {
             return Ok(None);
         };
-        body.extend_from_slice(chunk);
-        data = data.get(size + 2..).unwrap_or_default();
+        if eol != b"\r\n" {
+            return Err(bad());
+        }
+        chunks.push(&data[at..end]);
+        at = end + 2;
     }
 }
 
@@ -851,6 +896,44 @@ mod tests {
             .is_err()
         );
         assert!(reply(b"", true).is_err());
+    }
+
+    #[test]
+    fn reply_takes_its_length_of_the_body() {
+        assert_eq!(
+            reply(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabcdef", false).expect("read"),
+            Some((200, b"abc".to_vec()))
+        );
+    }
+
+    #[test]
+    fn reply_without_status_or_length_is_bad() {
+        for (data, why) in [
+            (&b"HTTP/1.1\r\n\r\n"[..], "no status"),
+            (b"nonsense\r\n\r\n", "no status"),
+            (
+                b"HTTP/1.1 200 OK\r\nContent-Length: x\r\n\r\nabc",
+                "bad length",
+            ),
+        ] {
+            let err = reply(data, false).expect_err("bad");
+            assert_eq!(err.to_string(), format!("the voice server: {why}"));
+        }
+    }
+
+    #[test]
+    fn chunk_without_its_line_end_is_bad() {
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabcXY0\r\n\r\n";
+        assert!(reply(chunked, false).is_err());
+        let early = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r";
+        assert_eq!(reply(early, false).expect("read"), None);
+    }
+
+    #[test]
+    fn reply_longer_than_its_limit_is_bad() {
+        let mut data = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
+        data.resize(REPLY_MAX + 1, b'a');
+        assert!(reply(&data, false).is_err());
     }
 
     #[test]

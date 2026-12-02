@@ -67,7 +67,6 @@
       }).options.programs.herdr.matrix.agents.type.getSubOptions [ ]).kind.type.functor.payload.values;
     in
     assert labels == lib.attrNames (lib.importJSON "${self}/src/kind/kinds.json")
-      && labels == [ "claude" "opencode" "pi" ]
       && ok opencode
       && ok (nora { program = [ "opencode" ]; } { kind = "opencode"; })
       && ok full

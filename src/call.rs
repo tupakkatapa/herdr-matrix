@@ -4,8 +4,8 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
-use std::process::{ChildStdin, Command, Stdio};
-use std::sync::mpsc::{self, Receiver};
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -23,8 +23,11 @@ pub trait Helper {
     /// The lines it wrote since the last look.
     fn lines(&mut self) -> Vec<String>;
     fn running(&mut self) -> bool;
-    /// Writes `line` to it; a helper that is gone misses it.
-    fn send(&mut self, line: &Value);
+    /// Writes `line` to it.
+    ///
+    /// # Errors
+    /// When it takes no more input.
+    fn send(&mut self, line: &Value) -> std::io::Result<()>;
     /// Asks it to quit, and kills it after a grace.
     fn stop(&mut self);
 }
@@ -46,7 +49,9 @@ pub struct Calls {
 /// A helper process.
 pub struct Process {
     child: std::process::Child,
-    stdin: Option<ChildStdin>,
+    /// The lines for its stdin, which a thread writes, so a helper that
+    /// reads nothing blocks no one
+    input: Option<Sender<String>>,
     lines: Receiver<String>,
 }
 
@@ -75,6 +80,16 @@ pub fn spawn(program: &Path, first: &Value) -> Result<Box<dyn Helper>> {
         let _ = child.wait();
         return Err(err.into());
     }
+    let (input, queued) = mpsc::channel::<String>();
+    if let Some(mut stdin) = stdin {
+        thread::spawn(move || {
+            for line in queued {
+                if writeln!(stdin, "{line}").is_err() {
+                    break;
+                }
+            }
+        });
+    }
     let (tx, lines) = mpsc::channel();
     if let Some(out) = child.stdout.take() {
         thread::spawn(move || {
@@ -87,7 +102,7 @@ pub fn spawn(program: &Path, first: &Value) -> Result<Box<dyn Helper>> {
     }
     Ok(Box::new(Process {
         child,
-        stdin,
+        input: Some(input),
         lines,
     }))
 }
@@ -101,15 +116,16 @@ impl Helper for Process {
         matches!(self.child.try_wait(), Ok(None))
     }
 
-    fn send(&mut self, line: &Value) {
-        if let Some(input) = &mut self.stdin {
-            let _ = writeln!(input, "{line}");
-        }
+    fn send(&mut self, line: &Value) -> std::io::Result<()> {
+        self.input
+            .as_ref()
+            .and_then(|input| input.send(line.to_string()).ok())
+            .ok_or_else(|| std::io::ErrorKind::BrokenPipe.into())
     }
 
     fn stop(&mut self) {
-        if let Some(mut input) = self.stdin.take() {
-            let _ = writeln!(input, "{}", json!({"quit": true}));
+        if let Some(input) = self.input.take() {
+            let _ = input.send(json!({"quit": true}).to_string());
         }
         let deadline = Instant::now() + GRACE;
         while Instant::now() < deadline {
@@ -125,14 +141,18 @@ impl Helper for Process {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::PathBuf;
+
     use super::*;
+    use crate::testutil::TempDir;
 
     #[test]
     fn helper_gets_its_first_line_then_quit() {
         let mut helper =
             spawn(Path::new("cat"), &json!({"url": "wss://x", "token": "t"})).expect("start");
         assert!(helper.running());
-        helper.send(&json!({"say": "/d/1.wav"}));
+        helper.send(&json!({"say": "/d/1.wav"})).expect("sent");
         helper.stop();
         assert!(!helper.running());
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -149,5 +169,77 @@ mod tests {
                 r#"{"quit":true}"#
             ]
         );
+    }
+
+    /// A program in `dir` that runs `script` in `sh`.
+    fn program(dir: &TempDir, script: &str) -> PathBuf {
+        let path = dir.path().join("helper");
+        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).expect("write");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        path
+    }
+
+    /// Starts `program`. A test that forks meanwhile holds the program
+    /// open for writing until its exec, and Linux refuses to run it then.
+    fn start(program: &Path, first: &Value) -> Box<dyn Helper> {
+        for _ in 0..100 {
+            match spawn(program, first) {
+                Err(crate::Error::Io(err))
+                    if err.kind() == std::io::ErrorKind::ExecutableFileBusy =>
+                {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                started => return started.expect("start"),
+            }
+        }
+        panic!("{} stays busy", program.display());
+    }
+
+    #[test]
+    fn helper_gets_no_variable_but_the_kept_ones() {
+        let dir = TempDir::new();
+        let mut helper = start(&program(&dir, "env\ncat >/dev/null"), &json!({}));
+        helper.stop();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut names = Vec::new();
+        while helper.running() || Instant::now() < deadline && names.is_empty() {
+            names.extend(helper.lines());
+            thread::sleep(Duration::from_millis(10));
+        }
+        names.extend(helper.lines());
+        let names: Vec<String> = names
+            .iter()
+            .filter_map(|line| line.split_once('=').map(|(name, _)| name.to_owned()))
+            .collect();
+        // sh sets these itself
+        let shell = ["PWD", "SHLVL", "_", "OLDPWD"];
+        assert!(names.iter().any(|n| n == "PATH"), "{names:?}");
+        assert!(
+            names
+                .iter()
+                .all(|n| KEPT.contains(&n.as_str()) || shell.contains(&n.as_str())),
+            "{names:?}"
+        );
+        assert!(!names.iter().any(|n| n == "HERDR_MATRIX_TOKEN"));
+    }
+
+    #[test]
+    fn helper_that_reads_nothing_blocks_no_send_and_stops_after_the_grace() {
+        let dir = TempDir::new();
+        let path = program(&dir, "exec sleep 10");
+        let (done, took) = mpsc::channel();
+        thread::spawn(move || {
+            let mut helper = start(&path, &json!({}));
+            let started = Instant::now();
+            let line = json!({"say": "x".repeat(4096)});
+            for _ in 0..64 {
+                let _ = helper.send(&line);
+            }
+            helper.stop();
+            let _ = done.send((started.elapsed(), helper.running()));
+        });
+        let (took, running) = took.recv_timeout(GRACE * 3).expect("stopped");
+        assert!(took < GRACE + Duration::from_secs(1), "{took:?}");
+        assert!(!running);
     }
 }

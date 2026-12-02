@@ -188,12 +188,18 @@ fn voice_reply_goes_to_the_agent_of_that_message() {
 }
 
 #[test]
-fn empty_voice_message_is_refused() {
-    let mut t = T::new();
-    t.set("wA:p1", "idle");
-    t.speak("");
-    assert_eq!(t.new_msgs(), ["Could not understand the voice message."]);
-    assert!(t.herdr.did("prompt").is_empty());
+fn voice_message_without_words_is_refused() {
+    for heard in ["", "(wind blowing)", "[MUSIC] \u{2026} (silence)"] {
+        let mut t = T::new();
+        t.set("wA:p1", "idle");
+        t.speak(heard);
+        assert_eq!(
+            t.new_msgs(),
+            ["Could not understand the voice message."],
+            "{heard}"
+        );
+        assert!(t.herdr.did("prompt").is_empty(), "{heard}");
+    }
 }
 
 #[test]

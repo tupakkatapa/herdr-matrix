@@ -3,10 +3,12 @@
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::Result;
+use crate::{Error, Result};
 
 /// A finished process.
 pub struct Ran {
@@ -15,11 +17,21 @@ pub struct Ran {
     pub stderr: String,
 }
 
-fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> JoinHandle<String> {
+/// Reads `pipe` to its end, or to `max` bytes: then `over` is set and the
+/// pipe is closed.
+fn drain<R: Read + Send + 'static>(
+    pipe: Option<R>,
+    max: u64,
+    over: &Arc<AtomicBool>,
+) -> JoinHandle<String> {
+    let over = Arc::clone(over);
     thread::spawn(move || {
         let mut out = Vec::new();
-        if let Some(mut pipe) = pipe {
-            let _ = pipe.read_to_end(&mut out);
+        if let Some(pipe) = pipe {
+            let _ = pipe.take(max.saturating_add(1)).read_to_end(&mut out);
+        }
+        if out.len() as u64 > max {
+            over.store(true, Ordering::Relaxed);
         }
         String::from_utf8_lossy(&out).into_owned()
     })
@@ -30,16 +42,37 @@ fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> JoinHandle<String> {
 /// # Errors
 /// When the program cannot be started.
 pub fn run_timed(program: &Path, args: &[&str], timeout: Duration) -> Result<Option<Ran>> {
+    run_bounded(program, args, timeout, u64::MAX)
+}
+
+/// `run_timed`; the program is killed once it writes more than `max` bytes
+/// to its output or its errors.
+///
+/// # Errors
+/// When the program cannot be started, or writes more than `max` bytes.
+pub fn run_bounded(
+    program: &Path,
+    args: &[&str],
+    timeout: Duration,
+    max: u64,
+) -> Result<Option<Ran>> {
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let stdout = drain(child.stdout.take());
-    let stderr = drain(child.stderr.take());
+    let over = Arc::new(AtomicBool::new(false));
+    let stdout = drain(child.stdout.take(), max, &over);
+    let stderr = drain(child.stderr.take(), max, &over);
+    let too_much = || Error::Tool(format!("{} wrote over {max} bytes", program.display()));
     let deadline = Instant::now() + timeout;
     let status = loop {
+        if over.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(too_much());
+        }
         if let Some(status) = child.try_wait()? {
             break Some(status);
         }
@@ -59,6 +92,9 @@ pub fn run_timed(program: &Path, args: &[&str], timeout: Duration) -> Result<Opt
             return Ok(None);
         }
         thread::sleep(Duration::from_millis(5));
+    }
+    if over.load(Ordering::Relaxed) {
+        return Err(too_much());
     }
     Ok(Some(Ran {
         code: status.code().unwrap_or(-1),
@@ -82,5 +118,27 @@ mod tests {
         .expect("started");
         assert!(ran.is_none());
         assert!(started.elapsed() < Duration::from_millis(1500));
+    }
+
+    #[test]
+    fn output_over_the_bound_kills_the_program() {
+        let started = Instant::now();
+        let ran = run_bounded(
+            Path::new("sh"),
+            &["-c", "yes"],
+            Duration::from_secs(5),
+            1024 * 1024,
+        );
+        assert!(ran.is_err());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let ran = run_bounded(
+            Path::new("sh"),
+            &["-c", "echo ok"],
+            Duration::from_secs(5),
+            3,
+        )
+        .expect("ran")
+        .expect("in time");
+        assert_eq!(ran.stdout, "ok\n");
     }
 }

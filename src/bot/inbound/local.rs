@@ -654,6 +654,7 @@ impl Bot {
                 spawned,
                 ..Origin::default()
             },
+            true,
             false,
             false,
         );

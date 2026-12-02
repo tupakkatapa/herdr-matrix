@@ -9,10 +9,10 @@ use serde_json::Value;
 use super::helpers::{plain_words, quoted};
 use super::{Delivery, Holder, Kept, Message, Unsent};
 use crate::bot::{Bot, MARK, REPLY_HINT, SENT_MAX, SPOKEN, To, herdr_failed, not_running};
-use crate::commands::{KEY_HINT, KEYS, named, typed_key};
+use crate::commands::{KEY_HINT, KEYS, NUMBER_KEYS, named, typed_key};
 use crate::herdr::{self, Agent, Herdr, Status, Turn};
 use crate::matrix::{Api as _, Inbound, What, unquoted};
-use crate::state::{Asked, Chat, Origin, Speaking};
+use crate::state::{Asked, Chat, Origin, Speaking, fingerprint};
 use crate::{Error, Result};
 
 /// What a chat says to what the owner said in a call while a choice waits
@@ -336,7 +336,8 @@ impl Bot {
             ..Origin::default()
         };
         let call = message.kind == Delivery::Call;
-        self.expect(pane, turn, origin, self.spoken(message.kind), call);
+        let prompt = !matches!(kind, Delivery::Key | Delivery::Answer);
+        self.expect(pane, turn, origin, prompt, self.spoken(message.kind), call);
         if call {
             self.call_cue(chat);
         }
@@ -344,11 +345,25 @@ impl Bot {
     }
 
     /// True when `a` waits on a choice that the owner's voice in a call must
-    /// not answer: any but a question of the agent, such as a permission
-    /// prompt or the screen of a slash command.
+    /// not answer: any but a question of the agent that the chat showed, such
+    /// as a permission prompt or the screen of a slash command. A question
+    /// while another tool call waits can sit behind a permission prompt.
     fn not_by_voice(&self, a: &Agent, turn: &Turn) -> bool {
-        let question = turn.question.as_ref().is_some_and(|q| !q.list.is_empty());
-        self.on_its_screen(a) || (a.status == Status::Blocked && !question)
+        if self.on_its_screen(a) {
+            return true;
+        }
+        if a.status != Status::Blocked {
+            return false;
+        }
+        let Some(question) = turn.question.as_ref().filter(|q| !q.list.is_empty()) else {
+            return true;
+        };
+        let shown = self
+            .state
+            .asked
+            .get(&a.pane_id)
+            .and_then(|x| x.shown.as_deref());
+        turn.tool_waits || shown != Some(fingerprint(&question.raw).as_str())
     }
 
     /// The key `text` names on the screen of a slash command in the pane of
@@ -525,7 +540,10 @@ fn option_named(asked: &[herdr::Question], text: &str) -> Option<&'static str> {
         .options
         .iter()
         .position(|o| o.label.trim().to_lowercase() == said)?;
-    KEYS[..9].get(i).copied().filter(|_| !q.multi_select)
+    KEYS[..NUMBER_KEYS]
+        .get(i)
+        .copied()
+        .filter(|_| !q.multi_select)
 }
 
 /// Picks the entry of a question that takes a written answer, and types

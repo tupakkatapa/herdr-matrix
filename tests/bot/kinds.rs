@@ -2,14 +2,16 @@
 //! session file, OpenCode's from its database; a kind without a reader
 //! shows its screen.
 
+use std::cell::Cell;
 use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use crate::fakes::{T, c};
 use herdr_matrix::bot::{AgentSettings, Sandbox};
-use herdr_matrix::kind::{self, Kind};
+use herdr_matrix::kind::{self, Kind, Unread};
 use serde_json::json;
 
 /// Sessions pi 0.75.4 wrote: a greeting, and a turn with thinking, a tool
@@ -89,6 +91,35 @@ fn pi_turn_posts_progress_and_its_last_message() {
 }
 
 #[test]
+fn failed_read_at_the_end_does_not_end_the_turn() {
+    let mut t = T::new();
+    let session = pi(&mut t);
+    let home = t.dir.path().join("home");
+    let fail = Rc::new(Cell::new(false));
+    let failing = Rc::clone(&fail);
+    t.bot.deps_mut().answer = Box::new(move |a| {
+        if failing.take() {
+            Err(Unread)
+        } else {
+            kind::turn(a, Some(&home))
+        }
+    });
+    t.set("wA:p1", "idle");
+    t.poll();
+    t.tell("Use a tool please");
+    t.set("wA:p1", "working");
+    t.poll();
+    append(&session, &tool_lines(0..2));
+    t.poll();
+    append(&session, &tool_lines(2..4));
+    t.set("wA:p1", "idle");
+    fail.set(true);
+    t.poll();
+    t.poll();
+    assert_eq!(t.new_msgs(), ["Reading the file.", "It says hello."]);
+}
+
+#[test]
 fn pi_noop_posts_nothing_and_last_shows_it() {
     let mut t = T::new();
     let session = pi(&mut t);
@@ -119,7 +150,7 @@ fn new_starts_the_kind_of_the_folder() {
     let beta = beta.to_string_lossy().into_owned();
     t.bot.deps_mut().agents = vec![AgentSettings {
         cwd: beta.clone(),
-        kind: Kind::Pi,
+        kind: Kind::parse("pi"),
         ..AgentSettings::default()
     }];
     t.tell("!new beta");
@@ -141,7 +172,7 @@ fn confine(t: &mut T) -> PathBuf {
     fs::create_dir_all(&state).expect("mkdir");
     t.bot.deps_mut().agents = vec![AgentSettings {
         cwd: "/w/a".into(),
-        kind: Kind::Pi,
+        kind: Kind::parse("pi"),
         sandbox: Some(Sandbox {
             id: "nora".into(),
             state: state.clone(),
@@ -325,7 +356,7 @@ fn grow(db: &Path, last: &str) {
         &format!(
             "ATTACH '{}' AS f;
              INSERT OR IGNORE INTO message SELECT * FROM f.message
-               WHERE id <= (SELECT message_id FROM f.part WHERE id = '{last}');
+               WHERE id <= (SELECT max(message_id) FROM f.part WHERE id <= '{last}');
              INSERT OR IGNORE INTO part SELECT * FROM f.part WHERE id <= '{last}';",
             whole.display()
         ),
@@ -346,6 +377,32 @@ fn opencode(t: &mut T, panes: &[&str]) -> PathBuf {
     opencode_db(&db);
     t.bot.deps_mut().answer = Box::new(move |a| kind::turn(a, Some(&home)));
     db
+}
+
+#[test]
+fn opencode_question_shows_and_a_number_answers_it() {
+    let mut t = T::new();
+    let mut herdr = t.herdr.0.borrow_mut();
+    herdr.kinds.insert("wA:p1".into(), "opencode".into());
+    herdr.cwd.insert("wA:p1".into(), "/tmp/hm-oc-q/work".into());
+    drop(herdr);
+    let home = t.dir.path().join("home");
+    let db = home.join(".local/share/opencode/opencode-stable.db");
+    fs::create_dir_all(db.parent().expect("a directory")).expect("mkdir");
+    // OpenCode 1.15.10 asked this in a real run, and waits on it
+    fs::write(&db, include_bytes!("../fixtures/opencode/question.db")).expect("write");
+    t.bot.deps_mut().answer = Box::new(move |a| kind::turn(a, Some(&home)));
+    t.working_then("blocked", "wA:p1");
+    let asked = t.last_msg();
+    assert!(
+        asked.contains("Which color do you like best?") && asked.contains("3. blue"),
+        "{asked}"
+    );
+    t.tell("2");
+    assert_eq!(
+        t.herdr.did("send-keys"),
+        vec![c(&["agent", "send-keys", "wA:p1", "2"])]
+    );
 }
 
 #[test]
@@ -389,7 +446,7 @@ fn confined_opencode_turn_comes_from_its_data_directory() {
     let state = t.dir.path().join("state/nora/opencode");
     t.bot.deps_mut().agents = vec![AgentSettings {
         cwd: "/w/a".into(),
-        kind: Kind::OpenCode,
+        kind: Kind::parse("opencode"),
         sandbox: Some(Sandbox {
             id: "nora".into(),
             state: state.clone(),

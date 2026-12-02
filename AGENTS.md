@@ -54,6 +54,7 @@ Do not run `cargo update` in `call/`. `livekit` and `webrtc-sys` are pinned to t
 ## Conventions
 
 - A bug fix starts with a test that fails for the reason of the bug.
+- Breaking changes are fine: the owner is the only user. Mark each one in `CHANGELOG.md` with a one-line migration.
 - No lint suppressions. Fix the cause.
 - A comment describes the code, never the edit.
 - Docs use Simplified Technical English: short sentences, active voice, one word for one meaning.

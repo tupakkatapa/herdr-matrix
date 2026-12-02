@@ -158,6 +158,7 @@ impl Bot {
                 spawned: contact.is_some(),
                 ..Origin::default()
             },
+            false,
             self.spoken(Delivery::Reaction),
             false,
         );

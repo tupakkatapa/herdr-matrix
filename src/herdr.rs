@@ -86,11 +86,13 @@ pub struct Opt {
     pub description: Option<String>,
 }
 
-/// A question of Claude's `AskUserQuestion`.
+/// A question of Claude's `AskUserQuestion`, or of OpenCode's question tool, which
+/// names `multiSelect` `multiple`.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Question {
     pub question: String,
+    #[serde(alias = "multiple")]
     pub multi_select: bool,
     pub options: Vec<Opt>,
 }
@@ -118,11 +120,16 @@ impl From<Value> for Questions {
 /// and the questions it waits on, if any.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Turn {
+    /// The id of the last prompt's entry; none when the transcript has none
+    pub prompt: Option<String>,
     pub messages: Vec<(Option<String>, String)>,
     /// The messages of the turn before the last prompt: a prompt that
     /// waited for that turn starts at once, before the bot reads its end
     pub earlier: Vec<(Option<String>, String)>,
     pub question: Option<Questions>,
+    /// A call of a tool other than a question waits for its result, as on a
+    /// permission prompt
+    pub tool_waits: bool,
 }
 
 /// The herdr CLI: its exit code and standard output.
@@ -219,11 +226,12 @@ pub fn list_agents(herdr: &mut dyn Herdr) -> Result<Vec<Agent>> {
                 .unwrap_or_default()
                 .to_owned(),
         });
-        let kind = raw
-            .get("agent")
-            .and_then(Value::as_str)
-            .or(session.as_ref().map(|s| s.agent.as_str()))
-            .map_or_else(|| Kind::Other(String::new()), Kind::parse);
+        let kind = Kind::parse(
+            raw.get("agent")
+                .and_then(Value::as_str)
+                .or(session.as_ref().map(|s| s.agent.as_str()))
+                .unwrap_or_default(),
+        );
         agents.push(Agent {
             pane_id: key_str(raw, "pane_id")?.to_owned(),
             status: Status::parse(key_str(raw, "agent_status")?),
@@ -467,11 +475,11 @@ mod tests {
         assert_eq!(
             kinds,
             [
-                Kind::Pi,
-                Kind::Claude,
-                Kind::Other("codex".into()),
-                Kind::Claude,
-                Kind::Other(String::new())
+                Kind::parse("pi"),
+                Kind::parse("claude"),
+                Kind::parse("codex"),
+                Kind::parse("claude"),
+                Kind::parse("")
             ]
         );
     }

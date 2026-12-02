@@ -8,21 +8,19 @@ use serde_json::{Value, json};
 use super::inbound::transient;
 use super::{Bot, CHOICE_LINES, Post, RETRY_MAX, SENT_MAX, To};
 use crate::Result;
-use crate::commands::{KEY_HINT, keycap};
+use crate::commands::{KEY_HINT, NUMBER_KEYS, keycap};
 use crate::herdr::{Agent, Choice, Questions, Status, Turn, choice, pointed_choice};
 use crate::matrix::{Api as _, As};
 use crate::render::{TAP_HINT, render};
 use crate::state::{Asked, Chat, fingerprint};
 
-/// Numbers a choice gets at most: the keys `1`-`9`
-const NUMBERS_MAX: usize = 9;
 /// The line under the screen of a slash command
 const SCREEN_KEYS: &str = "Keys work on this screen: write esc or enter.";
 const SCREEN_NUMBERS: &str = "Keys work on this screen: write esc or enter, or a number.";
 /// What a call hears of a choice that it cannot answer
 const IN_THE_CHAT: &str = "Answer in the chat.";
 /// The numbers of the options as a call hears them
-const NUMBER_WORDS: [&str; NUMBERS_MAX] = [
+const NUMBER_WORDS: [&str; NUMBER_KEYS] = [
     "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine",
 ];
 
@@ -54,7 +52,7 @@ impl Shown {
             Self::Choice(c) => c.options.len(),
             Self::Nothing => 0,
         };
-        options.min(NUMBERS_MAX)
+        options.min(NUMBER_KEYS)
     }
 
     /// What a call hears of it: a question with its options by number; any

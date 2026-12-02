@@ -8,6 +8,8 @@ pub const KEYS: [&str; 19] = [
     "1", "2", "3", "4", "5", "6", "7", "8", "9", "y", "n", "esc", "enter", "tab", "space", "up",
     "down", "left", "right",
 ];
+/// How many of `KEYS` are numbers: `1`-`9`
+pub const NUMBER_KEYS: usize = 9;
 
 macro_rules! key_hint {
     () => {
@@ -303,7 +305,7 @@ pub fn keycap(n: usize) -> String {
 pub fn number(key: &str) -> Option<&'static str> {
     let digit = key.strip_suffix('\u{20e3}')?;
     let digit = digit.strip_suffix('\u{fe0f}').unwrap_or(digit);
-    KEYS[..9].iter().find(|k| **k == digit).copied()
+    KEYS[..NUMBER_KEYS].iter().find(|k| **k == digit).copied()
 }
 
 /// The key a reaction stands for: a keycap its number, a thumbs-up of any

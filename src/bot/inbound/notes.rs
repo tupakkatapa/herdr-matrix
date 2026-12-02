@@ -152,7 +152,7 @@ impl Bot {
                 spawned: chat.is_some(),
                 ..Origin::default()
             };
-            self.expect(pane, &turn, origin, self.spoken(kind), false);
+            self.expect(pane, &turn, origin, true, self.spoken(kind), false);
         }
         Ok(true)
     }

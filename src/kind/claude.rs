@@ -1,25 +1,32 @@
 //! Claude Code's transcripts.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use indexmap::IndexMap;
 use serde_json::Value;
 
-use super::{Reader, TAIL, newest_session, tail};
+use super::{Read, Reader, TAIL, newest_session, tail};
 use crate::herdr::{Agent, Questions, Session, Turn};
 
 /// Reads the transcript of the session herdr reports; a confined agent's
 /// newest one in `projects` of its state directory.
 pub struct Claude;
 
+const LABEL: &str = "claude";
+
 impl Reader for Claude {
-    fn turn(&self, agent: &Agent, home: Option<&Path>) -> Option<Turn> {
-        turn(agent, home)
+    fn label(&self) -> &'static str {
+        LABEL
     }
 
-    fn confined_turn(&self, state: &Path) -> Option<Turn> {
-        Some(parse(&newest_session(state, "projects")?))
+    fn turn(&self, agent: &Agent, home: Option<&Path>) -> Read {
+        Ok(turn(agent, home))
+    }
+
+    fn confined_turn(&self, state: &Path) -> Read {
+        Ok(newest_session(state, "projects").map(|text| parse(&text)))
     }
 
     fn by_folder(&self, _: &Agent) -> bool {
@@ -37,7 +44,7 @@ pub fn turn(agent: &Agent, home: Option<&Path>) -> Option<Turn> {
 /// `turn` from the last `tail` bytes of the transcript.
 #[must_use]
 pub fn read_turn(session: &Session, home: Option<&Path>, bytes: u64) -> Option<Turn> {
-    if session.agent != "claude" || session.id.is_empty() {
+    if session.agent != LABEL || session.id.is_empty() {
         return None;
     }
     let home = home.map_or_else(
@@ -61,7 +68,9 @@ fn flag(entry: &Value, name: &str) -> bool {
 pub(super) fn parse(text: &str) -> Turn {
     let mut messages = Vec::new();
     let mut earlier = Vec::new();
+    let mut prompt = None;
     let mut asked: IndexMap<Option<String>, Option<Value>> = IndexMap::new();
+    let mut tools = HashSet::new();
     for line in text.split('\n') {
         let Ok(entry) = serde_json::from_str::<Value>(line) else {
             continue;
@@ -82,6 +91,7 @@ pub(super) fn parse(text: &str) -> Turn {
                         .and_then(Value::as_str)
                         .map(str::to_owned);
                     asked.shift_remove(&id);
+                    tools.remove(&id);
                 }
                 // Entries Claude Code writes in the user's place
                 let injected = ["isMeta", "isCompactSummary", "isVisibleInTranscriptOnly"];
@@ -91,6 +101,8 @@ pub(super) fn parse(text: &str) -> Turn {
                 {
                     earlier = std::mem::take(&mut messages);
                     asked.clear();
+                    tools.clear();
+                    prompt = entry.get("uuid").and_then(Value::as_str).map(str::to_owned);
                 }
             }
             Some("assistant") => {
@@ -104,27 +116,31 @@ pub(super) fn parse(text: &str) -> Turn {
                     let uuid = entry.get("uuid").and_then(Value::as_str).map(str::to_owned);
                     messages.push((uuid, said.join("\n\n")));
                 }
-                for b in blocks {
-                    if kind(b).as_deref() == Some("tool_use")
-                        && b.get("name").and_then(Value::as_str) == Some("AskUserQuestion")
-                    {
-                        let id = b.get("id").and_then(Value::as_str).map(str::to_owned);
-                        let questions =
-                            b.get("input")
-                                .and_then(|i| i.get("questions"))
-                                .filter(|q| match q {
-                                    Value::Array(items) => !items.is_empty(),
-                                    Value::Object(map) => !map.is_empty(),
-                                    _ => false,
-                                });
-                        asked.insert(id, questions.cloned());
+                for b in blocks
+                    .iter()
+                    .filter(|b| kind(b).as_deref() == Some("tool_use"))
+                {
+                    let id = b.get("id").and_then(Value::as_str).map(str::to_owned);
+                    if b.get("name").and_then(Value::as_str) != Some("AskUserQuestion") {
+                        tools.insert(id);
+                        continue;
                     }
+                    let questions =
+                        b.get("input")
+                            .and_then(|i| i.get("questions"))
+                            .filter(|q| match q {
+                                Value::Array(items) => !items.is_empty(),
+                                Value::Object(map) => !map.is_empty(),
+                                _ => false,
+                            });
+                    asked.insert(id, questions.cloned());
                 }
             }
             _ => {}
         }
     }
     Turn {
+        prompt,
         messages,
         earlier,
         question: asked
@@ -132,6 +148,7 @@ pub(super) fn parse(text: &str) -> Turn {
             .next_back()
             .flatten()
             .map(Questions::from),
+        tool_waits: !tools.is_empty(),
     }
 }
 
@@ -178,7 +195,7 @@ mod tests {
             pane_id: "w:p".into(),
             status: Status::Idle,
             name: "w".into(),
-            kind: Kind::Claude,
+            kind: Kind::parse("claude"),
             cwd: None,
             session: Some(Session {
                 agent: "claude".into(),
@@ -199,10 +216,10 @@ mod tests {
             &[
                 json!({"type": "user", "message": {"content": "first"}}),
                 json!({"type": "assistant", "uuid": "a1", "message": {"content": [{"type": "text", "text": "old"}]}}),
-                json!({"type": "user", "message": {"content": "Hello"}}),
+                json!({"type": "user", "uuid": "q2", "message": {"content": "Hello"}}),
                 json!({"type": "assistant", "uuid": "a2", "message": {"content": [
                 {"type": "text", "text": "Looking."}, {"type": "tool_use", "name": "Bash"}]}}),
-                json!({"type": "user", "message": {"content": [{"type": "tool_result", "content": "x"}]}}),
+                json!({"type": "user", "uuid": "q3", "message": {"content": [{"type": "tool_result", "content": "x"}]}}),
                 json!({"type": "assistant", "uuid": "a3", "isSidechain": true,
                    "message": {"content": [{"type": "text", "text": "side"}]}}),
                 json!({"type": "assistant", "uuid": "a4", "message": {"content": [{"type": "text", "text": "Done."}]}}),
@@ -213,6 +230,7 @@ mod tests {
         assert_eq!(
             turn(&agent, Some(&home)),
             Some(Turn {
+                prompt: Some("q2".into()),
                 earlier: expect(&[("a1", "old")], None).messages,
                 ..expect(&[("a2", "Looking."), ("a4", "Done.")], None)
             })
@@ -291,6 +309,28 @@ mod tests {
         .map(|l| l.to_string() + "\n")
         .collect();
         assert_eq!(parse(&text), expect(&[("a1", "Found it.")], None));
+    }
+
+    #[test]
+    fn tool_call_beside_a_question_waits_until_its_result() {
+        let mut text: String = [
+            json!({"type": "user", "message": {"content": "Hello"}}),
+            json!({"type": "assistant", "uuid": "a1", "message": {"content": [
+                {"type": "tool_use", "id": "b1", "name": "Bash"},
+                {"type": "tool_use", "id": "t1", "name": "AskUserQuestion", "input": {"questions": fruit()}}]}}),
+        ]
+        .iter()
+        .map(|l| l.to_string() + "\n")
+        .collect();
+        let turn = parse(&text);
+        assert!(turn.tool_waits && turn.question.is_some());
+        text.push_str(
+            &json!({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "b1", "content": "x"}]}})
+            .to_string(),
+        );
+        let turn = parse(&text);
+        assert!(!turn.tool_waits && turn.question.is_some());
     }
 
     #[test]

@@ -581,6 +581,7 @@ fn local_turn_without_text_posts_nothing() {
     let before = t.new_msgs().len();
     local(&t, "repo-wA", "nightly", t.now());
     t.bot.local().expect("local");
+    t.said("wA:p1", &[], None);
     t.set("wA:p1", "working");
     t.poll();
     t.set("wA:p1", "idle");

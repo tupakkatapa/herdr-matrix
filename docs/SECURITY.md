@@ -23,10 +23,13 @@ With `call.enable`, the bot joins calls ([Calls](REFERENCE.md#calls)).
 - The helper gets the token of the media server on its stdin. It gets no Matrix token: its environment holds only `PATH`, `HOME` and `LANG`. It runs as the bot's user, so it can read what that user reads, also the token file.
 - The media of a call is not end-to-end encrypted: it is encrypted to the media server (DTLS-SRTP) and plain on that server, as the messages of the chat are plain on the homeserver.
 - The helper receives only the audio of a participant whose identity starts with the owner's user id and `:`. The authorization service sets that identity from the OpenID token of the user. The helper does not subscribe to the audio of anyone else.
+- The bot speaks only to the owner. When anyone beside the owner is in the call, the bot leaves it and says so in the chat. It counts the other participants and does not compare their identities, which the authorization service may hash. A second device of the owner counts too.
 - What the owner says in a call has the standing of a typed prompt. The chat shows each utterance as a notice before the bot acts on it. An utterance gives no consent for an irreversible step.
-- What the owner says in a call never answers a permission prompt or another choice on the screen: only a tap or a typed answer in the chat does. A voice message "yes" does answer one, as a typed "yes" would. A call differs because its microphone is open all the time, and speech near the owner can be heard as "yes". A spoken number or option label answers only a question of the agent.
+- What the owner says in a call never answers a permission prompt or another choice on the screen: only a tap or a typed answer in the chat does. A voice message "yes" does answer one, as a typed "yes" would. A call differs because its microphone is open all the time, and speech near the owner can be heard as "yes". A spoken number or option label answers only a question of the agent that the chat shows, and only while no other tool call of the agent waits.
 - The bot never approves anything by itself.
-- The audio of a call is in a private directory of the bot's user (mode `0700`). The bot removes each file after use, and the directory when the call ends.
+- The audio of a call is in a private directory of the bot's user (mode `0700`). The bot removes each file after use, and the directory when the call ends. At start, it removes the audio of the calls of an earlier run.
+- The bot reads only a regular file that the helper names in that directory, never a symlink. It writes each answer to a new file, so it never writes through a symlink that the helper left.
+- The helper is not sandboxed.
 
 ## Chats for the agents
 
@@ -130,15 +133,18 @@ Each grant is one path that only this sandbox holds:
 
 The bot reads the agent's answers from the newest session file in its state directory. It reads what the agent writes there and in its queue as untrusted: it follows no symlink and opens only regular files.
 
-A confined OpenCode agent writes its answers in an SQLite database, `data/opencode/opencode-stable.db` in its state directory. The bot reads it with the `sqlite3` program, in a process of its own, so a database that breaks `sqlite3` stops that process and not the bot:
+A confined OpenCode agent writes its answers in an SQLite database in `data/opencode` of its state directory, `opencode.db` or `opencode-<channel>.db`. The bot reads the newest one of them that passes the checks below, with the `sqlite3` program, in a process of its own, so a database that breaks `sqlite3` stops that process and not the bot:
 
 - The database is a regular file, with no symlink in its path below the state directory, and 256 MiB at most. Its log, the `-wal` file, is a regular file of 256 MiB at most, or absent.
 - `sqlite3` opens it read-only (`-readonly`), refuses a symlink (`-nofollow`), loads no extension and attaches no other file (`-safe`), and reads no `~/.sqliterc` (`-noinit`). The query runs with `trusted_schema` off, so the schema of the database cannot call a function with side effects.
 - The query reads only when `session`, `message` and `part` are tables. A view in their place gives no answer.
-- The bot stops `sqlite3` after 2 s. That poll gives no answer.
-- The database and its files belong to your user, so `sqlite3` can open its shared memory (`-shm`) to read a database in WAL mode. `sqlite3` does not follow a symlink there.
+- A value in the database is 16 MiB at most (`.limit length`). A larger value, also one that a generated column makes, gives no answer.
+- The answer of `sqlite3` holds the newest texts of the turn and the turn before, 256 at most, up to 512 KiB in all. Each text is cut to 512 Ki characters. The bot stops `sqlite3` when it writes more than 4 MiB, and that read gives no answer.
+- The bot stops `sqlite3` after 2 s. That poll gives no answer, and the bot does not read the database again for 2 s. Each time out in a row doubles that wait, to 1 min at most.
+- The bot reads each database at most once a tick while it does not change.
+- `sqlite3` writes in the directory of the database, which the agent can write too. To read a database in WAL mode, it creates the log (`-wal`) when it is absent, and creates and writes the shared memory (`-shm`). Both are files of your user. When either one is a symlink, `sqlite3` does not open it and gives no answer.
 
-The agent can change a directory of the path into a symlink between the check and the start of `sqlite3`. Then `sqlite3` reads another SQLite database that your user can read, with the same query and bounds. What it finds goes to your chat with the agent, not to the agent.
+`-nofollow` refuses a symlink in any part of the path, also a directory, when `sqlite3` opens the database. A directory that the agent changes into a symlink between the check and the start of `sqlite3` gives no answer.
 
 The agent in the sandbox starts with a state directory of its own that holds only `files` and the guide.
 

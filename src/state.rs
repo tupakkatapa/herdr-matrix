@@ -138,6 +138,10 @@ pub struct Pending {
     pub at: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last: Option<String>,
+    /// A prompt that waits for its turn: the id of the prompt entry its
+    /// turn comes after, empty for none
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
     /// From the machine: progress is held, since the turn may end silent
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub local: bool,

@@ -942,7 +942,7 @@ mod tests {
             &[("HERDR_MATRIX_AGENTS", file.display().to_string())],
         );
         let s = settings(&|k| env.get(k).cloned()).expect("settings");
-        assert_eq!(s.agents[0].kind, crate::kind::Kind::Pi);
+        assert_eq!(s.agents[0].kind, crate::kind::Kind::parse("pi"));
         assert_eq!(
             s.agents[0].sandbox,
             Some(crate::bot::Sandbox {

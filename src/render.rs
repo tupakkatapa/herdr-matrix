@@ -49,6 +49,10 @@ static UNDER_ITALIC: LazyLock<Regex> =
     LazyLock::new(|| re(r"(^|[^\w])_([^_\s](?:[^_\n]*?[^_\s])?)_($|[^\w])"));
 /// A code span in prose while the rest is changed, by its number
 static SPAN: LazyLock<Regex> = LazyLock::new(|| re(r"\x00(\d+)\x00"));
+/// An address in prose or in a link; punctuation after it is no part of it
+static ADDRESS: LazyLock<Regex> = LazyLock::new(|| re(r#"https?://[^\s<>")]*[^\s<>")*_.,;:!?]"#));
+/// An address in prose while its marks are changed, by its number
+static ADDRESS_SPAN: LazyLock<Regex> = LazyLock::new(|| re(r"\x01(\d+)\x01"));
 
 /// The host of a URL, its port too, without who logs in.
 fn host(url: &str) -> &str {
@@ -91,14 +95,26 @@ fn lone_code(text: &str) -> Option<&str> {
 }
 
 /// Bold and italic marks of `prose` replaced: `***x***`, `**x**`, then
-/// `*x*` and `_x_`, each by its template of the text between.
+/// `*x*` and `_x_`, each by its template of the text between. The marks
+/// in an address stay.
 fn emphasis(prose: &str, bold_italic: &str, bold: &str, italic: &str) -> String {
-    let prose = BOLD_ITALIC.replace_all(prose, bold_italic);
+    let mut addresses = Vec::new();
+    let prose = ADDRESS.replace_all(prose, |c: &regex::Captures| {
+        addresses.push(c[0].to_owned());
+        format!("\x01{}\x01", addresses.len() - 1)
+    });
+    let prose = BOLD_ITALIC.replace_all(&prose, bold_italic);
     let prose = BOLD.replace_all(&prose, bold);
     let prose = STAR_ITALIC.replace_all(&prose, italic);
     let under = italic.replace("${1}", "${2}");
-    UNDER_ITALIC
-        .replace_all(&prose, format!("${{1}}{under}${{3}}").as_str())
+    let prose = UNDER_ITALIC.replace_all(&prose, format!("${{1}}{under}${{3}}").as_str());
+    ADDRESS_SPAN
+        .replace_all(&prose, |c: &regex::Captures| {
+            c[1].parse::<usize>()
+                .ok()
+                .and_then(|i| addresses.get(i).cloned())
+                .unwrap_or_default()
+        })
         .into_owned()
 }
 
@@ -499,6 +515,19 @@ mod tests {
         assert_eq!(
             plain("*one* _two_ ***three*** snake_case_name"),
             "one two three snake_case_name"
+        );
+    }
+
+    #[test]
+    fn address_keeps_its_marks() {
+        assert_eq!(
+            md("[x](https://e.org/_a_/) **[y](https://e.org/*b*/)** https://e.org/_c_"),
+            "<a href=\"https://e.org/_a_/\">x</a> (e.org) \
+             <b><a href=\"https://e.org/*b*/\">y</a> (e.org)</b> https://e.org/_c_"
+        );
+        assert_eq!(
+            plain("[x](https://e.org/_a_/) _https://e.org_ **https://e.org/a**"),
+            "x (https://e.org/_a_/) https://e.org https://e.org/a"
         );
     }
 

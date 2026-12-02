@@ -16,7 +16,7 @@ use crate::Result;
 use crate::herdr::{Agent, Status, Turn};
 use crate::matrix::{Api as _, TYPING_TIMEOUT};
 use crate::render::speech;
-use crate::state::{Chat, Origin, Pending, Progress, Speaking};
+use crate::state::{Chat, Origin, Pending, Speaking};
 use crate::voice::Audio;
 
 /// Polls and time a pane is missing before its own chat ends
@@ -464,21 +464,12 @@ impl Bot {
         let chat = chat.as_ref();
         let now = self.now();
         let read = self.read_turn(a);
+        let unread = read.is_err();
+        let read = read.unwrap_or_default();
         let reader = read.is_some();
         let turn = read.unwrap_or_default();
-        let mut fresh = false;
-        for (uuid, text) in turn.earlier.iter().chain(&turn.messages) {
-            if !self.waiting(pane).seen.contains(uuid) {
-                fresh = true;
-                self.flush(a, agents, chat)?;
-                let waiting = self.waiting(pane);
-                waiting.held = Some((text.clone(), now));
-                waiting.progress.said = true;
-                waiting.at = now;
-                waiting.seen.push(uuid.clone());
-                self.save()?;
-            }
-        }
+        let begun = self.begun(pane, &turn)?;
+        let fresh = self.take_new(a, agents, chat, &turn, begun)?;
         let held = self.waiting(pane).held.clone();
         match a.status {
             Status::Working => {
@@ -503,14 +494,16 @@ impl Bot {
             }
             _ => {}
         }
-        let ended = a.status.notifies();
+        // A record not read this time cannot tell the end of the turn
+        let ended = a.status.notifies() && !unread;
         if ended {
             self.waiting(pane).polls += 1;
         }
         let waiting = self.waiting(pane).clone();
         // herdr may tell the end before the last message is written: an end
-        // without a new message holds for one more poll
-        let sure = fresh || waiting.polls >= 2 || !reader;
+        // without a new message holds for one more poll. An end before the
+        // turn began is of the turn before.
+        let sure = fresh || (begun && waiting.polls >= 2) || !reader;
         if ended && waiting.progress.said && sure {
             // An answer that went out quietly goes out again, to notify; a
             // long one is pointed to
@@ -595,21 +588,91 @@ impl Bot {
         }
     }
 
+    /// Takes what `turn` says that the bot has not seen: a message of the
+    /// turn of the prompt is held, one of the turn before is progress.
+    /// `begun` when the turn of the prompt began. True when that turn said
+    /// something new.
+    fn take_new(
+        &mut self,
+        a: &Agent,
+        agents: &[Agent],
+        chat: Option<&Chat>,
+        turn: &Turn,
+        begun: bool,
+    ) -> Result<bool> {
+        let pane = a.pane_id.as_str();
+        let now = self.now();
+        // Until the turn says something, what is held is of the turn before
+        if !self.waiting(pane).progress.said {
+            self.flush(a, agents, chat)?;
+        }
+        let mut fresh = false;
+        let earlier = turn.earlier.iter().map(|m| (m, false));
+        for ((uuid, text), ours) in earlier.chain(turn.messages.iter().map(|m| (m, begun))) {
+            if self.waiting(pane).seen.contains(uuid) {
+                continue;
+            }
+            self.flush(a, agents, chat)?;
+            // A message of the turn before is progress, never the answer
+            if !ours {
+                self.progress(a, agents, chat, text)?;
+            }
+            let waiting = self.waiting(pane);
+            if ours {
+                fresh = true;
+                waiting.held = Some((text.clone(), now));
+                waiting.progress.said = true;
+            }
+            waiting.at = now;
+            waiting.seen.push(uuid.clone());
+            self.save()?;
+        }
+        Ok(fresh)
+    }
+
+    /// True when the turn of the prompt that `pane` waits on began in
+    /// `turn`: the agent read a prompt after the one it read before. Once
+    /// true, it stays so.
+    fn begun(&mut self, pane: &str, turn: &Turn) -> Result<bool> {
+        let Some(before) = &self.waiting(pane).before else {
+            return Ok(true);
+        };
+        if turn.prompt.as_ref().is_none_or(|p| p == before) {
+            return Ok(false);
+        }
+        self.waiting(pane).before = None;
+        self.save()?;
+        Ok(true)
+    }
+
     /// Posts the held message as progress.
     fn flush(&mut self, a: &Agent, agents: &[Agent], chat: Option<&Chat>) -> Result<()> {
         if let Some((text, _)) = self.waiting(&a.pane_id).held.clone() {
-            if !silent(&text) && !self.waiting(&a.pane_id).local {
-                self.post(
-                    a,
-                    "",
-                    Post::new(agents, chat).text(Some(&text)).quiet().no_hint(),
-                )?;
-            }
+            self.progress(a, agents, chat, &text)?;
             let waiting = self.waiting(&a.pane_id);
             waiting.last = Some(text);
             waiting.held = None;
             self.save()?;
         }
+        Ok(())
+    }
+
+    /// Posts `text` quietly, unless the turn is from the machine.
+    fn progress(
+        &mut self,
+        a: &Agent,
+        agents: &[Agent],
+        chat: Option<&Chat>,
+        text: &str,
+    ) -> Result<()> {
+        if silent(text) || self.waiting(&a.pane_id).local {
+            return Ok(());
+        }
+        self.post(
+            a,
+            "",
+            Post::new(agents, chat).text(Some(text)).quiet().no_hint(),
+        )?;
         Ok(())
     }
 
@@ -645,27 +708,37 @@ impl Bot {
         Ok(())
     }
 
-    /// Waits for the answer to a prompt from `origin`, spoken when
+    /// Waits for the answer to what reached the agent in `pane` while it
+    /// was at `turn`: a prompt from `origin` when `prompt`, else a key or an
+    /// answer, which its turn goes on after. The answer is spoken when
     /// `spoken`, from a call when `call`, in the thread of the event of the
     /// owner the bot handles. The prompt reached its agent: a failed save is
-    /// logged, not a failed delivery. A message held for a turn under way
-    /// stays held. True when it saved.
+    /// logged, not a failed delivery. What a turn under way said that the
+    /// bot did not post or hold yet, and what it holds, is posted as the
+    /// progress of this one. True when it saved.
     pub(super) fn expect(
         &mut self,
         pane: &str,
         turn: &Turn,
         origin: Origin,
+        prompt: bool,
         spoken: bool,
         call: bool,
     ) -> bool {
-        let said = turn.earlier.iter().chain(&turn.messages);
-        let held = self.state.pending.get(pane).and_then(|w| w.held.clone());
-        let pending = Pending {
-            seen: said.map(|(u, _)| u.clone()).collect(),
-            progress: Progress {
-                said: held.is_some(),
-                ..Progress::default()
+        let under_way = self.state.pending.get(pane);
+        let held = under_way.and_then(|w| w.held.clone());
+        let seen = under_way.map_or_else(
+            || {
+                let said = turn.earlier.iter().chain(&turn.messages);
+                said.map(|(u, _)| u.clone()).collect()
             },
+            |w| w.seen.clone(),
+        );
+        // A slash command may not start a turn of the transcript
+        let before = (prompt && !origin.slash).then(|| turn.prompt.clone().unwrap_or_default());
+        let pending = Pending {
+            seen,
+            before,
             held,
             origin,
             at: self.now(),

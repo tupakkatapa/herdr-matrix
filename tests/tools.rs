@@ -515,6 +515,32 @@ fn vad_model_is_used_once_it_is_there() {
 }
 
 #[test]
+fn failed_vad_run_is_heard_without_vad() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    script(dir.path(), "ffmpeg", FFMPEG);
+    script(
+        dir.path(),
+        "whisper-cli",
+        r#"case " $* " in *" --vad "*) echo "bad VAD model" >&2; exit 1;; *) echo heard;; esac"#,
+    );
+    let vad = dir.path().join("silero.bin");
+    fs::write(&vad, "").expect("write");
+    for gpu in [None, Some(0)] {
+        let bins = Bins {
+            vad: Some(vad.clone()),
+            gpu,
+            ..bins(dir.path())
+        };
+        assert_eq!(
+            whisper(&bins, &audio(dir.path()), "model", "auto", "").expect("whisper"),
+            "heard",
+            "{gpu:?}"
+        );
+    }
+}
+
+#[test]
 fn stretch_without_speech_is_left_out() {
     let _serial = serial();
     let dir = TempDir::new();
@@ -675,6 +701,36 @@ for a; do out=$a; done; echo opus > "$out""#,
         .filter(|name| name.starts_with("reply"))
         .collect();
     assert!(left.is_empty(), "{left:?}");
+}
+
+#[test]
+fn failed_encoding_is_the_error_of_speak() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    let socket = dir.path().join("speak.sock");
+    let wav = speech_wav(500);
+    let headers = format!("Content-Length: {}\r\n", wav.len());
+    let server = voice_server(&socket, http("200 OK", &headers, &wav));
+    script(dir.path(), "ffmpeg", r#"echo "no opus" >&2; exit 1"#);
+    let out = dir.path().join("reply");
+    // A file that cannot be removed
+    fs::create_dir_all(dir.path().join("reply.ogg/x")).expect("mkdir");
+    let err = speak(&bins(dir.path()), &socket, "Hi.", &out, Audio::Ogg).expect_err("fails");
+    server.join().expect("server");
+    assert!(err.to_string().contains("no opus"), "{err}");
+    assert!(!dir.path().join("reply.wav").exists());
+}
+
+#[test]
+fn failed_ffmpeg_is_the_error_of_whisper() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    script(dir.path(), "ffmpeg", r#"echo "bad audio" >&2; exit 1"#);
+    // A file that cannot be removed
+    fs::create_dir_all(dir.path().join("a.ogg.wav/x")).expect("mkdir");
+    let err =
+        whisper(&bins(dir.path()), &audio(dir.path()), "model", "auto", "").expect_err("fails");
+    assert!(err.to_string().contains("bad audio"), "{err}");
 }
 
 #[test]

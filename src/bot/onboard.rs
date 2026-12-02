@@ -93,7 +93,7 @@ impl Bot {
     /// The invite preview comes unverified from the inviting server; the
     /// state of a joined room does not. False when it cannot be read.
     fn private(&mut self, room: &str) -> Result<bool> {
-        let state = match self.matrix.room_state(room) {
+        let state = match self.matrix.room_state(room, As::Bot) {
             Ok(state) => state,
             Err(err) => {
                 self.log(&format!("error: state of {room}: {err}"));

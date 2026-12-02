@@ -150,12 +150,12 @@ pub trait Api: Matrix {
     ///
     /// # Errors
     /// When the request fails.
-    fn room_state(&mut self, room: &str) -> Result<Vec<Value>> {
+    fn room_state(&mut self, room: &str, by: As) -> Result<Vec<Value>> {
         let resp = self.call(
             "GET",
             &format!("/rooms/{}/state", quote(room)),
             None,
-            &[],
+            &by.query(),
             DEFAULT_TIMEOUT,
         )?;
         match resp {

@@ -27,6 +27,7 @@ The detailed rules of the bot. [README.md](../README.md) explains the model and 
 - A read receipt on your message means that the agent has it. While the agent works, the chat shows it typing.
 - A message of the agent that is one code block and nothing else has the code alone as its plain text. So "copy" in a client that copies the plain text, as Element X does, gives the code without the fence lines.
 - Progress comes as quiet notices. The last message of a turn comes as a normal message, which notifies. When that message already went out as progress, the bot sends it again to notify; when it is longer than 500 characters, the bot says `<name> is done; its answer is above.`
+- When you write while a turn is under way, what that turn says until the agent reads your message is progress. The answer to your message comes after it.
 - A turn without text ends with `Done.`. A turn that came from `herdr-matrix prompt` posts nothing instead.
 - A turn whose last message is `NOOP` posts nothing; `!last` still shows it.
 - With no agent attached, the bot keeps what you send for 2 minutes after the last item. Files and texts go together as one bundle.
@@ -118,7 +119,7 @@ xdg.configFile."opencode/AGENTS.md".source = config.programs.herdr.matrix.guide;
   - The text became a key or a command: `🗣️ <text> → <key or command>`.
   - You said it in a call (see [Hearing](#hearing)).
 - The text of the notice is in italics. An unsure word `[word?]` is upright and bold. A key or a command is code. Marks such as `*` in what you said stay as they are.
-- When the bot cannot hear the voice message, it says so, also after `!transcript off`.
+- When the bot cannot hear the voice message, it says so, also after `!transcript off`. A voice message without words, such as `(wind blowing)` or `[MUSIC]` alone, gets `Could not understand the voice message.` and goes to no agent.
 - A pause of 1 s or more shows as `…` in the text. Silence at the start and at the end is cut. A recording shows its 8 longest pauses; the shorter ones show no mark. A word said twice, before and after a pause, stays twice.
 - A word that whisper is unsure of shows as `[word?]`, with the punctuation around it outside: `restart herdr on [Vladow?].` A word is unsure when whisper gives one of its parts a probability below 0.4. The agent's guide tells it to check such a word against the context. Set `transcribe.markUnsure = false` to turn the marks off.
 - One word that is a key or a word for a key (see [Choices](#choices)) becomes that key.
@@ -154,6 +155,7 @@ programs.herdr.matrix.transcribe = {
 - The bot reads the file at each voice message, so a change needs no restart. When it cannot read the file, it logs `vocabulary: <path>: <error>` and transcribes without the words.
 - Keep the file out of the Nix store when the words are private.
 - `vad` is a Silero VAD model. With it, whisper hears only speech: silence and noise give no text, such as an invented "Thank you.", and a stretch between pauses without speech is left out. It adds almost no time. `herdr-matrix-models` downloads it with the whisper model. While it downloads, the bot logs `vad: <path>: missing; voice is heard without it` and transcribes without it.
+- When a run of `whisper-cli` with the VAD model fails, as with a corrupt model or a build without VAD, the bot runs it again without the model and logs `error: whisper-cli: <why>; heard again without VAD`.
 - To hear on a GPU, set `package` to a build of whisper.cpp with GPU support and `gpu` to the number of the GPU, as `whisper-cli -dev` takes it. The first GPU is 0:
 
   ```nix
@@ -307,10 +309,11 @@ programs.herdr.matrix.call = {
 - You start a call in the main chat or in an agent's own chat, in Element X or Element Call. The bot joins it: in the main chat as the bot, in an own chat as the user of that chat. It joins only a call that you started, and one call a chat. A second device of yours in the call starts nothing new.
 - The bot never starts or rings a call. It ignores the call memberships of everyone else, and logs the first one in each chat.
 - To join, the bot gets an OpenID token of its user, asks the service of your call for a token of the media server, and starts the helper with that token. The service must equal `serviceUrl`.
-- When the bot cannot join, it says once in that chat `Could not join the call: <why>.`, for example `no call service is set`. It tries again when you start a new call.
-- The bot leaves when you hang up, when your membership expires, when the helper exits, and when the chat ends.
-- The homeserver ends the bot's membership 30 s after the bot stops: the bot puts that end off every 10 s (delayed events, MSC4140). A homeserver without delayed events keeps the membership of a bot that crashed, until it expires after 4 hours. The bot logs `call: the homeserver has no delayed events` once.
-- After a restart, the bot joins a call that goes on only when your membership changes, for example when you join again.
+- When the homeserver or the call service cannot be reached or fails, the bot tries again to join: 3 s later, then twice as long after each failure, 1 minute at most, while your membership lasts. The journal says the failure once.
+- When the bot cannot join for another reason, it says once in that chat `Failed to join the call: <why>`, for example `no call service is set`. It tries again when you start a new call.
+- The bot leaves when you hang up, when your membership expires, when the chat ends, when the helper exits, when it loses its membership, and when anyone beside you is in the call. In the last three cases it says so in the chat as a quiet notice, `Left the call: <why>.` A second device of yours in the call counts as someone else.
+- The homeserver ends the bot's membership 30 s after the bot stops: the bot puts that end off every 10 s, and before each slow step, such as whisper or a sentence of the voice (delayed events, MSC4140). When the homeserver ended it all the same, the bot puts its membership back. A homeserver without delayed events keeps the membership of a bot that crashed, until it expires after 4 hours. The bot logs `call: the homeserver has no delayed events` once. The bot renews its membership after about 3.6 hours.
+- After a restart, the bot reads the call memberships of each chat once: it joins a call that you are still in, and ends its own membership of a call that ended.
 - The journal says `<room or pane> call joined` and `<room or pane> call left: <why>`, and each other line of the helper as `<room or pane> call helper: <line>`.
 
 ### Hearing
@@ -336,12 +339,13 @@ programs.herdr.matrix.call = {
 
 - When the agent of the call waits on a choice, the bot reads it out in the call, after the chat shows it.
 - A question of the agent: the bot says the question and its options by number, for example "Pick a fruit? One: Apple. Two: Pear." Say the number or the label of an option to pick it. Other words go as your written answer, as in the chat. A question with several parts, or with options to tick, ends with "Answer in the chat."
+- What you say answers only the question that the chat shows. While another tool call of the agent waits, a permission prompt can be on the screen in front of the question: what you say is then refused, as for a permission prompt.
 - Any other choice, such as a permission prompt (a command to run, a file to write) or the screen of a slash command: the bot says its question and "Answer in the chat." Only a tap or a typed answer in the chat answers it. While it is open, nothing that you say in the call goes to the agent: the bot posts the notice of what it heard, then `Not sent: answer the permission prompt in the chat, not by voice.`, and says "Not by voice. Answer in the chat." Commands still work.
 - A voice message is different: a voice message "yes" answers a permission prompt (see [Limitations](#limitations)). In a call, the microphone is open all the time, and speech near you can be heard as "yes".
 
 ### Files and journal
 
-- The helper writes each utterance to a directory of the call, `calls/<id>` in the files directory (see [Troubleshooting](#troubleshooting)). The bot writes there what it says. The bot removes each file after use, and the directory when the call ends. It refuses an utterance outside that directory, and logs `error: <room or pane> call: <path> is not in <directory>`.
+- The helper writes each utterance to a directory of the call, `calls/<id>` in the files directory (see [Troubleshooting](#troubleshooting)). The bot writes there what it says. The bot removes each file after use, and the directory when the call ends; at start, it removes `calls` whole. It refuses an utterance that is not a regular file in that directory, and logs `error: <room or pane> call: <path> is not a file in <directory>`.
 - The journal says `<room or pane> call heard <length>` for each utterance, `<room or pane> call said <length>` for each answer the call heard to its end, and `<room or pane> call barge-in` when you spoke over the bot. The length is in characters; the journal never shows the text.
 - Not verified: a call from Element X on a phone. The helper was tested only against a second helper on a local LiveKit server.
 
@@ -446,19 +450,25 @@ What carries over to pi and OpenCode. `Untested` means that no test and no real 
 | `!away`, `!here`, notices | Yes | Untested | |
 | Prompts on a schedule | Yes | Untested | A prompt that starts with `!` runs as a shell command in pi; do not write one |
 | `!stop`, `!screen`, `!last`, `!attach`, `!chat` | Yes | Untested | |
-| Questions of the agent | No | Untested | OpenCode keeps an open question in memory, not in its database: a question can show only from the screen |
-| Choices and permission prompts | No | Untested | pi has none: it runs its tools without asking. A dialog of a pi extension shows on `!screen` only |
+| Questions of the agent | No | Untested | OpenCode writes an open question in its database, as a call of its `question` tool that runs. The bot shows it as for Claude Code, and sends a number as its key. That OpenCode's screen takes the key is not tested |
+| Choices and permission prompts | No | Untested | pi has none: it runs its tools without asking. A dialog of a pi extension shows on `!screen` only. OpenCode writes a permission prompt as a tool call that runs; the bot shows the screen |
 | Blocked state | No | Untested | herdr learns it only from pi's herdr extension, which needs herdr's socket |
 | A branch or an undo in the session | Partly | Untested | pi: the bot reads the file in order; after a jump to an older point with `/tree` it can show a message of the other branch |
 | Confined, with the guide | Yes | Yes | |
 
 The bot reads the pi session that herdr reports, else the newest one for the agent's folder in `~/.pi/agent/sessions`. It does not read sessions that `PI_CODING_AGENT_DIR` or `--session-dir` puts elsewhere.
 
-The bot reads the OpenCode session that herdr reports, else the newest main session of the agent's folder, from `opencode/opencode-stable.db` in `$XDG_DATA_HOME`, else in `~/.local/share`. It does not read a database that the agent's own `XDG_DATA_HOME` puts elsewhere.
+The bot reads the OpenCode session that herdr reports, else the newest main session of the agent's folder. It reads the database in `opencode` of `$XDG_DATA_HOME`, else of `~/.local/share`:
 
-- It runs `sqlite3` read-only and stops it after 2 s. The service of the bot has `sqlite3` on its `PATH`.
-- The bot knows the database of OpenCode 1.15.10. A database of another version with other tables gives no answer, and the journal says so once.
-- The answer of a turn is each text of OpenCode since your last message, once the text ends. The bot does not post OpenCode's thinking or its tool calls.
+- the file that `OPENCODE_DB` names in the environment of the bot, as OpenCode reads it: an absolute path, or a path in that directory;
+- else the newest of `opencode.db` and `opencode-<channel>.db`. An OpenCode build of a release channel, such as `opencode-stable.db` of the packaged version, writes the second. A change in the log (`-wal`) counts.
+
+It does not read a database that the agent's own `XDG_DATA_HOME` or `OPENCODE_DB` puts elsewhere. A confined agent's database is the newest of these files in `data/opencode` of its state directory; `OPENCODE_DB` does not apply.
+
+- It runs `sqlite3` read-only and stops it after 2 s. The service of the bot has `sqlite3` on its `PATH`. A database that took too long is read again after a wait; until then, a turn of the agent does not end in the chat. [SECURITY.md](SECURITY.md#confined-agents) gives the bounds.
+- A database that is busy gives no answer for that poll. The turn ends in the chat only after a read that succeeds.
+- The bot knows the database of OpenCode 1.15.10. A database of another version with other tables gives no answer. The journal says why once for each database and reason, also when it finds no database: then the line names the files it looked for.
+- The answer of a turn is each text of OpenCode's answers to your last prompt, once the text ends. A message that OpenCode writes in your place, such as one that continues after a compaction, starts no turn. The bot does not post OpenCode's thinking, its tool calls or the summary of a compaction. It does not read an archived session.
 
 A pi agent:
 

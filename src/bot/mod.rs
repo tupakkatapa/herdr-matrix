@@ -72,7 +72,8 @@ const FOLLOW_UP: Duration = Duration::from_mins(2);
 pub type Transcribe = Box<dyn Fn(&Path) -> Result<String>>;
 /// A text spoken, as `Audio` asks, and its length in ms
 pub type Speak = Box<dyn Fn(&str, Audio) -> Result<(Vec<u8>, u64)>>;
-pub type Answer = Box<dyn Fn(&Agent) -> Option<Turn>>;
+/// What an agent did since the last prompt, read from its own record
+pub type Answer = Box<dyn Fn(&Agent) -> kind::Read>;
 
 /// How the own chat of the agent working in `cwd` looks; each unset part
 /// is as for any agent.
@@ -719,6 +720,7 @@ impl Bot {
     /// # Errors
     /// When Matrix fails.
     pub fn tick(&mut self) -> Result<()> {
+        self.start_calls();
         if !self.profiled {
             self.profiled = self.retry("profile", RETRY_MAX, Self::profile);
         }
@@ -996,13 +998,14 @@ impl Bot {
     /// What the agent did since the last prompt; a confined agent cannot
     /// tell herdr its session, so its newest session file is the one.
     fn turn(&self, a: &Agent) -> Turn {
-        self.read_turn(a).unwrap_or_default()
+        self.read_turn(a).ok().flatten().unwrap_or_default()
     }
 
-    /// `turn`; None for an agent without a reader. An agent herdr reports
-    /// no session of is read from the newest session file of its folder;
-    /// two such agents in one folder would read one file, and get none.
-    fn read_turn(&self, a: &Agent) -> Option<Turn> {
+    /// `turn`; None for an agent without a reader, `Unread` for a record
+    /// not read this time. An agent herdr reports no session of is read
+    /// from the newest session file of its folder; two such agents in one
+    /// folder would read one file, and get none.
+    fn read_turn(&self, a: &Agent) -> kind::Read {
         let others: Vec<&Agent> = self
             .listed
             .iter()
@@ -1023,7 +1026,7 @@ impl Bot {
             }
             if a.session.is_none() {
                 return if others.iter().any(|b| b.session.is_none()) {
-                    None
+                    Ok(None)
                 } else {
                     kind::confined_turn(kind, &sandbox.state)
                 };
@@ -1033,7 +1036,7 @@ impl Bot {
                 .iter()
                 .any(|b| b.kind == a.kind && kind::by_folder(b))
         {
-            return None;
+            return Ok(None);
         }
         (self.deps.answer)(a)
     }

@@ -231,11 +231,18 @@ struct Message<'a> {
 impl Bot {
     /// New messages in the chat, then in each agent's own chat; an agent's
     /// contact sees only its own room. The first sync of a chat skips
-    /// history. While a turn is under way, the wait is short.
+    /// history. While a turn is under way, the wait is short. The calls are
+    /// kept up after it, whether it failed or not.
     ///
     /// # Errors
     /// When Matrix or herdr fails.
     pub fn sync(&mut self) -> Result<()> {
+        let synced = self.sync_chats();
+        self.keep_calls();
+        synced
+    }
+
+    fn sync_chats(&mut self) -> Result<()> {
         let first = self.state.since.is_none();
         let wait = if self.state.pending.is_empty() {
             SYNC_WAIT
@@ -319,7 +326,6 @@ impl Bot {
             self.act(&todo, Some(&pane));
             self.calls(&resp, Some(&pane))?;
         }
-        self.keep_calls();
         Ok(())
     }
 

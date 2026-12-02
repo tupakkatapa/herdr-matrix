@@ -413,6 +413,7 @@ impl Bot {
             },
             false,
             false,
+            false,
         );
         let home = std::env::var("HOME").unwrap_or_default();
         let said = format!(

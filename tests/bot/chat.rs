@@ -334,6 +334,58 @@ fn answer_before_the_prompt_is_not_posted_again() {
     assert_eq!(t.new_msgs(), ["Answer."]);
 }
 
+#[test]
+fn message_written_before_a_new_prompt_is_posted() {
+    let mut t = T::new();
+    t.prompted("Hello");
+    t.set("wA:p1", "working");
+    t.poll();
+    t.said("wA:p1", &[("u2", "First answer.")], None);
+    t.tell("And one more thing");
+    t.said("wA:p1", &[("u3", "Second answer.")], None);
+    t.said_earlier("wA:p1", &[("u2", "First answer.")]);
+    t.set("wA:p1", "idle");
+    t.poll();
+    t.poll();
+    assert_eq!(t.new_msgs(), ["First answer.", "Second answer."]);
+    assert_eq!(
+        t.matrix.sent_key("msgtype", None)[t.start..],
+        ["m.notice", "m.text"]
+    );
+}
+
+/// The turn before a prompt that waits can end with a message before that
+/// prompt starts: the message is progress, and the answer comes after it.
+#[test]
+fn last_message_of_the_turn_before_is_not_the_answer() {
+    let mut t = T::new();
+    t.prompted("Hello");
+    t.set("wA:p1", "working");
+    t.said("wA:p1", &[("u2", "Looking.")], None);
+    t.poll();
+    t.tell("And one more thing");
+    t.poll();
+    t.said_late("wA:p1", &[("u2", "Looking."), ("u3", "First answer.")]);
+    t.set("wA:p1", "done");
+    t.poll();
+    t.poll();
+    t.set("wA:p1", "working");
+    t.said("wA:p1", &[("u4", "Second answer.")], None);
+    t.said_earlier("wA:p1", &[("u2", "Looking."), ("u3", "First answer.")]);
+    t.poll();
+    t.set("wA:p1", "idle");
+    t.poll();
+    t.poll();
+    assert_eq!(
+        t.new_msgs(),
+        ["Looking.", "First answer.", "Second answer."]
+    );
+    assert_eq!(
+        t.matrix.sent_key("msgtype", None)[t.start..],
+        ["m.notice", "m.notice", "m.text"]
+    );
+}
+
 /// The timeouts of the bot's own syncs, from call `from` on.
 fn sync_waits(t: &T, from: usize) -> Vec<String> {
     t.matrix.calls()[from..]
@@ -1012,7 +1064,8 @@ fn default_answer_reads_the_agents_transcript() {
             .collect::<String>(),
     )
     .expect("write");
-    t.bot.deps_mut().answer = Box::new(move |a| herdr_matrix::kind::claude::turn(a, Some(&home)));
+    t.bot.deps_mut().answer =
+        Box::new(move |a| Ok(herdr_matrix::kind::claude::turn(a, Some(&home))));
     t.working_then("idle", "wA:p1");
     assert_eq!(t.new_msgs(), ["Hi there."]);
 }
@@ -1183,6 +1236,7 @@ fn exit_of_another_agent_keeps_the_attached_one() {
 fn turn_without_text_says_it_ended() {
     let mut t = T::new();
     t.prompted("Delete the build dir");
+    t.said("wA:p1", &[], None);
     t.set("wA:p1", "working");
     t.poll();
     t.set("wA:p1", "idle");
@@ -1196,6 +1250,7 @@ fn turn_without_text_says_it_ended() {
 fn desk_turn_after_a_silent_turn_stays_at_the_desk() {
     let mut t = T::new();
     t.prompted("Delete the build dir");
+    t.said("wA:p1", &[], None);
     t.set("wA:p1", "working");
     t.poll();
     t.set("wA:p1", "idle");

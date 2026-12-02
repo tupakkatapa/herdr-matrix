@@ -80,7 +80,6 @@ struct Join {
 enum Command {
     Say(PathBuf),
     Cue,
-    Hush,
     Quit,
     Other,
 }
@@ -91,13 +90,10 @@ fn parse_command(line: &str) -> Command {
         say: Option<PathBuf>,
         cue: Option<String>,
         #[serde(default)]
-        hush: bool,
-        #[serde(default)]
         quit: bool,
     }
     match serde_json::from_str::<Line>(line) {
         Ok(Line { quit: true, .. }) => Command::Quit,
-        Ok(Line { hush: true, .. }) => Command::Hush,
         Ok(Line {
             say: Some(path), ..
         }) => Command::Say(path),
@@ -499,6 +495,7 @@ async fn run() -> Result<()> {
         "room": room.name(),
         "identity": room.local_participant().identity().as_str(),
     }));
+    participants(&room);
     let source = publish(&room).await?;
     let (done, mut finished) = mpsc::unbounded_channel();
     let mut player = Player {
@@ -532,7 +529,6 @@ async fn run() -> Result<()> {
                     Err(error) => report(&error),
                 },
                 Some(Command::Cue) => player.add(None, cue()),
-                Some(Command::Hush) => player.hush(),
                 Some(Command::Other) => {}
             },
             event = events.recv() => match event {
@@ -543,6 +539,9 @@ async fn run() -> Result<()> {
                             ear.offer(participant, publication);
                         }
                     }
+                }
+                Some(RoomEvent::ParticipantConnected(_) | RoomEvent::ParticipantDisconnected(_)) => {
+                    participants(&room);
                 }
                 Some(RoomEvent::TrackPublished { publication, participant }) => {
                     ear.offer(&participant, &publication);
@@ -569,6 +568,12 @@ async fn run() -> Result<()> {
     room.close().await.context("leave the room")?;
     emit(&json!({ "event": "left" }));
     Ok(())
+}
+
+/// Says how many others are in `room`. Their identities may be hashed by
+/// the authorization service, so the bot counts them.
+fn participants(room: &Room) {
+    emit(&json!({ "event": "participants", "count": room.remote_participants().len() }));
 }
 
 async fn next_frame(stream: Option<&mut NativeAudioStream>) -> Option<AudioFrame<'static>> {
@@ -623,8 +628,7 @@ mod tests {
             (r#"{"say":"/d/1.wav"}"#, Command::Say("/d/1.wav".into())),
             (r#"{"cue":"working"}"#, Command::Cue),
             (r#"{"cue":"other"}"#, Command::Other),
-            (r#"{"hush":true}"#, Command::Hush),
-            (r#"{"hush":false}"#, Command::Other),
+            (r#"{"hush":true}"#, Command::Other),
             (r#"{"quit":true}"#, Command::Quit),
             (r#"{"quit":false}"#, Command::Other),
             ("not json", Command::Other),

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::{Reader, TAIL, entries, newest, newest_session, tail};
+use super::{Read, Reader, TAIL, entries, newest, newest_session, tail};
 use crate::herdr::{Agent, Turn};
 
 /// Reads the session file herdr reports, else the newest of the agent's
@@ -15,13 +15,19 @@ use crate::herdr::{Agent, Turn};
 /// directory.
 pub struct Pi;
 
+const LABEL: &str = "pi";
+
 impl Reader for Pi {
-    fn turn(&self, agent: &Agent, home: Option<&Path>) -> Option<Turn> {
-        turn(agent, &home.map_or_else(dir, default_dir))
+    fn label(&self) -> &'static str {
+        LABEL
     }
 
-    fn confined_turn(&self, state: &Path) -> Option<Turn> {
-        Some(parse(&newest_session(state, "sessions")?))
+    fn turn(&self, agent: &Agent, home: Option<&Path>) -> Read {
+        Ok(turn(agent, &home.map_or_else(dir, default_dir)))
+    }
+
+    fn confined_turn(&self, state: &Path) -> Read {
+        Ok(newest_session(state, "sessions").map(|text| parse(&text)))
     }
 
     fn by_folder(&self, agent: &Agent) -> bool {
@@ -47,7 +53,7 @@ pub fn reported(agent: &Agent) -> Option<PathBuf> {
     agent
         .session
         .as_ref()
-        .filter(|s| s.agent == "pi" && Path::new(&s.id).is_absolute())
+        .filter(|s| s.agent == LABEL && Path::new(&s.id).is_absolute())
         .map(|s| PathBuf::from(&s.id))
 }
 
@@ -88,6 +94,7 @@ fn sessions(dir: &Path, cwd: &str) -> PathBuf {
 pub(super) fn parse(text: &str) -> Turn {
     let mut messages = Vec::new();
     let mut earlier = Vec::new();
+    let mut prompt = None;
     for line in text.split('\n') {
         let Ok(entry) = serde_json::from_str::<Value>(line) else {
             continue;
@@ -97,7 +104,10 @@ pub(super) fn parse(text: &str) -> Turn {
         }
         let message = entry.get("message").unwrap_or(&Value::Null);
         match message.get("role").and_then(Value::as_str) {
-            Some("user") => earlier = std::mem::take(&mut messages),
+            Some("user") => {
+                earlier = std::mem::take(&mut messages);
+                prompt = entry.get("id").and_then(Value::as_str).map(str::to_owned);
+            }
             Some("assistant") => {
                 let said: Vec<&str> = message
                     .get("content")
@@ -117,9 +127,10 @@ pub(super) fn parse(text: &str) -> Turn {
         }
     }
     Turn {
+        prompt,
         messages,
         earlier,
-        question: None,
+        ..Turn::default()
     }
 }
 
@@ -135,9 +146,13 @@ mod tests {
     /// tool call and its result.
     const HELLO: &str = include_str!("../../tests/fixtures/pi/hello.jsonl");
     const TOOL: &str = include_str!("../../tests/fixtures/pi/tool.jsonl");
+    /// The ids of their prompts
+    const HELLO_ID: &str = "f5426a8c";
+    const TOOL_ID: &str = "2e917c0e";
 
-    fn said(messages: &[(&str, &str)]) -> Turn {
+    fn said(prompt: &str, messages: &[(&str, &str)]) -> Turn {
         Turn {
+            prompt: Some(prompt.to_owned()),
             messages: messages
                 .iter()
                 .map(|(id, t)| (Some((*id).to_owned()), (*t).to_owned()))
@@ -151,7 +166,7 @@ mod tests {
             pane_id: "w:p".into(),
             status: Status::Idle,
             name: "w".into(),
-            kind: Kind::Pi,
+            kind: Kind::parse("pi"),
             cwd: Some(cwd.into()),
             session: None,
         }
@@ -170,23 +185,32 @@ mod tests {
 
     #[test]
     fn turn_holds_the_texts_of_the_assistant() {
-        assert_eq!(parse(HELLO), said(&[("76292d00", "Hi there.")]));
+        assert_eq!(parse(HELLO), said(HELLO_ID, &[("76292d00", "Hi there.")]));
         assert_eq!(
             parse(TOOL),
-            said(&[
-                ("16acdbad", "Reading the file."),
-                ("1ad227b6", "It says hello.")
-            ])
+            said(
+                TOOL_ID,
+                &[
+                    ("16acdbad", "Reading the file."),
+                    ("1ad227b6", "It says hello.")
+                ]
+            )
         );
         assert_eq!(
             parse(&format!("{TOOL}{HELLO}")),
             Turn {
                 earlier: parse(TOOL).messages,
-                ..said(&[("76292d00", "Hi there.")])
+                ..said(HELLO_ID, &[("76292d00", "Hi there.")])
             }
         );
         let asked = TOOL.lines().take(4).collect::<Vec<_>>().join("\n");
-        assert_eq!(parse(&asked), Turn::default());
+        assert_eq!(
+            parse(&asked),
+            Turn {
+                prompt: Some(TOOL_ID.to_owned()),
+                ..Turn::default()
+            }
+        );
     }
 
     #[test]
@@ -202,10 +226,13 @@ mod tests {
             HELLO,
             0,
         );
-        let want = Some(said(&[
-            ("16acdbad", "Reading the file."),
-            ("1ad227b6", "It says hello."),
-        ]));
+        let want = Some(said(
+            TOOL_ID,
+            &[
+                ("16acdbad", "Reading the file."),
+                ("1ad227b6", "It says hello."),
+            ],
+        ));
         assert_eq!(turn(&pi("/home/u/proj"), &agent), want);
         assert_eq!(turn(&pi("/home/u/none"), &agent), None);
         assert_eq!(
@@ -220,16 +247,16 @@ mod tests {
         );
         let home = dir.path();
         write(&default_dir(home).join("sessions/--w-a--/s.jsonl"), TOOL, 0);
-        assert_eq!(kind::turn(&pi("/w/a"), Some(home)), want);
+        assert_eq!(kind::turn(&pi("/w/a"), Some(home)), Ok(want));
         assert_eq!(
             kind::turn(
                 &Agent {
-                    kind: Kind::Other("codex".into()),
+                    kind: Kind::parse("codex"),
                     ..pi("/w/a")
                 },
                 Some(home)
             ),
-            None
+            Ok(None)
         );
     }
 
@@ -249,7 +276,7 @@ mod tests {
         };
         assert_eq!(
             turn(&with("pi", &reported), &agent),
-            Some(said(&[("76292d00", "Hi there.")]))
+            Some(said(HELLO_ID, &[("76292d00", "Hi there.")]))
         );
         assert_eq!(
             turn(&with("pi", Path::new("01a1efd7")), &agent),

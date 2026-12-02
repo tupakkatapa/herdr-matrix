@@ -10,6 +10,7 @@ use crate::commands::spoken;
 use crate::matrix::{Api as _, Inbound, Media, What};
 use crate::render::{cut, escape, transcript};
 use crate::state::Chat;
+use crate::voice::no_words;
 
 /// The lead of the text of a voice message or a call: a speaking head
 const TRANSCRIPT: &str = "\u{1F5E3}\u{FE0F}";
@@ -34,7 +35,7 @@ impl Bot {
         self.mark_read(id, chat)?;
         self.show_typing(chat, true);
         let typed = self.hear(media).and_then(|heard| {
-            if heard.is_empty() {
+            if no_words(&heard) {
                 self.say("Could not understand the voice message.", To::chat(chat))?;
                 return Ok(None);
             }
