@@ -11,42 +11,65 @@ pub const KEYS: [&str; 19] = [
 /// How many of `KEYS` are numbers: `1`-`9`
 pub const NUMBER_KEYS: usize = 9;
 
-macro_rules! key_hint {
-    () => {
-        "1-9, y, n, enter, esc, tab, space, up, down, left or right"
-    };
-}
-
-pub const KEY_HINT: &str = key_hint!();
+pub const KEY_HINT: &str = "1-9, y, n, enter, esc, tab, space, up, down, left or right";
 
 /// What a reaction is: a thumbs-up picks the first option.
 pub const THUMBS_UP: &str = "\u{1F44D}";
 
-pub const HELP: &str = concat!(
-    "This chat is attached to one agent at a time: what you write goes to it, \
-     and what it says comes back as it works. A picture or file you send is \
-     handed to it too. A voice message counts as written: the bot shows what \
-     it heard, and the key or command it became.\n\n\
-     When the agent asks a question, answer with the number of an option or \
-     write your own answer. When it waits on another choice, answer with one \
-     key: ",
-    key_hint!(),
-    ". A tap on a number under the choice picks that option; a \u{1F44D} picks the first.\n\n\
-     After !away, every agent that stops or asks posts here under its \
-     name, until !here. Reply to such a message to answer that agent without \
-     switching. A command acts on the agent of the message you reply to, \
-     else on the attached one.\n\n\
-     An edit, a deletion or a reaction of yours on a message reaches its agent."
-);
+/// What is set up of what some commands and help texts need.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Setup {
+    pub transcribe: bool,
+    pub speak: bool,
+    pub calls: bool,
+}
+
+impl Setup {
+    /// The help on voice messages and calls, each where it is set up.
+    fn voice(self) -> String {
+        let mut said = String::new();
+        if self.transcribe {
+            said.push_str(
+                " A voice message counts as written. I show its text when it \
+                 became a key or a command, or always after !transcript on.",
+            );
+        }
+        if self.calls {
+            said.push_str(" Call this chat to talk to the agent by voice.");
+        }
+        said
+    }
+}
+
+/// The help of the main chat, after its commands.
+#[must_use]
+pub fn help(setup: Setup) -> String {
+    format!(
+        "This chat is attached to one agent at a time: what you write goes to it, \
+         and what it says comes back as it works. A picture or file you send \
+         goes to it too.{}\n\n\
+         When the agent asks a question, answer with the number of an option or \
+         write your own answer. When it waits on another choice, answer with one \
+         key: {KEY_HINT}. A tap on a number under the choice picks that option; \
+         a {THUMBS_UP} picks the first.\n\n\
+         After !away, every agent that stops or asks posts here under its \
+         name, until !here. Reply to such a message to answer that agent without \
+         switching. A command acts on the agent of the message you reply to, \
+         else on the attached one.\n\n\
+         An edit, a deletion or a reaction of yours on a message reaches its agent.",
+        setup.voice()
+    )
+}
 
 /// The help of an agent's own chat, after its name.
 #[must_use]
-pub fn contact(name: &str) -> String {
+pub fn contact(name: &str, setup: Setup) -> String {
     format!(
         "This chat is {name}'s own: what you write here goes to it alone, and \
-         what it says comes back here as it works. Pictures, files, voice \
-         messages and answers work as in the main chat. !leave closes this \
-         chat; the agent keeps running."
+         what it says comes back here as it works. Pictures, files and answers \
+         work as in the main chat.{} !leave closes this chat; the agent keeps \
+         running.",
+        setup.voice()
     )
 }
 
@@ -74,6 +97,16 @@ impl Cmd {
     #[must_use]
     pub fn acts(self) -> bool {
         matches!(self, Self::Last | Self::Screen | Self::Stop | Self::Exit)
+    }
+
+    /// True when what it needs is set up.
+    #[must_use]
+    pub fn set_up(self, setup: Setup) -> bool {
+        match self {
+            Self::Speak => setup.speak,
+            Self::Transcript => setup.transcribe,
+            _ => true,
+        }
     }
 }
 
@@ -123,7 +156,7 @@ pub const COMMANDS: [Command; 14] = [
         name: "agents",
         spoken: Some(""),
         main: Some("!agents - list the agents"),
-        contact: None,
+        contact: Some("!agents - list the agents"),
     },
     Command {
         cmd: Cmd::Attach,
@@ -171,8 +204,8 @@ pub const COMMANDS: [Command; 14] = [
     both(
         Cmd::Away,
         "away",
-        "",
-        "!away - every agent posts here when it stops or asks",
+        "(?:on|off)?",
+        "!away [on|off] - every agent posts here when it stops or asks",
     ),
     both(
         Cmd::Here,
@@ -206,16 +239,20 @@ pub const COMMANDS: [Command; 14] = [
 ];
 
 /// Other names of commands, and the command each stands for.
-const ALIASES: [(&str, &str); 9] = [
+const ALIASES: [(&str, &str); 4] = [
     ("list", "agents"),
-    ("dm", "chat"),
-    ("spawn", "chat"),
-    ("kill", "leave"),
     ("unchat", "leave"),
-    ("close", "exit"),
     ("afk", "away"),
     ("back", "here"),
-    ("auto", "here"),
+];
+
+/// Names that are no longer commands, and what to use instead.
+const REMOVED: [(&str, &str); 5] = [
+    ("close", "!leave closes this chat, !exit ends the agent."),
+    ("kill", "!exit ends the agent, !leave closes this chat."),
+    ("auto", "!here turns away off."),
+    ("dm", "!chat gives an agent its own chat."),
+    ("spawn", "!chat gives an agent its own chat."),
 ];
 
 /// A command by its name or alias.
@@ -228,17 +265,24 @@ pub fn command(word: &str) -> Option<&'static Command> {
     COMMANDS.iter().find(|c| c.name == name)
 }
 
-/// The command or alias that works in `place` and `word` is a slip of:
-/// the nearest within two edits, and at most half its letters.
+/// What to use instead of `word`, a name that is no longer a command.
+#[must_use]
+pub fn removed(word: &str) -> Option<&'static str> {
+    REMOVED
+        .iter()
+        .find(|(name, _)| *name == word)
+        .map(|(_, instead)| *instead)
+}
+
+/// The command that works in `place` and `word` is a slip of: the nearest
+/// within two edits, and at most half its letters.
 #[must_use]
 pub fn suggest(word: &str, place: Place) -> Option<&'static str> {
     let most = (word.chars().count() / 2).min(2);
     COMMANDS
         .iter()
-        .map(|c| c.name)
-        .chain(ALIASES.iter().map(|(alias, _)| *alias))
-        .filter(|name| command(name).is_some_and(|c| c.help(place).is_some()))
-        .map(|name| (edits(word, name), name))
+        .filter(|c| c.help(place).is_some())
+        .map(|c| (edits(word, c.name), c.name))
         .filter(|(n, _)| *n <= most)
         .min_by_key(|(n, _)| *n)
         .map(|(_, name)| name)
@@ -262,11 +306,12 @@ fn edits(a: &str, b: &str) -> usize {
     row[b.len()]
 }
 
-/// The commands of a chat.
+/// The commands of a chat that are set up.
 #[must_use]
-pub fn helps(place: Place) -> String {
+pub fn helps(place: Place, setup: Setup) -> String {
     COMMANDS
         .iter()
+        .filter(|c| c.cmd.set_up(setup))
         .filter_map(|c| c.help(place))
         .collect::<Vec<_>>()
         .join("\n")
@@ -360,16 +405,16 @@ pub fn named(key: &str) -> bool {
 }
 
 /// A transcript as the owner would have typed it: a short utterance that
-/// names a key, or a command that can be spoken with what it takes, becomes
-/// that key or command; anything else stays as heard. `auto` is a word of
-/// speech, not the command.
+/// names a key, after "number" or "option" too, or a command that can be
+/// spoken with what it takes, becomes that key or command; anything else
+/// stays as heard.
 #[must_use]
 pub fn spoken(heard: &str) -> String {
     static NOISE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"[^\w\s:-]").expect("a valid pattern"));
     let cleaned = NOISE.replace_all(heard, "").to_lowercase();
     let words: Vec<&str> = cleaned.split_whitespace().collect();
-    if let [word] = words[..] {
+    if let [word] | ["number" | "option", word] = words[..] {
         if let Some(key) = spoken_key(word) {
             return key.into();
         }
@@ -378,7 +423,6 @@ pub fn spoken(heard: &str) -> String {
         }
     }
     if let Some((first, rest)) = words.split_first()
-        && *first != "auto"
         && let Some(entry) = command(first)
         && let Some(takes) = entry.spoken
         && words.len() <= 3
@@ -401,14 +445,38 @@ mod tests {
             assert!(KEY_HINT.contains(key), "{key}");
         }
         assert!(KEY_HINT.starts_with("1-9"));
-        assert!(HELP.contains(KEY_HINT));
+        assert!(help(Setup::default()).contains(KEY_HINT));
     }
 
     #[test]
     fn help_says_that_edits_and_reactions_reach_the_agent() {
-        assert!(HELP.ends_with(
+        assert!(help(Setup::default()).ends_with(
             "\n\nAn edit, a deletion or a reaction of yours on a message reaches its agent."
         ));
+    }
+
+    #[test]
+    fn help_tells_only_of_what_is_set_up() {
+        let none = Setup::default();
+        let all = Setup {
+            transcribe: true,
+            speak: true,
+            calls: true,
+        };
+        for place in [Place::Main, Place::Own] {
+            assert!(!helps(place, none).contains("!speak"));
+            assert!(!helps(place, none).contains("!transcript"));
+            assert!(helps(place, all).contains("\n!speak [on|off|voice] - "));
+            assert!(helps(place, all).contains("\n!transcript [on|off] - "));
+        }
+        for text in [help(none), contact("a", none)] {
+            assert!(!text.contains("voice"), "{text}");
+        }
+        let voice = " A voice message counts as written. I show its text when it \
+                     became a key or a command, or always after !transcript on. \
+                     Call this chat to talk to the agent by voice.";
+        assert!(help(all).contains(&format!("goes to it too.{voice}\n\n")));
+        assert!(contact("a", all).contains(&format!("main chat.{voice} !leave")));
     }
 
     #[test]
@@ -420,6 +488,16 @@ mod tests {
         assert_eq!(spoken("New."), "!new");
         assert_eq!(spoken("Auto."), "Auto.");
         assert_eq!(spoken("Back."), "!back");
+        assert_eq!(spoken("Away off."), "!away off");
+        assert_eq!(spoken("Away, please."), "Away, please.");
+    }
+
+    #[test]
+    fn spoken_number_or_option_is_its_key() {
+        assert_eq!(spoken("Number two."), "2");
+        assert_eq!(spoken("Option 1"), "1");
+        assert_eq!(spoken("Number two, please."), "Number two, please.");
+        assert_eq!(spoken("Option."), "Option.");
     }
 
     #[test]
@@ -507,7 +585,7 @@ mod tests {
     fn slip_of_a_command_is_named() {
         assert_eq!(suggest("atach", Place::Main), Some("attach"));
         assert_eq!(suggest("stpo", Place::Main), Some("stop"));
-        assert_eq!(suggest("kil", Place::Main), Some("kill"));
+        assert_eq!(suggest("bakc", Place::Main), None);
         assert_eq!(suggest("x", Place::Main), None);
         assert_eq!(suggest("banana", Place::Main), None);
         assert_eq!(suggest("atach", Place::Own), None);

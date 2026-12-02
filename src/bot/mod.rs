@@ -121,6 +121,8 @@ pub struct Deps {
     pub transcribe: Option<Transcribe>,
     /// Speaks the last message of a turn that a voice message started
     pub speak: Option<Speak>,
+    /// True while the voice can speak
+    pub speak_ready: Box<dyn Fn() -> bool>,
     /// A line of the journal
     pub log: Box<dyn Fn(&str)>,
     /// Where files from the chat go
@@ -159,6 +161,7 @@ impl Default for Deps {
             answer: Box::new(|a| kind::turn(a, None)),
             transcribe: None,
             speak: None,
+            speak_ready: Box::new(|| true),
             log: Box::new(|line| eprintln!("{line}")),
             files: std::env::temp_dir().join("herdr-matrix"),
             workspace: Path::new(&home).join("Workspace"),
@@ -424,6 +427,8 @@ pub struct Bot {
     kept: Option<inbound::Kept>,
     /// The panes of the agents as the chat last listed them, by number
     numbered: Vec<String>,
+    /// The folders as `!new` last listed them, by number
+    folders: Vec<String>,
     /// Lists of herdr in a row that did not fail
     good_polls: u32,
     /// The `cwd` of the agents the bot tried to start in this run
@@ -450,6 +455,11 @@ pub struct Bot {
     /// there as keys until the agent works or waits, or the owner writes
     /// anything else
     on_screen: BTreeSet<String>,
+    /// True once a spoken answer failed in this run
+    speak_failed: bool,
+    /// The choices whose refusal of what the owner said the call heard, by
+    /// pane: what the chat showed of each
+    voice_refused: HashMap<String, Option<String>>,
     /// Reactions of the agents the homeserver failed to take
     failed_reactions: Vec<inbound::Put>,
     /// Replaced reactions of the agents the homeserver failed to redact
@@ -503,6 +513,7 @@ impl Bot {
             started_for: IndexMap::new(),
             kept: None,
             numbered: Vec::new(),
+            folders: Vec::new(),
             good_polls: 0,
             autostarted: BTreeSet::new(),
             excerpts: IndexMap::new(),
@@ -513,6 +524,8 @@ impl Bot {
             answers: IndexSet::new(),
             answered: HashMap::new(),
             on_screen: BTreeSet::new(),
+            voice_refused: HashMap::new(),
+            speak_failed: false,
             failed_reactions: Vec::new(),
             failed_redactions: Vec::new(),
             reacted_by_owner: IndexMap::new(),

@@ -11,6 +11,7 @@ use serde_json::json;
 use std::time::Duration;
 
 use super::contacts::Why;
+use super::inbound::failure;
 use super::{Bot, FOLLOW_UP, HOLD, PENDING_TTL, Post, To, due, silent};
 use crate::Result;
 use crate::herdr::{Agent, Status, Turn};
@@ -345,11 +346,21 @@ impl Bot {
         Ok(())
     }
 
-    /// An agent `!new` started is ready: said quietly, and the message that
-    /// waits for it goes to it.
+    /// An agent `!new` started is ready, and the message that waits for it
+    /// goes to it. Said quietly when such a message goes: its answer will
+    /// notify.
     fn ready(&mut self, a: &Agent, agents: &[Agent]) -> Result<()> {
-        self.say(&format!("**{}** is ready.", a.name), To::default().quiet())?;
-        if self.state.attached.as_deref() == Some(a.pane_id.as_str()) {
+        let attached = self.state.attached.as_deref() == Some(a.pane_id.as_str());
+        let now = self.now();
+        let kept = attached
+            && self
+                .kept
+                .as_ref()
+                .is_some_and(|kept| !due(now, kept.at, FOLLOW_UP));
+        let to = To::default();
+        let said = format!("**{}** is ready.", a.name);
+        self.say(&said, if kept { to.quiet() } else { to })?;
+        if attached {
             self.send_kept(a, agents)?;
         }
         Ok(())
@@ -515,6 +526,7 @@ impl Bot {
             if quiet && text.chars().count() > AGAIN_MAX {
                 let said = format!("**{}** is done; its answer is above.", a.name);
                 self.say(&said, To::chat(chat).pane(pane))?;
+                self.speak(&text, chat, pane);
             } else if !silent(&text) {
                 self.post(a, "", Post::new(agents, chat).text(Some(&text)).no_hint())?;
                 self.speak(&text, chat, pane);
@@ -551,6 +563,9 @@ impl Bot {
         } else {
             return Ok(false);
         }
+        if waiting.call && !waiting.origin.slash {
+            self.call_say(chat, "Done.");
+        }
         self.done(pane)?;
         Ok(true)
     }
@@ -585,6 +600,15 @@ impl Bot {
         });
         if let Err(err) = spoken {
             self.log(&format!("error: {pane} voice reply: {err}"));
+            self.speak_failed(&err, To::chat(chat).pane(pane));
+        }
+    }
+
+    /// Says quietly in the chat of `to` that the voice failed, the first
+    /// time in a run.
+    pub(super) fn speak_failed(&mut self, err: &crate::Error, to: To) {
+        if !std::mem::replace(&mut self.speak_failed, true) {
+            self.notice(&failure("speak the answer", err), to.quiet());
         }
     }
 

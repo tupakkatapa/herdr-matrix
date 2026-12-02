@@ -20,13 +20,17 @@ fn permission_prompt_is_listed() {
         .insert("wA:p1".into(), PERMISSION.into());
     t.working_then("blocked", "wA:p1");
     let note = t.last_msg();
-    assert!(note.starts_with(
-        "Do you want to proceed?\n1. Yes\n\
+    let (block, choice) = note
+        .split_once("\n\nDo you want to proceed?")
+        .expect("the question");
+    assert!(block.contains("rm -r build"), "{note}");
+    assert_eq!(
+        choice,
+        "\n1. Yes\n\
          2. Yes, and don't ask again for rm commands\n\
-         3. No, and tell Claude what to do differently (esc)"
-    ));
-    assert!(note.contains("Tap a number, or write your answer."));
-    assert!(note.contains("rm -r build"));
+         3. No, and tell Claude what to do differently (esc)\n\n\
+         Tap a number, or write y, n or esc."
+    );
     assert!(!note.contains("Esc to cancel"));
     let notice = t.matrix.last_id();
     t.queue(react(
@@ -441,7 +445,7 @@ fn choice_gets_its_numbers_in_order() {
     let mut t = T::new();
     let id = blocked_on(&mut t, PERMISSION);
     assert_eq!(numbers_on(&t, &id), by_bot(&t, &[1, 2, 3]));
-    assert!(t.last_msg().contains("Tap a number, or write your answer."));
+    assert!(t.last_msg().contains("Tap a number, or write y, n or esc."));
     assert!(!t.last_msg().contains("Answer with a number"));
 }
 
@@ -1066,7 +1070,10 @@ fn numbered_screen_of_a_slash_command_is_a_choice() {
     dialog(&mut t, LISTED);
     let id = t.matrix.last_id();
     let note = t.last_msg();
-    assert!(note.starts_with("Pick a level:\n1. Low\n2. High"), "{note}");
+    assert!(
+        note.contains("Settings\n```\n\nPick a level:\n1. Low\n2. High"),
+        "{note}"
+    );
     assert!(note.ends_with("Keys work on this screen: write esc or enter, or a number."));
     assert_eq!(numbers_on(&t, &id), by_bot(&t, &[1, 2]));
     assert_eq!(mentioned(&t), [note]);

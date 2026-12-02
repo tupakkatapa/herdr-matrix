@@ -944,7 +944,7 @@ fn unreadable_kinds_are_said() {
     );
     assert_eq!(
         t.last_msg(),
-        "The bot cannot read a sticker. Send text, a file or a voice message."
+        "I cannot read a sticker. Send text, a file or a voice message."
     );
     t.event_in(
         None,
@@ -952,7 +952,7 @@ fn unreadable_kinds_are_said() {
     );
     assert_eq!(
         t.last_msg(),
-        "The bot cannot read a poll. Send text, a file or a voice message."
+        "I cannot read a poll. Send text, a file or a voice message."
     );
     t.event_in(
         None,
@@ -961,7 +961,7 @@ fn unreadable_kinds_are_said() {
     );
     assert_eq!(
         t.last_msg(),
-        "The bot cannot read that kind of message. Send text, a file or a voice message."
+        "I cannot read that kind of message. Send text, a file or a voice message."
     );
     assert!(t.prompts().is_empty());
 }
@@ -970,7 +970,7 @@ fn unreadable_kinds_are_said() {
 fn unreadable_event_is_logged_by_its_kind() {
     let mut t = T::new();
     t.set("wA:p1", "idle");
-    let said = "The bot cannot read that kind of message. Send text, a file or a voice message.";
+    let said = "I cannot read that kind of message. Send text, a file or a voice message.";
     for (content, line) in [
         (
             json!({"msgtype": "dm.filament.poll", "body": "Lunch?"}),
@@ -1005,7 +1005,7 @@ fn unreadable_event_is_logged_by_its_kind() {
     assert_eq!(t.log_lines(), ["wA:p1 unread m.sticker"]);
     assert_eq!(
         t.in_chat(&chat).last().map(String::as_str),
-        Some("The bot cannot read a sticker. Send text, a file or a voice message.")
+        Some("I cannot read a sticker. Send text, a file or a voice message.")
     );
     assert!(t.prompts().is_empty(), "{:?}", t.prompts());
 }
@@ -1065,7 +1065,7 @@ fn encrypted_message_is_said_once_in_a_while() {
     let mut t = T::new();
     let encrypted =
         json!({"type": "m.room.encrypted", "content": {"algorithm": "m.megolm.v1.aes-sha2"}});
-    let said = "The bot cannot read encrypted messages. Use a room without encryption.";
+    let said = "I cannot read encrypted messages. Use a room without encryption.";
     let count = |t: &T| t.new_msgs().iter().filter(|m| *m == said).count();
     t.event_in(None, encrypted.clone());
     t.event_in(None, encrypted.clone());
@@ -1256,7 +1256,7 @@ fn own_chat_ended_in_a_batch_takes_the_rest_of_it_nowhere() {
         ["Bye. You can leave this room."]
     );
     assert!(
-        t.main().iter().all(|m| !m.starts_with("Failed")),
+        t.main().iter().all(|m| !m.starts_with("Could not")),
         "{:?}",
         t.main()
     );

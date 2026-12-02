@@ -169,16 +169,9 @@ let
       };
       displayName = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
-        default = config.name;
-        defaultText = lib.literalExpression "null";
+        default = null;
         example = "Kate";
         description = "The display name of the user of this agent's own chat (`!chat`). Unset, it is herdr's name for the agent. The agent's name in `!attach`, `!agents` and `herdr-matrix prompt` stays herdr's.";
-      };
-      name = lib.mkOption {
-        type = lib.types.nullOr lib.types.str;
-        default = null;
-        visible = false;
-        description = "The old name of {option}`programs.herdr.matrix.agents.<name>.displayName`.";
       };
       prefix = lib.mkOption {
         type = lib.types.nullOr lib.types.bool;
@@ -436,11 +429,6 @@ let
   };
 in
 {
-  imports = [
-    (lib.mkRenamedOptionModule [ "programs" "herdr" "matrix" "spawnAvatar" ] [ "programs" "herdr" "matrix" "ownChat" "avatar" ])
-    (lib.mkRenamedOptionModule [ "programs" "herdr" "matrix" "spawnPrefix" ] [ "programs" "herdr" "matrix" "ownChat" "prefix" ])
-  ];
-
   options.programs.herdr = {
     matrix = {
       enable = lib.mkEnableOption "a Matrix chat with the herdr agents, the user service `herdr-matrix`";
@@ -616,7 +604,7 @@ in
       call = {
         enable = lib.mkEnableOption "joining the calls that the owner starts in the main chat or an agent's own chat: the bot hears the owner, and says the answers. Experimental";
         package = lib.mkOption {
-          type = lib.types.nullOr lib.types.package;
+          type = lib.types.package;
           default = pkgs.callPackage ../../packages/herdr-matrix-call { };
           defaultText = lib.literalExpression "pkgs.callPackage ./nix/packages/herdr-matrix-call { }";
           description = "The helper that carries the audio of a call. The bot starts it for each call and gives it the URL of the media server, a token, the start of the owner's identity in the call and a directory for its audio files on its stdin. The helper gets no Matrix token.";
@@ -627,7 +615,7 @@ in
           example = "https://matrix-rtc.example.org/livekit/jwt";
           description = ''
             The authorization service of the media server (lk-jwt-service), as the owner's call names it in `livekit_service_url`. The bot sends an OpenID token of its user to this URL only.
-            Unset, the bot joins no call, and says why in the chat.
+            {option}`programs.herdr.matrix.call.enable` needs it.
           '';
         };
       };
@@ -722,8 +710,12 @@ in
           message = "programs.herdr.matrix.tokenFile = null: the bot needs its as_token from tokenFile or environmentFile. Set programs.herdr.matrix.tokenFile.";
         }
         {
-          assertion = !cfg.matrix.call.enable || cfg.matrix.call.package != null;
-          message = "programs.herdr.matrix.call.package = null: a call needs the helper that carries its audio. Set programs.herdr.matrix.call.package, or set programs.herdr.matrix.call.enable = false.";
+          assertion = !cfg.matrix.call.enable || cfg.matrix.call.serviceUrl != null;
+          message = "programs.herdr.matrix.call.serviceUrl = null: the bot joins a call only through the authorization service of its media server. Set programs.herdr.matrix.call.serviceUrl, or set programs.herdr.matrix.call.enable = false.";
+        }
+        {
+          assertion = !cfg.matrix.call.enable || transcribes;
+          message = "programs.herdr.matrix.transcribe.model = null: the bot hears what you say in a call with whisper. Set programs.herdr.matrix.transcribe.model, or set programs.herdr.matrix.call.enable = false.";
         }
         {
           assertion = cfg.matrix.call.serviceUrl == null || safeUrl cfg.matrix.call.serviceUrl;
@@ -812,10 +804,10 @@ in
           (_: ids: lib.optional (lib.length ids > 1)
             "${agentOption (lib.head ids)}.cwd = ${show cfg.matrix.agents.${lib.head ids}.cwd}: the agents ${sentence ids} work in the same folder, and the bot applies the settings of one agent per folder. Give each agent its own cwd.")
           (lib.groupBy (id: lib.removeSuffix "/" cfg.matrix.agents.${id}.cwd) (lib.attrNames cfg.matrix.agents)))
+      ++ lib.optional (cfg.matrix.call.enable && !speaks)
+        "programs.herdr.matrix.speak.enable = false: the bot cannot say the answers in a call; they come as text only. Set programs.herdr.matrix.speak.enable = true."
       ++ lib.concatLists (lib.mapAttrsToList
-        (id: a: lib.optional (a.name != null)
-          "${agentOption id}.name = ${show a.name}: the option is named displayName. Set ${agentOption id}.displayName."
-        ++ lib.optional (a.sandbox.enable && !a.sandbox.allow.network && a.sandbox.allow.ports == { })
+        (id: a: lib.optional (a.sandbox.enable && !a.sandbox.allow.network && a.sandbox.allow.ports == { })
           "${agentOption id}.sandbox.allow.network = false: the agent has no network and no sandbox.allow.ports, so it cannot reach a model. Name the model's address in sandbox.allow.ports, or set sandbox.allow.network = true.")
         cfg.matrix.agents);
       home.packages = [ cfg.matrix.package ] ++ lib.mapAttrsToList wrapper sandboxed;
@@ -848,8 +840,8 @@ in
             HERDR_MATRIX_OWNER = cfg.matrix.owner;
             HERDR_MATRIX_NAME = cfg.matrix.displayName;
             HERDR_MATRIX_AVATAR = "${cfg.matrix.avatar}";
-            HERDR_MATRIX_SPAWN_AVATAR = "${cfg.matrix.ownChat.avatar}";
-            HERDR_MATRIX_SPAWN_PREFIX = lib.boolToString cfg.matrix.ownChat.prefix;
+            HERDR_MATRIX_OWN_CHAT_AVATAR = "${cfg.matrix.ownChat.avatar}";
+            HERDR_MATRIX_OWN_CHAT_PREFIX = lib.boolToString cfg.matrix.ownChat.prefix;
             HERDR_MATRIX_WORKSPACE = cfg.matrix.workspace;
           }
           // lib.optionalAttrs transcribes {
@@ -871,7 +863,7 @@ in
           // lib.optionalAttrs (cfg.matrix.agents != { }) {
             HERDR_MATRIX_AGENTS = "${agentsFile}";
           }
-          // lib.optionalAttrs (cfg.matrix.call.enable && cfg.matrix.call.package != null) {
+          // lib.optionalAttrs cfg.matrix.call.enable {
             HERDR_MATRIX_CALL_HELPER = lib.getExe cfg.matrix.call.package;
           }
           // lib.optionalAttrs (cfg.matrix.call.enable && cfg.matrix.call.serviceUrl != null) {

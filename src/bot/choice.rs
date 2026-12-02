@@ -11,9 +11,11 @@ use crate::Result;
 use crate::commands::{KEY_HINT, NUMBER_KEYS, keycap};
 use crate::herdr::{Agent, Choice, Questions, Status, Turn, choice, pointed_choice};
 use crate::matrix::{Api as _, As};
-use crate::render::{TAP_HINT, render};
+use crate::render::render;
 use crate::state::{Asked, Chat, fingerprint};
 
+/// The line under a choice on the screen, which takes a key only
+const KEY_TAP_HINT: &str = "Tap a number, or write y, n or esc.";
 /// The line under the screen of a slash command
 const SCREEN_KEYS: &str = "Keys work on this screen: write esc or enter.";
 const SCREEN_NUMBERS: &str = "Keys work on this screen: write esc or enter, or a number.";
@@ -155,10 +157,10 @@ impl Bot {
                 let context = if c.above.is_empty() {
                     String::new()
                 } else {
-                    format!("\n\n```\n{}\n```", c.above)
+                    format!("```\n{}\n```\n\n", c.above)
                 };
                 let text = format!(
-                    "**{}**\n{}\n\n{TAP_HINT}{context}",
+                    "{context}**{}**\n{}\n\n{KEY_TAP_HINT}",
                     c.question,
                     listed.join("\n")
                 );
@@ -326,6 +328,7 @@ impl Bot {
     /// True when there was one.
     pub(super) fn end_choice(&mut self, pane: &str) -> bool {
         self.parts.remove(pane);
+        self.voice_refused.remove(pane);
         let Some(asked) = self.state.asked.shift_remove(pane) else {
             return false;
         };

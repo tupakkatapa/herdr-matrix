@@ -1,6 +1,6 @@
 //! What fails, by where it fails.
 
-/// A failure. The chat says it as `Failed to <verb>: <error>`, the journal
+/// A failure. The chat says it as `Could not <verb>: <error>`, the journal
 /// as `error: <error>`.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

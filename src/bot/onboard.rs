@@ -61,7 +61,7 @@ impl Bot {
         let text = format!(
             "{}\n\nThis chat reaches the coding agents on this machine: what you write goes \
              to the attached one, and its answers come back here.\n!help explains the rest.\n{action}",
-            helps(Place::Main)
+            helps(Place::Main, self.setup())
         );
         if self.attached(&agents).is_none() && !agents.is_empty() {
             return self.ask_which(&text, &agents);

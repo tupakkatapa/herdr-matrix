@@ -8,7 +8,7 @@ A prompt that starts with `[Matrix]` comes from the Matrix chat of your owner, w
 - Before work that takes more than a minute, say in one line what you will do.
 - Bold, `inline code`, code blocks, links and `-` lists show. Tables do not. Keep lines short.
 - Put long output in a file. Name the file, or post it with `herdr-matrix send`.
-- To ask your owner, end the last message with one question in plain words, and give options as a short numbered list. Do not use a question tool.
+- To ask your owner, use your question tool when you have one: the chat shows its options as a numbered list to tap. Otherwise, end the last message with one question in plain words, and give options as a short numbered list.
 - A last message of `NOOP` alone posts nothing. Answer so when a note of the bot asks for nothing.
 
 ## Spoken answers

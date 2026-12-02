@@ -169,7 +169,12 @@ impl Bot {
         }
         self.state.spawned.insert(a.pane_id.clone(), chat.clone());
         self.save()?;
-        let help = format!("{}\n\n{}", contact(&a.name), helps(Place::Own));
+        let setup = self.setup();
+        let help = format!(
+            "{}\n\n{}",
+            contact(&a.name, setup),
+            helps(Place::Own, setup)
+        );
         self.say(&help, To::chat(Some(&chat)))?;
         self.say(
             &format!(
@@ -398,8 +403,7 @@ impl Bot {
     }
 
     /// `!leave`: ends the chat it is written in, or the own chat of an agent
-    /// named in the main chat, or of the agent `replied` to. `note` follows
-    /// the answer.
+    /// named in the main chat, or of the agent `replied` to.
     pub(super) fn leave(
         &mut self,
         rest: &str,
@@ -407,13 +411,9 @@ impl Bot {
         chat: Option<&Chat>,
         contact: Option<&str>,
         replied: Option<&str>,
-        note: Option<&str>,
     ) -> Result<()> {
         if let Some(contact) = contact {
             if rest.is_empty() {
-                if let Some(note) = note {
-                    self.say(note, To::chat(chat))?;
-                }
                 self.mark_left(contact);
                 return self.end_chat(contact, Why::Asked);
             }
@@ -426,17 +426,16 @@ impl Bot {
         let Some(a) = self.pick(rest, agents, "Close the chat of which", replied)? else {
             return Ok(());
         };
-        let mut said = if self.state.spawned.contains_key(&a.pane_id) {
+        let closed = self.state.spawned.contains_key(&a.pane_id);
+        let said = if closed {
             self.mark_left(&a.pane_id);
             self.end_chat(&a.pane_id, Why::Asked)?;
             format!("Closed the chat of **{}**; it keeps running.", a.name)
         } else {
             format!("**{}** has no chat of its own.", a.name)
         };
-        if let Some(note) = note {
-            said = format!("{said}\n{note}");
-        }
-        self.say(&said, To::default())?;
+        let to = To::default();
+        self.say(&said, if closed { to.quiet() } else { to })?;
         Ok(())
     }
 }

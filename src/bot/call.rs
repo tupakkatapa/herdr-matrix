@@ -154,7 +154,7 @@ fn sentences(said: &str) -> Vec<String> {
 }
 
 fn calls_off() -> Error {
-    Error::Setting("calls are off".into())
+    Error::Setting("calls are off: set call.enable".into())
 }
 
 /// True for a failure that may pass: the homeserver cannot be reached or
@@ -370,10 +370,10 @@ impl Bot {
             .calls
             .as_ref()
             .and_then(|c| c.service.as_deref())
-            .ok_or_else(|| Error::Setting("no call service is set".into()))?;
+            .ok_or_else(|| Error::Setting("no call service is set: set call.serviceUrl".into()))?;
         if named != set.trim_end_matches('/') {
             return Err(Error::Refused(format!(
-                "its service {named} is not the one set"
+                "its service {named} is not call.serviceUrl"
             )));
         }
         Ok(named.to_owned())
@@ -450,6 +450,12 @@ impl Bot {
                 logged: BTreeSet::new(),
             },
         );
+        let said = match (self.deps.transcribe.is_some(), self.deps.speak.is_some()) {
+            (true, true) => "Joined the call: I hear you and say each answer.",
+            (true, false) => "Joined the call: I hear you; answers come as text only.",
+            (false, _) => "Joined the call, but I cannot hear you: set transcribe.model.",
+        };
+        self.notice(said, To::chat(chat).quiet());
         Ok(())
     }
 
@@ -818,6 +824,7 @@ impl Bot {
             if let Err(err) = written {
                 let at = place(joined.pane.as_deref(), &room);
                 self.log(&format!("error: {at} call say: {err}"));
+                self.speak_failed(&err, To::chat(chat));
                 break;
             }
             let say = json!({"say": file});

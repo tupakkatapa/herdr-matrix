@@ -163,7 +163,7 @@ pub fn settings(env: &dyn Fn(&str) -> Option<String>) -> Result<Settings> {
             "{name} {other} is not true or false"
         ))),
     };
-    let spawn_prefix = flag("HERDR_MATRIX_SPAWN_PREFIX")?;
+    let spawn_prefix = flag("HERDR_MATRIX_OWN_CHAT_PREFIX")?;
     let gpu = match env("HERDR_MATRIX_WHISPER_GPU").filter(|gpu| !gpu.is_empty()) {
         None => None,
         Some(gpu) => Some(gpu.parse().map_err(|_| {
@@ -195,7 +195,7 @@ pub fn settings(env: &dyn Fn(&str) -> Option<String>) -> Result<Settings> {
         files: need_files_dir(env)?,
         name: need("HERDR_MATRIX_NAME")?,
         avatar: env("HERDR_MATRIX_AVATAR").map(PathBuf::from),
-        spawn_avatar: env("HERDR_MATRIX_SPAWN_AVATAR").map(PathBuf::from),
+        spawn_avatar: env("HERDR_MATRIX_OWN_CHAT_AVATAR").map(PathBuf::from),
         spawn_prefix,
         whisper: env("HERDR_MATRIX_WHISPER_MODEL").map(|model| {
             (
@@ -271,7 +271,8 @@ pub fn from_env(env: &dyn Fn(&str) -> Option<String>) -> Result<Bot> {
         ));
     }
     if let Some(socket) = s.speak_socket {
-        deps.speak = Some(speaker(socket, deps.files.join("speech")));
+        deps.speak = Some(speaker(socket.clone(), deps.files.join("speech")));
+        deps.speak_ready = Box::new(move || voice::ready(&socket));
     }
     if let Some(helper) = s.call_helper {
         deps.calls = Some(Calls {
@@ -631,7 +632,7 @@ mod tests {
             &[
                 ("HERDR_MATRIX_WHISPER_MODEL", model.display().to_string()),
                 ("HERDR_MATRIX_WHISPER_LANGUAGE", "en".into()),
-                ("HERDR_MATRIX_SPAWN_AVATAR", "/pic.png".into()),
+                ("HERDR_MATRIX_OWN_CHAT_AVATAR", "/pic.png".into()),
             ],
         );
         let s = settings(&|k| env.get(k).cloned()).expect("settings");
@@ -844,11 +845,11 @@ mod tests {
             (Some("false"), Ok(false)),
             (
                 Some("maybe"),
-                Err("HERDR_MATRIX_SPAWN_PREFIX maybe is not true or false".to_owned()),
+                Err("HERDR_MATRIX_OWN_CHAT_PREFIX maybe is not true or false".to_owned()),
             ),
         ] {
             let extra: Vec<(&str, String)> = value
-                .map(|v| ("HERDR_MATRIX_SPAWN_PREFIX", v.to_owned()))
+                .map(|v| ("HERDR_MATRIX_OWN_CHAT_PREFIX", v.to_owned()))
                 .into_iter()
                 .collect();
             let env = env(dir.path(), &extra);
@@ -859,7 +860,10 @@ mod tests {
                 "{value:?}"
             );
         }
-        let env = env(dir.path(), &[("HERDR_MATRIX_SPAWN_PREFIX", "false".into())]);
+        let env = env(
+            dir.path(),
+            &[("HERDR_MATRIX_OWN_CHAT_PREFIX", "false".into())],
+        );
         let bot = from_env(&|k| env.get(k).cloned()).expect("bot");
         assert!(!bot.deps().spawn_prefix);
         assert_eq!(

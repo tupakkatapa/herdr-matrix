@@ -40,33 +40,12 @@ let
         agents = {
           kate = {
             cwd = "/w/a b";
-            name = "Kate";
-            prefix = false;
-            avatar = "/k.png";
-            prompts.wake = { text = "it's 100% $HOME \"q\""; onCalendar = "hourly"; };
-            prompts.mail = { text = "mail"; onCalendar = "*:0/15"; };
-          };
-          quiet.cwd = "/w/q";
-        };
-      };
-    };
-  };
-  # The agents of `agents` with `displayName` for the old `name`, and
-  # with both, where `displayName` wins
-  renamed = name: eval {
-    programs.herdr = {
-      enable = true;
-      matrix = matrix // {
-        package = echo;
-        agents = {
-          kate = {
-            cwd = "/w/a b";
             displayName = "Kate";
             prefix = false;
             avatar = "/k.png";
             prompts.wake = { text = "it's 100% $HOME \"q\""; onCalendar = "hourly"; };
             prompts.mail = { text = "mail"; onCalendar = "*:0/15"; };
-          } // lib.optionalAttrs (name != null) { inherit name; };
+          };
           quiet.cwd = "/w/q";
         };
       };
@@ -87,7 +66,7 @@ in
   # The unit: `"`, `\\` and `%` escaped for systemd, `sqlite3` on PATH,
   # other tools and the model service only with a model; the command
   # on the user's PATH;
-  # the token from either file; the old names of `ownChat` with a warning
+  # the token from either file
   module-config =
     let
       withSettings = settings: eval { programs.herdr = { enable = true; matrix = matrix // settings; }; };
@@ -98,26 +77,20 @@ in
         };
       };
       own = withSettings { ownChat = { avatar = "/o.png"; prefix = false; }; };
-      spawn = withSettings { spawnAvatar = "/o.png"; spawnPrefix = false; };
-      renamedTo = option: lib.any (lib.hasInfix "has been renamed to `programs.herdr.matrix.ownChat.${option}'") spawn.warnings;
     in
     pass "herdr-matrix-module-config" (
       lib.elem "\"HERDR_MATRIX_HOMESERVER=https://m.example.org/a%%b\\\"c\""
         (service bare).Service.Environment
-      && lib.elem "\"HERDR_MATRIX_SPAWN_PREFIX=true\"" (service bare).Service.Environment
+      && lib.elem "\"HERDR_MATRIX_OWN_CHAT_PREFIX=true\"" (service bare).Service.Environment
       && lib.elem "\"HERDR_MATRIX_WORKSPACE=/home/u/Workspace\"" (service bare).Service.Environment
       && (service bare).Service.EnvironmentFile == "/run/env"
       && !((service bare).Service ? LoadCredential)
       && (service tokened).Service.LoadCredential == "token:/run/tok%%en"
       && !((service tokened).Service ? EnvironmentFile)
       && lib.elem "\"HERDR_MATRIX_WORKSPACE=/w/%%x\"" (service tokened).Service.Environment
-      && lib.elem "\"HERDR_MATRIX_SPAWN_AVATAR=/o.png\"" (service own).Service.Environment
-      && lib.elem "\"HERDR_MATRIX_SPAWN_PREFIX=false\"" (service own).Service.Environment
+      && lib.elem "\"HERDR_MATRIX_OWN_CHAT_AVATAR=/o.png\"" (service own).Service.Environment
+      && lib.elem "\"HERDR_MATRIX_OWN_CHAT_PREFIX=false\"" (service own).Service.Environment
       && own.warnings == [ ]
-      && service spawn == service own
-      && lib.length spawn.warnings == 2
-      && renamedTo "avatar"
-      && renamedTo "prefix"
       && (service bare).Unit.Wants == [ ]
       && !(bare.systemd.user.services ? herdr-matrix-models)
       && !(lib.hasInfix "whisper" (path bare))
@@ -205,37 +178,40 @@ in
       touch $out
     '';
   # Calls: off, the unit is the same whatever else `call` sets; on, the
-  # helper and the service are in its environment
+  # helper and the service are in its environment. A call needs the
+  # service and whisper; without a voice, a warning
   module-call =
     let
-      withCall = call: eval { programs.herdr = { enable = true; matrix = matrix // { inherit call; }; }; };
+      model = { url = "https://e.org/ggml.bin"; hash = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="; };
+      withCall = settings: eval { programs.herdr = { enable = true; matrix = matrix // { transcribe.model = model; } // settings; }; };
       helper = pkgs.writeShellScriptBin "herdr-matrix-call" "";
       url = "https://rtc.example.org/livekit/jwt";
-      on = withCall { enable = true; package = helper; serviceUrl = url; };
-      unset = withCall { enable = true; package = helper; };
+      call = { enable = true; package = helper; serviceUrl = url; };
+      on = withCall { inherit call; };
       plain = "http://rtc.example.org";
+      off = eval { programs.herdr = { enable = true; matrix = matrix // { call = { package = helper; serviceUrl = url; }; }; }; };
+      speakless = "programs.herdr.matrix.speak.enable = false: the bot cannot say the answers in a call; they come as text only. Set programs.herdr.matrix.speak.enable = true.";
     in
     pass "herdr-matrix-module-call" (
-      service (withCall { package = helper; serviceUrl = url; }) == service bare
+      service off == service bare
+      && off.warnings == [ ]
       && lib.elem "\"HERDR_MATRIX_CALL_HELPER=${helper}/bin/herdr-matrix-call\"" (service on).Service.Environment
       && lib.elem "\"HERDR_MATRIX_CALL_SERVICE=${url}\"" (service on).Service.Environment
       && ok on
-      && lib.elem "\"HERDR_MATRIX_CALL_HELPER=${helper}/bin/herdr-matrix-call\"" (service unset).Service.Environment
-      && !(lib.any (lib.hasPrefix "\"HERDR_MATRIX_CALL_SERVICE=") (service unset).Service.Environment)
-      && lib.elem "\"HERDR_MATRIX_CALL_HELPER=${lib.getExe self'.packages.herdr-matrix-call}\"" (service (withCall { enable = true; })).Service.Environment
-      && fails "programs.herdr.matrix.call.package = null: a call needs the helper that carries its audio. Set programs.herdr.matrix.call.package, or set programs.herdr.matrix.call.enable = false."
-        (withCall { enable = true; package = null; })
+      && on.warnings == [ speakless ]
+      && (withCall { inherit call; speak.enable = true; }).warnings == [ ]
+      && lib.elem "\"HERDR_MATRIX_CALL_HELPER=${lib.getExe self'.packages.herdr-matrix-call}\"" (service (withCall { call = { enable = true; serviceUrl = url; }; })).Service.Environment
+      && fails "programs.herdr.matrix.call.serviceUrl = null: the bot joins a call only through the authorization service of its media server. Set programs.herdr.matrix.call.serviceUrl, or set programs.herdr.matrix.call.enable = false."
+        (withCall { call = { enable = true; package = helper; }; })
+      && fails "programs.herdr.matrix.transcribe.model = null: the bot hears what you say in a call with whisper. Set programs.herdr.matrix.transcribe.model, or set programs.herdr.matrix.call.enable = false."
+        (eval { programs.herdr = { enable = true; matrix = matrix // { inherit call; }; }; })
       && fails "programs.herdr.matrix.call.serviceUrl = ${builtins.toJSON plain}: the bot sends an OpenID token to it, so the URL must be https://, or http:// to localhost, 127.0.0.1 or [::1]. Use the https:// URL of the service."
-        (withCall { enable = true; package = helper; serviceUrl = plain; })
+        (withCall { call = call // { serviceUrl = plain; }; })
     );
   # Per-agent settings: none, no file and no prompt units; else the
-  # file, and a service and timer per prompt that pass its text whole.
-  # The old `name` gives the file of `displayName`, with a warning.
+  # file, and a service and timer per prompt that pass its text whole
   module-agents =
     let
-      named = renamed null;
-      both = renamed "Old";
-      warned = value: [ "programs.herdr.matrix.agents.kate.name = \"${value}\": the option is named displayName. Set programs.herdr.matrix.agents.kate.displayName." ];
       started = eval {
         programs.herdr = {
           enable = true;
@@ -249,11 +225,7 @@ in
       wake = pkgs.writeText "wake" "prompt\n--cwd\n/w/a b\nit's 100% $HOME \"q\"\n";
     in
     assert agentsFile bare == null
-      && agentsFile named == agentsFile agents
-      && agentsFile both == agentsFile agents
-      && named.warnings == [ ]
-      && agents.warnings == warned "Kate"
-      && both.warnings == warned "Old"
+      && agents.warnings == [ ]
       && lib.attrNames bare.systemd.user.services == [ "herdr-matrix" ]
       && bare.systemd.user.timers == { }
       && lib.attrNames units == [ "herdr-matrix" ] ++ names

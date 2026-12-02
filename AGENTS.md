@@ -47,7 +47,7 @@ Do not run `cargo update` in `call/`. `livekit` and `webrtc-sys` are pinned to t
 
 ## Errors
 
-- The library uses `crate::Error` from `src/error.rs`, a `thiserror` enum by where it fails. `Setting` is a missing or wrong setting, `Refused` a request that cannot be done, `Malformed` data the bot cannot read (a bug). The chat shows `Failed to <verb>: <error>`. `app::serve` logs a failed tick and backs off; it never stops the bot.
+- The library uses `crate::Error` from `src/error.rs`, a `thiserror` enum by where it fails. `Setting` is a missing or wrong setting, `Refused` a request that cannot be done, `Malformed` data the bot cannot read (a bug). The chat shows `Could not <verb>: <error>`. `app::serve` logs a failed tick and backs off; it never stops the bot.
 - The gate uses the same type. `gate::serve` sends each error to the caller as `{"error": "..."}`, and fails only when it cannot write.
 - `src/main.rs` and the call helper use `anyhow`. The binary prints `herdr-matrix: <error>` and exits 1; a usage error exits 2.
 

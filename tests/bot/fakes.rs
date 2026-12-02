@@ -798,6 +798,7 @@ impl T {
                     Ok(transcript.borrow().clone())
                 })),
                 speak: None,
+                speak_ready: Box::new(|| true),
                 log: Box::new(move |line| lines.borrow_mut().push(line.to_owned())),
                 files: self.dir.path().join("files"),
                 workspace: self.dir.path().join("ws"),

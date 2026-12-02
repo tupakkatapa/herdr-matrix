@@ -31,7 +31,10 @@ fn voice_command() {
     let mut t = T::new();
     t.set("wA:p1", "idle");
     t.speak("!agents");
-    assert_eq!(t.last_msg(), "Agents (away is off):\n\n> 1. repo-wA  idle");
+    assert_eq!(
+        t.last_msg(),
+        "Agents:\n\n> 1. repo-wA  idle\n\nAway off · transcript off"
+    );
     assert!(t.herdr.did("prompt").is_empty());
 }
 
@@ -40,7 +43,10 @@ fn spoken_command() {
     let mut t = T::new();
     t.set("wA:p1", "idle");
     t.speak("Agents.");
-    assert_eq!(t.last_msg(), "Agents (away is off):\n\n> 1. repo-wA  idle");
+    assert_eq!(
+        t.last_msg(),
+        "Agents:\n\n> 1. repo-wA  idle\n\nAway off · transcript off"
+    );
     t.speak("Attach repo-wA.");
     assert_eq!(t.bot.state().attached.as_deref(), Some("wA:p1"));
     t.speak("Screen 5.");
@@ -195,7 +201,7 @@ fn voice_message_without_words_is_refused() {
         t.speak(heard);
         assert_eq!(
             t.new_msgs(),
-            ["Could not understand the voice message."],
+            ["Could not understand the voice message. Say it again, or write it."],
             "{heard}"
         );
         assert!(t.herdr.did("prompt").is_empty(), "{heard}");
@@ -212,7 +218,7 @@ fn failed_transcription_is_said() {
     t.speak("anything");
     assert_eq!(
         t.new_msgs(),
-        ["Failed to hear the voice message: ffmpeg: invalid data"]
+        ["Could not hear the voice message: ffmpeg: invalid data"]
     );
     assert!(t.herdr.did("prompt").is_empty());
     assert_eq!(std::fs::read_dir(t.files()).expect("list").count(), 0);
@@ -435,7 +441,14 @@ fn failed_speech_leaves_the_text() {
     t.speak("run the tests");
     t.clear_log();
     answers(&mut t, &[("u2", "All pass.")]);
-    assert_eq!(t.last_msg(), "All pass.");
+    let n = t.new_msgs().len();
+    assert_eq!(
+        t.new_msgs()[n - 2..],
+        [
+            "All pass.",
+            "Could not speak the answer: the voice server answered 500: no voice"
+        ]
+    );
     assert!(voices(&t, None).is_empty());
     assert!(t.bot.state().pending.is_empty());
     assert!(
@@ -457,7 +470,8 @@ fn failed_upload_of_speech_leaves_the_text() {
     t.matrix.0.borrow_mut().refuse.push("/upload".into());
     t.clear_log();
     answers(&mut t, &[("u2", "All pass.")]);
-    assert_eq!(t.last_msg(), "All pass.");
+    let n = t.new_msgs().len();
+    assert_eq!(t.new_msgs()[n - 2], "All pass.");
     assert!(voices(&t, None).is_empty());
     assert!(t.bot.state().pending.is_empty());
     let logged = t.log_lines();
@@ -518,6 +532,69 @@ fn spoken_answer_of_an_own_chat_goes_there() {
 const SPEAK_HELP: &str = "!speak on speaks the answer to each message, !speak voice only to a voice message, !speak off none.";
 
 #[test]
+fn long_answer_that_went_out_quietly_is_spoken() {
+    let mut t = T::new();
+    let said = speaker(&mut t);
+    t.tell("!speak on");
+    t.prompted("Hello");
+    t.set("wA:p1", "working");
+    let long = "All tests pass. ".repeat(40);
+    t.said("wA:p1", &[("u2", &long)], None);
+    t.poll();
+    t.advance(21.0);
+    t.poll();
+    t.set("wA:p1", "idle");
+    t.poll();
+    t.poll();
+    assert_eq!(
+        t.new_msgs()[t.new_msgs().len() - 2],
+        "repo-wA is done; its answer is above."
+    );
+    assert_eq!(said.borrow().len(), 1);
+    assert_eq!(voices(&t, None).len(), 1);
+}
+
+#[test]
+fn first_failure_to_speak_is_said_once() {
+    let mut t = T::new();
+    t.bot.deps_mut().speak = Some(Box::new(|_, _| {
+        Err(Error::Refused(
+            "the voice is not ready; it may still start or download".into(),
+        ))
+    }));
+    ready(&mut t);
+    t.tell("!speak on");
+    t.tell("run the tests");
+    answers(&mut t, &[("u2", "All pass.")]);
+    t.tell("again");
+    answers(&mut t, &[("u2", "All pass."), ("u3", "Still pass.")]);
+    let said = "Could not speak the answer: the voice is not ready; it may still start or download";
+    assert_eq!(t.new_msgs().iter().filter(|m| *m == said).count(), 1);
+    assert_eq!(t.last_msg(), "Still pass.");
+    let notice = contents(&t)
+        .into_iter()
+        .find(|m| m["body"] == said)
+        .expect("a notice");
+    assert_eq!(notice["msgtype"], "m.notice");
+}
+
+#[test]
+fn speak_on_says_when_the_voice_is_not_ready() {
+    let mut t = T::new();
+    speaker(&mut t);
+    t.bot.deps_mut().speak_ready = Box::new(|| false);
+    t.tell("!speak on");
+    assert_eq!(
+        t.last_msg(),
+        "Spoken answers are on: in every chat, the answer to each message you send is spoken too.\n\
+         The voice is not ready yet; it may still start or download."
+    );
+    t.bot.deps_mut().speak_ready = Box::new(|| true);
+    t.tell("!speak voice");
+    assert!(!t.last_msg().contains("not ready"));
+}
+
+#[test]
 fn speak_on_speaks_a_typed_prompt() {
     let mut t = T::new();
     let said = speaker(&mut t);
@@ -525,7 +602,7 @@ fn speak_on_speaks_a_typed_prompt() {
     t.tell("!speak on");
     assert_eq!(
         t.last_msg(),
-        "Spoken answers are on: the answer to each message you send is spoken too."
+        "Spoken answers are on: in every chat, the answer to each message you send is spoken too."
     );
     assert_eq!(
         t.matrix
@@ -547,7 +624,10 @@ fn speak_off_leaves_a_voice_prompt_unspoken() {
     let said = speaker(&mut t);
     ready(&mut t);
     t.tell("! Speak off");
-    assert_eq!(t.last_msg(), "Spoken answers are off: no answer is spoken.");
+    assert_eq!(
+        t.last_msg(),
+        "Spoken answers are off: in every chat, no answer is spoken."
+    );
     t.speak("run the tests");
     answers(&mut t, &[("u2", "All pass.")]);
     assert_eq!(t.last_msg(), "All pass.");
@@ -564,7 +644,7 @@ fn speak_voice_speaks_only_the_answer_to_a_voice_message() {
     t.tell("!Speak voice");
     assert_eq!(
         t.last_msg(),
-        "Spoken answers are on for voice messages: the answer to a voice message is spoken too."
+        "Spoken answers are on for voice messages: in every chat, the answer to a voice message is spoken too."
     );
     assert_eq!(t.bot.state().speaking, Speaking::Voice);
     t.tell("run the tests");
@@ -662,8 +742,16 @@ fn prompt_from_the_machine_is_not_spoken_while_speak_is_on() {
 #[test]
 fn help_lists_speak_in_both_chats() {
     let mut t = T::new();
+    speaker(&mut t);
     ready(&mut t);
+    t.tell("!speak voice");
     t.tell("!help");
+    assert!(
+        t.last_msg()
+            .contains("\n\nAway off · speak voice · transcript off\n\n"),
+        "{}",
+        t.last_msg()
+    );
     assert!(
         t.last_msg().contains("\n!speak [on|off|voice] - "),
         "{}",
@@ -689,7 +777,7 @@ fn transcript_on_shows_the_text_as_a_reply() {
     t.tell("!transcript on");
     assert_eq!(
         t.last_msg(),
-        "Transcripts are on: the text of each voice message shows as a reply to it."
+        "Transcripts are on: in every chat, the text of each voice message shows as a reply to it."
     );
     assert_eq!(
         t.matrix
@@ -767,7 +855,7 @@ fn transcript_off_still_shows_a_key_or_a_command() {
     t.tell("!transcript off");
     assert_eq!(
         t.last_msg(),
-        "Transcripts are off: the text of a voice message shows only when it became a key or a command."
+        "Transcripts are off: in every chat, the text of a voice message shows only when it became a key or a command."
     );
     t.speak("run the tests");
     assert!(transcripts(&t).is_empty());

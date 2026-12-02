@@ -10,7 +10,7 @@ use super::{
     not_running, same_dir,
 };
 use crate::Result;
-use crate::commands::{Cmd, HELP, Place, command, contact, helps, suggest};
+use crate::commands::{Cmd, Place, Setup, command, contact, help, helps, removed, suggest};
 use crate::files;
 use crate::herdr::{self, Agent, Status, Turn};
 use crate::matrix::Inbound;
@@ -40,9 +40,10 @@ impl Bot {
             Place::Main
         };
         let Some(entry) = command(&word[1..]) else {
-            let said = match suggest(&word[1..], place) {
-                Some(near) => format!("Unknown command {word}. Did you mean !{near}?"),
-                None => format!("Unknown command {word}. !help lists the commands."),
+            let said = match (removed(&word[1..]), suggest(&word[1..], place)) {
+                (Some(use_instead), _) => format!("{word} is not a command: {use_instead}"),
+                (None, Some(near)) => format!("Unknown command {word}. Did you mean !{near}?"),
+                (None, None) => format!("Unknown command {word}. !help lists the commands."),
             };
             self.say(&said, to)?;
             return Ok(());
@@ -71,39 +72,33 @@ impl Bot {
         let agent = || a.expect("an acting command has its agent");
         let replied = self.replied(ev);
         let replied = replied.as_deref();
-        let kill =
-            (word == "!kill").then_some("!kill closes the chat; to quit the agent, use !exit.");
         match entry.cmd {
             Cmd::Agents => {
-                let head = if self.away() {
-                    "Agents (away is on):"
-                } else {
-                    "Agents (away is off):"
-                };
-                self.ask_which(head, agents)?;
+                let listing = self.listing(agents);
+                self.numbered = agents.iter().map(|a| a.pane_id.clone()).collect();
+                let modes = self.modes();
+                self.say("Agents:", to.screen(&listing).after(Some(&modes)))?;
             }
             Cmd::Attach => self.attach(rest, agents, replied)?,
             Cmd::New => self.new_agent(rest, agents)?,
             Cmd::Chat => self.open_chat(rest, agents, replied)?,
-            Cmd::Leave => self.leave(rest, agents, chat, contact, replied, kill)?,
+            Cmd::Leave => self.leave(rest, agents, chat, contact, replied)?,
             Cmd::Last => self.last(agent(), to)?,
             Cmd::Screen => self.screen(agent(), rest, to)?,
             Cmd::Stop => self.stop(agent(), to)?,
             Cmd::Exit => self.exit(agent(), rest, chat, contact)?,
-            Cmd::Away => {
-                self.set_away(
-                    Away::On,
-                    "Away is on: every agent that stops or asks posts here. !here turns it off.",
-                    to,
-                )?;
-            }
-            Cmd::Here => {
-                self.set_away(
-                    Away::Off,
-                    "Away is off: only answers to what you send from here come here.",
-                    to,
-                )?;
-            }
+            Cmd::Away => match rest.to_lowercase().as_str() {
+                "" | "on" => self.set_away(Away::On, to)?,
+                "off" => self.set_away(Away::Off, to)?,
+                _ => {
+                    let now = if self.away() { "on" } else { "off" };
+                    let said = format!(
+                        "Away is {now}. !away turns it on, !here or !away off turns it off."
+                    );
+                    self.say(&said, to.quiet())?;
+                }
+            },
+            Cmd::Here => self.set_away(Away::Off, to)?,
             Cmd::Speak => self.set_speaking(rest, to)?,
             Cmd::Transcript => self.set_transcript(rest, to)?,
             Cmd::Help => self.help(place, mine, to)?,
@@ -112,12 +107,46 @@ impl Bot {
     }
 
     /// Turns away on or off; the main chat's name shows it.
-    fn set_away(&mut self, away: Away, said: &str, to: To) -> Result<()> {
+    fn set_away(&mut self, away: Away, to: To) -> Result<()> {
         self.state.away = away;
         self.save()?;
         self.nick();
-        self.say(said, to)?;
+        let said = match away {
+            Away::On => {
+                "Away is on: every agent that stops or asks posts here. !here turns it off."
+            }
+            Away::Off => "Away is off: only answers to what you send from here come here.",
+        };
+        self.say(said, to.quiet())?;
         Ok(())
+    }
+
+    /// What is set up of what some commands need.
+    pub(super) fn setup(&self) -> Setup {
+        Setup {
+            transcribe: self.deps.transcribe.is_some(),
+            speak: self.deps.speak.is_some(),
+            calls: self.deps.calls.is_some(),
+        }
+    }
+
+    /// The modes, as one line: away, and spoken answers and transcripts
+    /// where they are set up.
+    fn modes(&self) -> String {
+        let on = |on: bool| if on { "on" } else { "off" };
+        let mut modes = vec![format!("Away {}", on(self.away()))];
+        if self.deps.speak.is_some() {
+            let speaking = match self.state.speaking {
+                Speaking::On => "on",
+                Speaking::Off => "off",
+                Speaking::Voice => "voice",
+            };
+            modes.push(format!("speak {speaking}"));
+        }
+        if self.deps.transcribe.is_some() {
+            modes.push(format!("transcript {}", on(self.state.transcript)));
+        }
+        modes.join(" · ")
     }
 
     /// Sets which answers are spoken; anything but `on`, `off` or `voice`
@@ -130,15 +159,15 @@ impl Bot {
         let (speaking, said) = match rest.to_lowercase().as_str() {
             "on" => (
                 Speaking::On,
-                "Spoken answers are on: the answer to each message you send is spoken too.",
+                "Spoken answers are on: in every chat, the answer to each message you send is spoken too.",
             ),
             "off" => (
                 Speaking::Off,
-                "Spoken answers are off: no answer is spoken.",
+                "Spoken answers are off: in every chat, no answer is spoken.",
             ),
             "voice" => (
                 Speaking::Voice,
-                "Spoken answers are on for voice messages: the answer to a voice message is spoken too.",
+                "Spoken answers are on for voice messages: in every chat, the answer to a voice message is spoken too.",
             ),
             _ => {
                 let now = match self.state.speaking {
@@ -156,7 +185,11 @@ impl Bot {
         };
         self.state.speaking = speaking;
         self.save()?;
-        self.say(said, to.quiet())?;
+        let mut said = said.to_owned();
+        if speaking != Speaking::Off && !(self.deps.speak_ready)() {
+            said.push_str("\nThe voice is not ready yet; it may still start or download.");
+        }
+        self.say(&said, to.quiet())?;
         Ok(())
     }
 
@@ -170,11 +203,11 @@ impl Bot {
         let (transcript, said) = match rest.to_lowercase().as_str() {
             "on" => (
                 true,
-                "Transcripts are on: the text of each voice message shows as a reply to it.",
+                "Transcripts are on: in every chat, the text of each voice message shows as a reply to it.",
             ),
             "off" => (
                 false,
-                "Transcripts are off: the text of a voice message shows only when it became a key or a command.",
+                "Transcripts are off: in every chat, the text of a voice message shows only when it became a key or a command.",
             ),
             _ => {
                 let now = if self.state.transcript { "on" } else { "off" };
@@ -240,21 +273,22 @@ impl Bot {
             self.save()?;
         }
         self.done(&a.pane_id)?;
-        let said = match sent {
-            Ok(()) => format!("Interrupted **{}**.", a.name),
-            Err(crate::Error::Herdr(out)) => herdr_failed("stop", &a.name, &out),
+        match sent {
+            Ok(()) => self.say(&format!("Interrupted **{}**.", a.name), to.quiet())?,
+            Err(crate::Error::Herdr(out)) => self.say(&herdr_failed("stop", &a.name, &out), to)?,
             Err(err) => return Err(err),
         };
-        self.say(&said, to)?;
         Ok(())
     }
 
     fn help(&mut self, place: Place, a: Option<&Agent>, to: To) -> Result<()> {
+        let setup = self.setup();
         let text = match place {
-            Place::Own => contact(a.map_or("", |a| a.name.as_str())),
-            Place::Main => HELP.to_owned(),
+            Place::Own => contact(a.map_or("", |a| a.name.as_str()), setup),
+            Place::Main => help(setup),
         };
-        self.say(&format!("{}\n\n{text}", helps(place)), to)?;
+        let said = format!("{}\n\n{}\n\n{text}", helps(place, setup), self.modes());
+        self.say(&said, to)?;
         Ok(())
     }
 
@@ -278,10 +312,12 @@ impl Bot {
             known => format!("attached; it is {known}."),
         };
         let owner = self.deps.owner.clone();
-        let mut how = Post::new(&[], None).text(said.as_deref()).no_screen();
-        if asks.is_some() {
-            how = how.mention(&owner);
-        }
+        let how = Post::new(&[], None).text(said.as_deref()).no_screen();
+        let how = if asks.is_some() {
+            how.mention(&owner)
+        } else {
+            how.quiet()
+        };
         let events = self.post(a, &note, how)?;
         if let Some(q) = asks {
             self.show_choice(&a.pane_id, events, &Shown::Question(q.clone()), None)?;
@@ -309,7 +345,7 @@ impl Bot {
         if !confirmed {
             self.exit_asked = Some((pane.to_owned(), now));
             let said = format!("Send !exit now to quit **{}** and close its pane.", a.name);
-            self.say(&said, to)?;
+            self.say(&said, to.quiet())?;
             return Ok(());
         }
         match herdr::close_pane(self.deps.herdr.as_mut(), pane) {
@@ -326,21 +362,69 @@ impl Bot {
             self.nick();
         }
         self.save()?;
-        self.say(&format!("Closed **{}**.", a.name), To::chat(chat))?;
+        self.say(&format!("Closed **{}**.", a.name), To::chat(chat).quiet())?;
         if let Some(contact) = contact {
             self.end_chat(contact, Why::Asked)?;
         }
         Ok(())
     }
 
+    /// Asks in which of the folders `shown` to start an agent, under
+    /// `head`: numbered, by their path under the workspace.
+    fn list_folders(&mut self, head: &str, shown: Vec<String>) -> Result<()> {
+        let workspace = &self.deps.workspace;
+        let mut listed: Vec<String> = shown
+            .iter()
+            .take(FOLDERS_SHOWN)
+            .enumerate()
+            .map(|(i, dir)| {
+                let name = Path::new(dir)
+                    .strip_prefix(workspace)
+                    .map_or_else(|_| dir.clone(), |name| name.to_string_lossy().into_owned());
+                format!("{}. {name}", i + 1)
+            })
+            .collect();
+        if shown.len() > FOLDERS_SHOWN {
+            let more = shown.len() - FOLDERS_SHOWN;
+            listed.push(format!("…and {more} more; write more of the name."));
+        }
+        let listed = if listed.is_empty() {
+            "(none)".to_owned()
+        } else {
+            listed.join("\n")
+        };
+        self.folders = shown.into_iter().take(FOLDERS_SHOWN).collect();
+        self.say(head, To::default().screen(&listed))?;
+        Ok(())
+    }
+
     fn new_agent(&mut self, query: &str, agents: &[Agent]) -> Result<()> {
         let query = Some(query).filter(|q| !q.is_empty());
-        let dirs = files::folders(&self.deps.workspace, query);
+        let mut dirs = files::folders(&self.deps.workspace, query);
+        // A number picks from the last list, unless a folder has it as its name
+        let number = query
+            .filter(|q| q.bytes().all(|b| b.is_ascii_digit()))
+            .filter(|q| !dirs.iter().any(|d| d.rsplit('/').next() == Some(q)));
+        if let Some(q) = number {
+            dirs = q
+                .parse::<usize>()
+                .ok()
+                .and_then(|n| self.folders.get(n.wrapping_sub(1)))
+                .cloned()
+                .into_iter()
+                .collect();
+        }
         let (head, shown) = match (query, dirs.len()) {
             (Some(_), 1) => (None, Vec::new()),
             (None, _) => (
                 Some("Start an agent in which folder?".to_owned()),
                 dirs.clone(),
+            ),
+            (Some(q), 0) if number.is_some() => (
+                Some(format!(
+                    "No folder {q} in the last list. Start an agent in which one?"
+                )),
+                files::folders(&self.deps.workspace, None),
             ),
             (Some(q), 0) => (
                 Some(format!(
@@ -357,18 +441,7 @@ impl Bot {
             ),
         };
         if let Some(head) = head {
-            let mut listed: Vec<String> = shown.iter().take(FOLDERS_SHOWN).cloned().collect();
-            if shown.len() > FOLDERS_SHOWN {
-                let more = shown.len() - FOLDERS_SHOWN;
-                listed.push(format!("…and {more} more; write more of the name."));
-            }
-            let listed = if listed.is_empty() {
-                "(none)".to_owned()
-            } else {
-                listed.join("\n")
-            };
-            self.say(&head, To::default().screen(&listed))?;
-            return Ok(());
+            return self.list_folders(&head, shown);
         }
         let path = &dirs[0];
         if let Some(running) = agents
@@ -379,7 +452,7 @@ impl Bot {
             self.post(
                 running,
                 "runs there already; attached.",
-                Post::new(&[], None).no_screen(),
+                Post::new(&[], None).no_screen().quiet(),
             )?;
             return self.send_kept(running, agents);
         }
@@ -420,7 +493,7 @@ impl Bot {
             "Started {kind} as **{label}** in {}; this chat is attached to it.",
             tilde(path, &home)
         );
-        self.say(&said, To::default())?;
+        self.say(&said, To::default().quiet())?;
         Ok(())
     }
 

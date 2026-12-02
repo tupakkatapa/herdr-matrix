@@ -44,7 +44,7 @@ What works per kind. `Untested` means that no test and no real run showed it yet
 - An agent with settings in `agents.<id>` gets a chat of its own when the bot starts it. `!chat <name>` gives any other agent a chat of its own, fixed to that agent. See [Own chats](docs/REFERENCE.md#own-chats).
 - A reply to a message of an agent goes to that agent, without switching.
 - `!away` and `!here` switch the notices of all agents; see [Away](docs/REFERENCE.md#away).
-- A question of the agent comes as a numbered list. Tap a number, or write your answer. A permission prompt or another choice on the screen comes as a numbered list too, with the lines above it (the command and its description). See [Choices](docs/REFERENCE.md#choices).
+- A question of the agent comes as a numbered list. Tap a number, or write your answer. A permission prompt or another choice on the screen comes as a numbered list too, after the lines above it (the command and its description). Tap a number, or write `y`, `n` or `esc`. See [Choices](docs/REFERENCE.md#choices).
 
 ## Getting Started
 
@@ -144,7 +144,7 @@ What works per kind. `Untested` means that no test and no real run showed it yet
 | `!screen [n]` | Its screen, n <= 200 lines |
 | `!stop` | Interrupt what it is doing |
 | `!exit` | Quit the agent and close its pane (asks first) |
-| `!away` | Every agent posts here when it stops or asks |
+| `!away [on\|off]` | Every agent posts here when it stops or asks |
 | `!here` | Only answers to your messages come here |
 | `!speak [on\|off\|voice]` | Speak each answer, none, or the answer to a voice message |
 | `!transcript [on\|off]` | Show the text of each voice message, or only of keys and commands |
@@ -155,9 +155,10 @@ What works per kind. `Untested` means that no test and no real run showed it yet
 - `!attach`, `!chat` and `!leave` take a name (part of it is enough), a number from the last list the bot showed, or the message you reply to. With none of these, the bot lists the agents.
 - A number that is not in the last list, as in `!attach 2`, answers `No agent 2 in the last list.` and shows the list.
 - `!agents` numbers the agents, marks the attached one with `>` and an agent with its own chat with `(own chat)`.
+- `!agents` and `!help` show the modes in one line, such as `Away off · speak voice · transcript off`.
 - `!screen` shows 20 lines unless you give `n`. `!stop` works while the agent works.
-- `!speak` works once [`speak.enable`](docs/REFERENCE.md#spoken-answers) is set. `!speak` alone says which answers are spoken.
-- `!transcript` works once [`transcribe.model`](docs/REFERENCE.md#voice-model) is set. `!transcript` alone says whether the text shows.
+- `!speak` works, and `!help` lists it, once [`speak.enable`](docs/REFERENCE.md#spoken-answers) is set. `!speak` alone says which answers are spoken.
+- `!transcript` works, and `!help` lists it, once [`transcribe.model`](docs/REFERENCE.md#voice-model) is set. `!transcript` alone says whether the text shows.
 - Small slips are understood: `!stop.`, `! stop` and `!Stop` all work. For an unknown command, the bot names the nearest one.
 - Other names of the commands work too; see [Also understood](docs/REFERENCE.md#also-understood).
 

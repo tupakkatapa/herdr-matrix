@@ -26,9 +26,10 @@ The detailed rules of the bot. [README.md](../README.md) explains the model and 
 - A slash command that gives no answer in the transcript shows the agent's screen, under the line `Keys work on this screen: write esc or enter.` While that screen is up, a message that is one key with a name goes to the agent as that key: `esc`, `enter`, `tab`, `space`, `up`, `down`, `left`, `right`, or a word for one (`escape`, `cancel`), also spoken. When the screen has numbered options, the bot shows them as a [choice](#choices): a tap or a number picks one, and `y` and `n` go as keys too. Without numbered options, a number, `y` and `n` go as prompts. After a key, the bot shows the screen again. Any other message goes to the agent as a prompt and ends the screen; so does `!stop`, which sends `esc`. The screen also ends when the agent works or waits on a choice.
 - A read receipt on your message means that the agent has it. While the agent works, the chat shows it typing.
 - A message of the agent that is one code block and nothing else has the code alone as its plain text. So "copy" in a client that copies the plain text, as Element X does, gives the code without the fence lines.
-- Progress comes as quiet notices. The last message of a turn comes as a normal message, which notifies. When that message already went out as progress, the bot sends it again to notify; when it is longer than 500 characters, the bot says `<name> is done; its answer is above.`
+- Progress comes as quiet notices. The last message of a turn comes as a normal message, which notifies. When that message already went out as progress, the bot sends it again to notify; when it is longer than 500 characters, the bot says `<name> is done; its answer is above.` A spoken answer is spoken in both cases.
 - When you write while a turn is under way, what that turn says until the agent reads your message is progress. The answer to your message comes after it.
 - A turn without text ends with `Done.`. A turn that came from `herdr-matrix prompt` posts nothing instead.
+- The answer to a command you sent is a quiet notice: `Away is on: …`, `Interrupted <name>.`, `Closed <name>.`, `Started …`, `<name> attached; …` without a choice, and the like. It does not notify; you are in the chat.
 - A turn whose last message is `NOOP` posts nothing; `!last` still shows it.
 - With no agent attached, the bot keeps what you send for 2 minutes after the last item. Files and texts go together as one bundle.
   - The bot posts the list of agents once. It answers later items quietly: `Kept with the rest; !attach an agent and I send it.`
@@ -119,11 +120,11 @@ xdg.configFile."opencode/AGENTS.md".source = config.programs.herdr.matrix.guide;
   - The text became a key or a command: `🗣️ <text> → <key or command>`.
   - You said it in a call (see [Hearing](#hearing)).
 - The text of the notice is in italics. An unsure word `[word?]` is upright and bold. A key or a command is code. Marks such as `*` in what you said stay as they are.
-- When the bot cannot hear the voice message, it says so, also after `!transcript off`. A voice message without words, such as `(wind blowing)` or `[MUSIC]` alone, gets `Could not understand the voice message.` and goes to no agent.
+- When the bot cannot hear the voice message, it says so, also after `!transcript off`. A voice message without words, such as `(wind blowing)` or `[MUSIC]` alone, gets `Could not understand the voice message. Say it again, or write it.` and goes to no agent.
 - A pause of 1 s or more shows as `…` in the text. Silence at the start and at the end is cut. A recording shows its 8 longest pauses; the shorter ones show no mark. A word said twice, before and after a pause, stays twice.
 - A word that whisper is unsure of shows as `[word?]`, with the punctuation around it outside: `restart herdr on [Vladow?].` A word is unsure when whisper gives one of its parts a probability below 0.4. The agent's guide tells it to check such a word against the context. Set `transcribe.markUnsure = false` to turn the marks off.
-- One word that is a key or a word for a key (see [Choices](#choices)) becomes that key.
-- A command word becomes the command when the rest is what the command takes: nothing for `agents`, `last`, `stop`, `away`, `here` and `help`; one word, or nothing, for `attach` and `new`; a number, or nothing, for `screen`. The other names ([Also understood](#also-understood)) work too, except `auto`.
+- One word that is a key or a word for a key (see [Choices](#choices)) becomes that key, also after "number" or "option": "Number two" is `2`.
+- A command word becomes the command when the rest is what the command takes: nothing for `agents`, `last`, `stop`, `here` and `help`; `on`, `off` or nothing for `away`; one word, or nothing, for `attach` and `new`; a number, or nothing, for `screen`. The other names ([Also understood](#also-understood)) work too.
 - `!chat`, `!leave` and `!exit` cannot be spoken. "Exit now" goes to the agent as heard.
 - Anything longer goes to the agent as heard: "Stop, wait" and "new tests, please" are prompts.
 
@@ -190,13 +191,13 @@ programs.herdr.matrix.speak.enable = true;
 - The server runs on the first Vulkan GPU. When it cannot start there, for example without a GPU, it starts on the CPU and logs `the Vulkan backend failed; the CPU speaks`. `speak.threads`, 8 by default, sets its CPU threads.
 - `speak.package` sets the audio.cpp build.
 - By default, no answer is spoken: answers come as text. After `!speak voice`, a turn that your voice message started gets a voice message, for its last message only. Progress, choices, screens, notes of the bot, away notices, `NOOP` and turns of prompts from the machine get none. When you write a text while the turn is under way, the turn follows that text and gets no voice message.
-- `!speak on` speaks the last message of each turn that you start from a chat, typed too. `!speak voice` speaks the answers to voice messages. `!speak off`, the default, speaks none. The choice is for all chats, and stays after a restart of the bot. `!speak` alone says the current choice.
+- `!speak on` speaks the last message of each turn that you start from a chat, typed too. `!speak voice` speaks the answers to voice messages. `!speak off`, the default, speaks none. The choice is for all chats, and stays after a restart of the bot. `!speak` alone says the current choice. While the voice server does not run, `!speak on` and `!speak voice` add `The voice is not ready yet; it may still start or download.`
 - Without `speak.enable`, `!speak` answers `Spoken answers are not set up: set speak.enable.`
 - The text comes first, as always. The voice message follows it in the same chat and thread, without a mention.
 - The voice message says "Code left out." in place of each run of code blocks. It says a link as its label, and leaves out bare addresses and the marks of code, bold, headings, lists and quotes. It says a colon before a space as a full stop: Phonon misspeaks the words right after a colon.
 - A long message is cut at the end of a sentence after about 1500 characters. The voice message then ends with "The rest is in the text."
 - A message with nothing to say, such as code alone, gets no voice message.
-- When the voice server, `ffmpeg`, the upload or the send fails, the bot logs `error: <pane> voice reply: <error>`. The text is out already. While the server does not run, the error is `the voice is not ready; it may still start or download`.
+- When the voice server, `ffmpeg`, the upload or the send fails, the bot logs `error: <pane> voice reply: <error>`. The text is out already. While the server does not run, the error is `the voice is not ready; it may still start or download`. The first failure in a run of the bot also posts the quiet notice `Could not speak the answer: <error>`; in a call too.
 - In a call, the answer to what you said is said in the call; see [Calls](#calls).
 
 ## Files
@@ -261,24 +262,26 @@ The [agent guide](#agent-guide) tells the agent how to use it.
 
 ## Starting agents
 
-- `!new` lists the folders under `workspace`, 20 at most. `!new <part of a name>` looks one or two levels deep. One match starts an agent there; several matches, or none, list folders.
+- `!new` lists the folders under `workspace`, 20 at most, numbered and by their path under `workspace`. `!new <part of a name>` looks one or two levels deep. One match starts an agent there; several matches, or none, list folders.
+- `!new <n>` starts an agent in folder `n` of the last list. A folder named as the number wins: with a folder `2`, `!new 2` starts there. A number that is not in the last list answers `No folder <n> in the last list.` and lists the folders.
 - The agent is Claude Code, or the `kind` of the folder's settings. A confined agent starts through its command `herdr-matrix-agent-<id>`.
-- The bot says `Started <kind> as <folder> in <path>; this chat is attached to it.` When the agent is idle, after its first choice if it starts on one, the bot says `<folder> is ready.` quietly and sends the kept bundle.
+- The bot says `Started <kind> as <folder> in <path>; this chat is attached to it.` When the agent is idle, after its first choice if it starts on one, the bot says `<folder> is ready.` and sends the kept bundle. With a bundle, it says it quietly: the answer to the bundle notifies.
 - When the pane stops while the agent starts, the bot says `<folder> stopped while it started. Run its command in a pane to see why.`
 - When an agent runs in that folder already, the bot attaches to it.
 - The bot refuses a folder inside the folder of a confined agent, because that agent writes there: `<path> is inside the folder of the confined agent <id>; start it with !new <name>.`
 
 ## Away
 
-- Away is off until `!away`, and on until `!here`. Off, only the agents you prompted post in it, from the chat or with `herdr-matrix prompt`.
-- On, every agent that stops or waits on a choice posts in the main chat, under its name. The name of the main chat ends in `· away`, and `!agents` starts with `Agents (away is on):`.
+- Away is off until `!away` or `!away on`, and on until `!here` or `!away off`. Off, only the agents you prompted post in it, from the chat or with `herdr-matrix prompt`.
+- `!away` with another word changes nothing, and says whether away is on.
+- On, every agent that stops or waits on a choice posts in the main chat, under its name. The name of the main chat ends in `· away`, and the modes line of `!agents` and `!help` starts with `Away on`.
 - When away turns on, the bot posts every agent that waits on a choice. It posts each message of an agent once, also after a restart of the bot. An agent that stops on `NOOP` posts nothing.
 
 ## Own chats
 
 - `!chat <name>` makes the user `@herdr_<name>`, which invites you to a direct chat. Accept the invite.
 - What you send there (text, pictures, files, voice messages, answers, 👍) reaches only that agent. It answers there, with progress, typing and read receipts. A turn started there, and the away notices of that agent, go to that chat only.
-- `!last`, `!screen`, `!stop`, `!exit`, `!away`, `!here`, `!speak`, `!transcript`, `!help` and `!leave` work there. `!agents`, `!attach`, `!new`, `!chat` and `!leave <name>` work in the main chat only.
+- `!agents`, `!last`, `!screen`, `!stop`, `!exit`, `!away`, `!here`, `!speak`, `!transcript`, `!help` and `!leave` work there. `!attach`, `!new`, `!chat` and `!leave <name>` work in the main chat only.
 - The chat ends in these cases. The agent keeps running, except after `!exit now`.
   - You send `!leave` there, or `!leave <name>` in the main chat. The bot says `Bye. You can leave this room.` and leaves.
   - You send `!exit now` there. The bot closes the agent, then says the same goodbye.
@@ -304,13 +307,17 @@ programs.herdr.matrix.call = {
 };
 ```
 
+- `call.enable` needs `call.serviceUrl` and `transcribe.model`: evaluation fails without them. Without `speak.enable`, evaluation warns that the answers come as text only.
+
 ### Joining
 
+- With `call.enable`, `!help` says `Call this chat to talk to the agent by voice.`
 - You start a call in the main chat or in an agent's own chat, in Element X or Element Call. The bot joins it: in the main chat as the bot, in an own chat as the user of that chat. It joins only a call that you started, and one call a chat. A second device of yours in the call starts nothing new.
 - The bot never starts or rings a call. It ignores the call memberships of everyone else, and logs the first one in each chat.
 - To join, the bot gets an OpenID token of its user, asks the service of your call for a token of the media server, and starts the helper with that token. The service must equal `serviceUrl`.
 - When the homeserver or the call service cannot be reached or fails, the bot tries again to join: 3 s later, then twice as long after each failure, 1 minute at most, while your membership lasts. The journal says the failure once.
-- When the bot cannot join for another reason, it says once in that chat `Failed to join the call: <why>`, for example `no call service is set`. It tries again when you start a new call.
+- When the bot cannot join for another reason, it says once in that chat `Could not join the call: <why>`, for example `its service <url> is not call.serviceUrl`. It tries again when you start a new call.
+- When the bot joins, it says what works as a quiet notice: `Joined the call: I hear you and say each answer.` Without `speak.enable`, it says `Joined the call: I hear you; answers come as text only.`
 - The bot leaves when you hang up, when your membership expires, when the chat ends, when the helper exits, when it loses its membership, and when anyone beside you is in the call. In the last three cases it says so in the chat as a quiet notice, `Left the call: <why>.` A second device of yours in the call counts as someone else.
 - The homeserver ends the bot's membership 30 s after the bot stops: the bot puts that end off every 10 s, and before each slow step, such as whisper or a sentence of the voice (delayed events, MSC4140). When the homeserver ended it all the same, the bot puts its membership back. A homeserver without delayed events keeps the membership of a bot that crashed, until it expires after 4 hours. The bot logs `call: the homeserver has no delayed events` once. The bot renews its membership after about 3.6 hours.
 - After a restart, the bot reads the call memberships of each chat once: it joins a call that you are still in, and ends its own membership of a call that ended.
@@ -331,6 +338,7 @@ programs.herdr.matrix.call = {
 - The bot speaks these answers in the call whatever `!speak` says. `!speak` decides only for answers in the chat.
 - The bot says the answer a sentence at a time: the call plays the first sentence while the bot makes the next.
 - Without `speak.enable`, the answers come as text only. The journal says `<room or pane> call: no voice; answers come as text only` once a call.
+- A turn without text says "Done." in the call.
 - When the call ends before the turn, the answer follows `!speak`: a voice message after `!speak on` or `!speak voice`, else text only.
 - When you write in the chat while the turn is under way, the turn follows that text, and its answer is not said in the call.
 - When you speak while the bot speaks, the bot stops once your speech starts, after about 0.3 s, and drops the rest of what it was to say. The bot makes no more sentences of that answer. The agent goes on: say "stop" to stop it.
@@ -340,7 +348,7 @@ programs.herdr.matrix.call = {
 - When the agent of the call waits on a choice, the bot reads it out in the call, after the chat shows it.
 - A question of the agent: the bot says the question and its options by number, for example "Pick a fruit? One: Apple. Two: Pear." Say the number or the label of an option to pick it. Other words go as your written answer, as in the chat. A question with several parts, or with options to tick, ends with "Answer in the chat."
 - What you say answers only the question that the chat shows. While another tool call of the agent waits, a permission prompt can be on the screen in front of the question: what you say is then refused, as for a permission prompt.
-- Any other choice, such as a permission prompt (a command to run, a file to write) or the screen of a slash command: the bot says its question and "Answer in the chat." Only a tap or a typed answer in the chat answers it. While it is open, nothing that you say in the call goes to the agent: the bot posts the notice of what it heard, then `Not sent: answer the permission prompt in the chat, not by voice.`, and says "Not by voice. Answer in the chat." Commands still work.
+- Any other choice, such as a permission prompt (a command to run, a file to write) or the screen of a slash command: the bot says its question and "Answer in the chat." Only a tap or a typed answer in the chat answers it. While it is open, nothing that you say in the call goes to the agent, except "escape" or "cancel", which sends `esc`. The bot posts the notice of what it heard, then `Not sent: answer this choice in the chat.`, and says it in the call once a choice. Commands still work.
 - A voice message is different: a voice message "yes" answers a permission prompt (see [Limitations](#limitations)). In a call, the microphone is open all the time, and speech near you can be heard as "yes".
 
 ### Files and journal
@@ -354,11 +362,11 @@ programs.herdr.matrix.call = {
 `!help` lists one name for each command. These names work too:
 
 - `!list` for `!agents`
-- `!dm` and `!spawn` for `!chat`
-- `!kill` and `!unchat` for `!leave`. `!kill` closes the chat; it does not quit the agent.
-- `!close` for `!exit`
+- `!unchat` for `!leave`
 - `!afk` for `!away`
-- `!back` and `!auto` for `!here`
+- `!back` for `!here`
+
+An unknown command gets the nearest command name, never one of these. `!close`, `!kill`, `!auto`, `!dm` and `!spawn` are not commands: each answers with the command to use, for example `!close is not a command: !leave closes this chat, !exit ends the agent.`
 
 ## Settings
 
@@ -516,7 +524,7 @@ herdr-matrix help                           this text
 
 ## Troubleshooting
 
-`journalctl --user -u herdr-matrix` shows errors as `error: <error>`, and one line per delivered prompt, voice message, file, key, answer, correction, deletion, reaction and command: the pane, the kind, and the length of a text. It never shows the text. A number or a 👍 that picks a choice has the kind `reaction`, with the key; a reaction note has the kind `reacted`, and the note of a removed reaction `unreacted`. A reaction of an agent shows as `<pane> react <emoji>` or `<pane> react cleared`; a dropped one as `reaction for "<pane>" dropped: <why>`. What you said in a call has the kind `call`. A prompt from the machine has the kind `local`; a dropped prompt or note shows why, and so does a prompt that waits or a note that is held. Data from herdr or the homeserver that the bot cannot read shows as `unexpected data`. An event of yours that the bot cannot read shows as `unread <type>`, with the msgtype of a message, after the pane in an agent's own chat: for example `unread m.room.message dm.filament.poll` or `wA:p1 unread m.sticker`. Items of a gallery that the bot cannot read show as `unread <n> gallery items`. State events, calls, answers to polls and deleted messages show nothing. In the chat, a failure reads `Failed to <what>: <error>`.
+`journalctl --user -u herdr-matrix` shows errors as `error: <error>`, and one line per delivered prompt, voice message, file, key, answer, correction, deletion, reaction and command: the pane, the kind, and the length of a text. It never shows the text. A number or a 👍 that picks a choice has the kind `reaction`, with the key; a reaction note has the kind `reacted`, and the note of a removed reaction `unreacted`. A reaction of an agent shows as `<pane> react <emoji>` or `<pane> react cleared`; a dropped one as `reaction for "<pane>" dropped: <why>`. What you said in a call has the kind `call`. A prompt from the machine has the kind `local`; a dropped prompt or note shows why, and so does a prompt that waits or a note that is held. Data from herdr or the homeserver that the bot cannot read shows as `unexpected data`. An event of yours that the bot cannot read shows as `unread <type>`, with the msgtype of a message, after the pane in an agent's own chat: for example `unread m.room.message dm.filament.poll` or `wA:p1 unread m.sticker`. Items of a gallery that the bot cannot read show as `unread <n> gallery items`. State events, calls, answers to polls and deleted messages show nothing. In the chat, a failure reads `Could not <what>: <error>`.
 
 | Symptom | Cause | Fix |
 |---|---|---|

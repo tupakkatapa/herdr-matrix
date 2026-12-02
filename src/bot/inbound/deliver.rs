@@ -17,7 +17,7 @@ use crate::{Error, Result};
 
 /// What a chat says to what the owner said in a call while a choice waits
 /// that only the chat answers
-const NOT_BY_VOICE: &str = "Not sent: answer the permission prompt in the chat, not by voice.";
+const NOT_BY_VOICE: &str = "Not sent: answer this choice in the chat.";
 
 impl Bot {
     /// A message from the owner in the chat, or in the own chat of the
@@ -218,9 +218,13 @@ impl Bot {
         } = message;
         let pane = a.pane_id.as_str();
         let turn = self.turn(a);
-        if kind == Delivery::Call && self.not_by_voice(a, &turn) {
+        if kind == Delivery::Call && typed_key(text) != Some("esc") && self.not_by_voice(a, &turn) {
             self.say(NOT_BY_VOICE, To::chat(chat).pane(pane).quiet())?;
-            self.call_say(chat, "Not by voice. Answer in the chat.");
+            let shown = self.state.asked.get(pane).and_then(|x| x.shown.clone());
+            if self.voice_refused.get(pane) != Some(&shown) {
+                self.voice_refused.insert(pane.to_owned(), shown);
+                self.call_say(chat, NOT_BY_VOICE);
+            }
             return Ok(false);
         }
         let mut key = text.to_lowercase();

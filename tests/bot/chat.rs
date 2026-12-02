@@ -1,6 +1,8 @@
 //! The chat: onboarding, away notices, prompts, answers and commands.
 
-use crate::fakes::{BOT, OWNER, T, c, invite, ms, msg, reply_to, workspaces_made};
+use crate::fakes::{
+    BOT, OWNER, T, c, contents, invite, last_msgtype, ms, msg, reply_to, workspaces_made,
+};
 use herdr_matrix::bot::{AgentSettings, To};
 use herdr_matrix::commands::command;
 use herdr_matrix::matrix::{TYPING_TIMEOUT, quote};
@@ -681,6 +683,50 @@ fn new_starts_claude_in_a_folder() {
 }
 
 #[test]
+fn new_lists_folders_by_number() {
+    let mut t = T::new();
+    let ws = t.dir.path().join("ws");
+    for folder in ["tupakkatapa/alpha", "jhvst/alpha"] {
+        std::fs::create_dir_all(ws.join(folder)).expect("mkdir");
+    }
+    t.tell("!new");
+    assert_eq!(
+        t.last_msg(),
+        "Start an agent in which folder?\n\n1. jhvst\n2. tupakkatapa"
+    );
+    t.tell("!new alpha");
+    assert_eq!(
+        t.last_msg(),
+        "\"alpha\" matches 2 folders. Start an agent in which one?\n\n\
+         1. jhvst/alpha\n2. tupakkatapa/alpha"
+    );
+    t.tell("!new 3");
+    assert_eq!(
+        t.last_msg(),
+        "No folder 3 in the last list. Start an agent in which one?\n\n\
+         1. jhvst\n2. tupakkatapa"
+    );
+    assert!(workspaces_made(&t).is_empty());
+    t.tell("!new alpha");
+    t.tell("!new 2");
+    let alpha = ws.join("tupakkatapa/alpha").to_string_lossy().into_owned();
+    assert_eq!(workspaces_made(&t)[0][3], alpha);
+}
+
+#[test]
+fn folder_named_as_a_number_wins_over_the_list() {
+    let mut t = T::new();
+    let ws = t.dir.path().join("ws");
+    for folder in ["alpha", "beta", "1"] {
+        std::fs::create_dir_all(ws.join(folder)).expect("mkdir");
+    }
+    t.tell("!new");
+    t.tell("!new 1");
+    let one = ws.join("1").to_string_lossy().into_owned();
+    assert_eq!(workspaces_made(&t)[0][3], one);
+}
+
+#[test]
 fn long_answer_is_split_into_messages() {
     let mut t = T::new();
     let text = ["a", "b", "c"].map(|p| p.repeat(5000)).join("\n\n");
@@ -859,13 +905,32 @@ fn away_commands() {
         ("here", Away::Off),
         ("afk", Away::On),
         ("back", Away::Off),
-        ("afk", Away::On),
-        ("auto", Away::Off),
     ] {
         t.tell(&format!("!{word}"));
         assert_eq!(t.bot.state().away, away, "{word}");
     }
     assert!(t.last_msg().starts_with("Away is off:"));
+}
+
+#[test]
+fn away_takes_on_or_off() {
+    let mut t = T::new();
+    t.set("wA:p1", "idle");
+    for (word, away) in [
+        ("!away on", Away::On),
+        ("!away off", Away::Off),
+        ("!away", Away::On),
+        ("!Away OFF", Away::Off),
+    ] {
+        t.tell(word);
+        assert_eq!(t.bot.state().away, away, "{word}");
+    }
+    t.tell("!away soon");
+    assert_eq!(t.bot.state().away, Away::Off);
+    assert_eq!(
+        t.last_msg(),
+        "Away is off. !away turns it on, !here or !away off turns it off."
+    );
 }
 
 #[test]
@@ -899,6 +964,14 @@ fn help_lists_the_commands_of_the_main_chat() {
     ] {
         assert!(!help.contains(word), "{word}");
     }
+    assert!(help.contains("\n\nAway off · transcript off\n\n"), "{help}");
+    assert!(help.contains("\n!transcript [on|off] - "), "{help}");
+    assert!(!help.contains("!speak"), "{help}");
+    assert!(help.contains(
+        "A voice message counts as written. I show its text when it became a key \
+         or a command, or always after !transcript on.\n\n"
+    ));
+    assert!(!help.contains("Call this chat"));
     let list = help.split("\n\n").next().expect("a list");
     assert!(list.lines().all(|line| line.starts_with('!')), "{list}");
     let actions: Vec<_> = list
@@ -1033,7 +1106,7 @@ fn reply_keeps_the_owners_own_quote() {
 fn exit_asks_first() {
     let mut t = T::new();
     t.set("wA:p1", "idle");
-    for word in ["!exit", "!close"] {
+    for word in ["!exit", "!Exit"] {
         t.tell(word);
         assert!(!t.herdr.calls().iter().any(|c| c[0] == "pane"));
         assert_eq!(
@@ -1501,11 +1574,15 @@ fn away_shows_in_the_list_and_the_chat_name() {
     t.set("wA:p1", "idle");
     t.set("wB:p1", "idle");
     t.tell("!agents");
-    assert!(t.last_msg().starts_with("Agents (away is off):"));
+    assert!(
+        t.last_msg().ends_with("\n\nAway off · transcript off"),
+        "{}",
+        t.last_msg()
+    );
     t.tell("!away");
     assert_eq!(nicks(&t).last().map(String::as_str), Some("Claude · away"));
     t.tell("!agents");
-    assert!(t.last_msg().starts_with("Agents (away is on):"));
+    assert!(t.last_msg().ends_with("\n\nAway on · transcript off"));
     t.tell("!attach repo-wA");
     assert_eq!(
         nicks(&t).last().map(String::as_str),
@@ -1635,6 +1712,11 @@ fn new_agent_says_when_it_is_ready() {
         t.new_msgs()[before..],
         ["beta is ready.", "Sent your message to beta."]
     );
+    let ready = contents(&t)
+        .into_iter()
+        .find(|m| m["body"] == "beta is ready.")
+        .expect("ready");
+    assert_eq!(ready["msgtype"], "m.notice");
     assert_eq!(
         t.herdr.did("prompt"),
         vec![c(&["agent", "prompt", "wN:p1", "go"])]
@@ -1697,6 +1779,7 @@ fn message_for_a_new_agent_on_a_choice_runs_out_once() {
     t.set("wN:p1", "idle");
     t.poll();
     assert_eq!(t.last_msg(), "beta is ready.");
+    assert_eq!(last_msgtype(&t), "m.text");
     assert!(t.herdr.did("prompt").is_empty());
 }
 
@@ -1718,6 +1801,30 @@ fn new_agent_missing_for_a_moment_is_not_stopped() {
         t.new_msgs()
     );
     assert_eq!(t.last_msg(), "repo-wN is ready.");
+    assert_eq!(last_msgtype(&t), "m.text");
+}
+
+#[test]
+fn command_acknowledgements_are_quiet() {
+    let mut t = T::new();
+    std::fs::create_dir_all(t.dir.path().join("ws/beta")).expect("mkdir");
+    t.set("wA:p1", "idle");
+    t.set("wB:p1", "working");
+    t.spawn("wA:p1", "repo-wA");
+    for (word, said) in [
+        ("!away", "Away is on:"),
+        ("!here", "Away is off:"),
+        ("!attach repo-wB", "repo-wB attached"),
+        ("!stop", "Interrupted repo-wB."),
+        ("!leave repo-wA", "Closed the chat of repo-wA"),
+        ("!exit", "Send !exit now"),
+        ("!exit now", "Closed repo-wB."),
+        ("!new beta", "Started Claude Code as beta"),
+    ] {
+        t.tell(word);
+        assert!(t.last_msg().starts_with(said), "{word}: {}", t.last_msg());
+        assert_eq!(last_msgtype(&t), "m.notice", "{word}");
+    }
 }
 
 #[test]
@@ -1785,7 +1892,7 @@ fn attach_without_a_name_takes_the_agent_replied_to() {
     let notice = t.matrix.last_id();
     t.tell_with("!attach", &reply_to(&notice));
     assert_eq!(t.bot.state().attached.as_deref(), Some("wB:p1"));
-    t.tell_with("!dm", &reply_to(&notice));
+    t.tell_with("!chat", &reply_to(&notice));
     assert!(t.bot.state().spawned.contains_key("wB:p1"));
     t.tell_with("!leave", &reply_to(&notice));
     assert!(t.bot.state().spawned.is_empty());
@@ -1803,7 +1910,7 @@ fn attach_and_dm_pick_by_number() {
     );
     t.tell("!attach 2");
     assert_eq!(t.bot.state().attached.as_deref(), Some("wB:p1"));
-    t.tell("!dm 1");
+    t.tell("!chat 1");
     assert!(t.bot.state().spawned.contains_key("wA:p1"));
     t.herdr
         .0
@@ -1841,7 +1948,7 @@ fn number_of_a_gone_agent_matches_no_name() {
 
 #[test]
 fn number_without_a_list_matches_no_name() {
-    for command in ["!attach 2", "!dm 2", "!leave 2"] {
+    for command in ["!attach 2", "!chat 2", "!leave 2"] {
         let mut t = T::new();
         t.set("wA:p1", "idle");
         t.herdr

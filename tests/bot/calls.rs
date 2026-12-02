@@ -141,6 +141,11 @@ fn joined_main() -> (T, Rc<RefCell<Rtc>>) {
     let rtc = calls_on(&mut t, Some(SERVICE));
     t.event_in(None, member("PHONE", &element()));
     assert_eq!(rtc.borrow().started.len(), 1);
+    assert_eq!(
+        t.new_msgs(),
+        ["Joined the call: I hear you; answers come as text only."]
+    );
+    t.start = t.matrix.sent().len();
     (t, rtc)
 }
 
@@ -169,6 +174,10 @@ fn owner_call_in_the_main_chat_is_joined() {
             ("POST".to_owned(), openid.clone()),
             ("PUT".to_owned(), path.clone()),
             ("PUT".to_owned(), path.clone()),
+            (
+                "PUT".to_owned(),
+                format!("/rooms/{}/send/m.room.message/2", quote(&t.room))
+            ),
         ]
     );
     assert!(t.matrix.has("POST", &openid, Some(json!({})), &[]));
@@ -199,7 +208,10 @@ fn owner_call_in_the_main_chat_is_joined() {
     );
     assert!(dir.is_dir() && dir.starts_with(t.files().join("calls")));
     assert_eq!(t.log_lines(), [format!("{} call joined", t.room)]);
-    assert_eq!(t.new_msgs(), Vec::<String>::new());
+    assert_eq!(
+        t.new_msgs(),
+        ["Joined the call: I hear you; answers come as text only."]
+    );
 }
 
 #[test]
@@ -232,10 +244,10 @@ fn owner_call_in_an_own_chat_is_joined_as_its_user() {
 #[test]
 fn call_of_another_service_is_refused_once() {
     for (service, why) in [
-        (None, "no call service is set"),
+        (None, "no call service is set: set call.serviceUrl"),
         (
             Some("https://other.example.org/jwt"),
-            "its service https://rtc.example.org/livekit/jwt is not the one set",
+            "its service https://rtc.example.org/livekit/jwt is not call.serviceUrl",
         ),
     ] {
         let mut t = T::new();
@@ -248,7 +260,7 @@ fn call_of_another_service_is_refused_once() {
         t.event_in(None, member("PHONE", &renewed));
         assert_eq!(requests(&t, from).len(), 1, "{why}");
         assert!(rtc.borrow().posts.is_empty() && rtc.borrow().started.is_empty());
-        assert_eq!(t.new_msgs(), [format!("Failed to join the call: {why}")]);
+        assert_eq!(t.new_msgs(), [format!("Could not join the call: {why}")]);
         assert_eq!(t.log_lines(), [format!("error: {why}")]);
     }
 }
@@ -408,7 +420,10 @@ fn join_that_fails_for_a_passing_reason_is_tried_again_later() {
         assert_eq!(rtc.borrow().posts.len(), posts);
     }
     assert_eq!(rtc.borrow().started.len(), 1);
-    assert!(t.new_msgs().is_empty());
+    assert_eq!(
+        t.new_msgs(),
+        ["Joined the call: I hear you; answers come as text only."]
+    );
     let error = format!(
         "error: {} call: cannot reach {SERVICE}/sfu/get: timed out",
         t.room
@@ -900,7 +915,7 @@ fn heard_owner_in_an_own_chat_prompts_its_agent() {
         said[said.len() - 2..],
         [
             "\u{1F5E3}\u{FE0F} Agents. \u{2192} !agents",
-            "!agents works in the main chat only."
+            "Agents:\n\n  1. repo-wA  idle  (own chat)\n  2. repo-wB  idle\n\nAway off · transcript off"
         ]
     );
     heard(&mut t, &rtc, 2, "check the logs");
@@ -1297,23 +1312,43 @@ fn permission_prompt_is_read_out_and_refuses_a_spoken_answer() {
         ["Do you want to proceed? Answer in the chat."]
     );
     let before = t.herdr.calls().len();
-    for (n, spoken) in [(2, "Yes."), (3, "1"), (4, "go ahead and delete it")] {
+    for (n, spoken) in [
+        (2, "Yes."),
+        (3, "1"),
+        (4, "go ahead and delete it"),
+        (5, "Number one."),
+    ] {
         heard(&mut t, &rtc, n, spoken);
         assert_eq!(
             t.new_msgs()[t.new_msgs().len() - 1],
-            "Not sent: answer the permission prompt in the chat, not by voice."
-        );
-        assert_eq!(
-            said.borrow().last().expect("refused").0,
-            "Not by voice. Answer in the chat."
+            "Not sent: answer this choice in the chat."
         );
     }
+    assert_eq!(
+        texts(&said.borrow()),
+        [
+            "Do you want to proceed? Answer in the chat.",
+            "Not sent. Answer this choice in the chat."
+        ]
+    );
     assert!(
         t.herdr.calls()[before..]
             .iter()
             .all(|call| !matches!(call[1].as_str(), "send-keys" | "send-text" | "prompt")),
         "{:?}",
         t.herdr.calls()
+    );
+    heard(&mut t, &rtc, 6, "Escape.");
+    assert_eq!(t.herdr.last(), c(&["agent", "send-keys", "wA:p1", "esc"]));
+    t.advance(5.0);
+    asks(&mut t, None);
+    heard(&mut t, &rtc, 7, "Yes.");
+    assert_eq!(
+        texts(&said.borrow())[2..],
+        [
+            "Do you want to proceed? Answer in the chat.",
+            "Not sent. Answer this choice in the chat."
+        ]
     );
     t.tell("1");
     assert_eq!(t.herdr.last(), c(&["agent", "send-keys", "wA:p1", "1"]));
@@ -1347,10 +1382,7 @@ fn question_behind_a_permission_prompt_refuses_a_spoken_answer() {
         .tool_waits = true;
     let before = t.herdr.calls().len();
     heard(&mut t, &rtc, 2, "One.");
-    assert_eq!(
-        t.last_msg(),
-        "Not sent: answer the permission prompt in the chat, not by voice."
-    );
+    assert_eq!(t.last_msg(), "Not sent: answer this choice in the chat.");
     assert!(
         t.herdr.calls()[before..]
             .iter()
@@ -1378,4 +1410,53 @@ fn heard_prompt_is_marked_spoken_even_while_speak_is_off() {
     voice(&mut t);
     heard(&mut t, &rtc, 1, " run the tests");
     assert_eq!(t.herdr.raw_prompts(), ["[Matrix] [spoken]  run the tests"]);
+}
+
+#[test]
+fn help_tells_how_to_call() {
+    let mut t = T::new();
+    calls_on(&mut t, Some(SERVICE));
+    t.tell("!help");
+    assert!(
+        t.last_msg()
+            .contains("Call this chat to talk to the agent by voice.\n\n"),
+        "{}",
+        t.last_msg()
+    );
+}
+
+#[test]
+fn join_says_what_works_in_the_call() {
+    let (t, _) = joined_main();
+    assert_eq!(last_msgtype(&t), "m.notice");
+    let mut t = T::new();
+    voice(&mut t);
+    calls_on(&mut t, Some(SERVICE));
+    t.event_in(None, member("PHONE", &element()));
+    assert_eq!(
+        t.last_msg(),
+        "Joined the call: I hear you and say each answer."
+    );
+    t.bot.deps_mut().transcribe = None;
+    t.event_in(None, member("PHONE", &json!({})));
+    t.event_in(None, member("PHONE", &element()));
+    assert_eq!(
+        t.last_msg(),
+        "Joined the call, but I cannot hear you: set transcribe.model."
+    );
+}
+
+#[test]
+fn turn_without_text_says_done_in_the_call() {
+    let (mut t, rtc) = in_call();
+    let said = voice(&mut t);
+    heard(&mut t, &rtc, 1, "touch the file");
+    t.set("wA:p1", "working");
+    t.poll();
+    t.said("wA:p1", &[], None);
+    t.set("wA:p1", "idle");
+    t.poll();
+    t.poll();
+    assert_eq!(t.last_msg(), "Done.");
+    assert_eq!(texts(&said.borrow()), ["Done."]);
 }

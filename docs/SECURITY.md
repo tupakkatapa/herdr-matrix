@@ -19,7 +19,7 @@ With `call.enable`, the bot joins calls ([Calls](REFERENCE.md#calls)).
 
 - The bot joins only a call that the owner's membership started, in the main chat or an own chat. It ignores the memberships of everyone else.
 - The bot never starts or rings a call.
-- The bot sends an OpenID token of its user only to `call.serviceUrl`. The owner's call names the service; a call that names another URL is refused. Without `call.serviceUrl`, the bot joins no call.
+- The bot sends an OpenID token of its user only to `call.serviceUrl`. The owner's call names the service; a call that names another URL is refused. `call.enable` needs `call.serviceUrl`.
 - The helper gets the token of the media server on its stdin. It gets no Matrix token: its environment holds only `PATH`, `HOME` and `LANG`. It runs as the bot's user, so it can read what that user reads, also the token file.
 - The media of a call is not end-to-end encrypted: it is encrypted to the media server (DTLS-SRTP) and plain on that server, as the messages of the chat are plain on the homeserver.
 - The helper receives only the audio of a participant whose identity starts with the owner's user id and `:`. The authorization service sets that identity from the OpenID token of the user. The helper does not subscribe to the audio of anyone else.

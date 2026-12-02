@@ -79,16 +79,16 @@ impl Bot {
             let s = if unread > 1 { "s" } else { "" };
             let pane = contact.map(|pane| format!("{pane} ")).unwrap_or_default();
             self.log(&format!("{pane}unread {unread} gallery item{s}"));
-            lines.push(format!("- {unread} item{s} of a kind the bot cannot read"));
+            lines.push(format!("- {unread} item{s} of a kind I cannot read"));
         }
         if lines.is_empty() {
             return Ok(());
         }
         let n = failed.len() + unread;
         let head = if n == total {
-            "Failed to take the files:".to_owned()
+            "Could not take the files:".to_owned()
         } else {
-            format!("Failed to take {n} of the {total} files:")
+            format!("Could not take {n} of the {total} files:")
         };
         let chat = contact.and_then(|c| self.state.spawned.get(c)).cloned();
         self.say(
@@ -185,7 +185,7 @@ impl Bot {
     pub(super) fn keep(&mut self, media: &Media, dir: &Path) -> Result<std::path::PathBuf> {
         let Some(url) = media.url.as_deref().filter(|u| !u.is_empty()) else {
             return Err(Error::Refused(
-                "the file is encrypted, and the bot cannot read encrypted chats".into(),
+                "the file is encrypted, and I cannot read encrypted chats".into(),
             ));
         };
         let now = self.now();

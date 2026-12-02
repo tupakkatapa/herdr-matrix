@@ -151,7 +151,7 @@ fn failed_reply_does_not_drop_the_batch() {
         t.herdr.did("prompt"),
         vec![c(&["agent", "prompt", "wA:p1", "second"])]
     );
-    assert!(t.new_msgs().join("\n").contains("Failed"));
+    assert!(t.new_msgs().join("\n").contains("Could not"));
 }
 
 #[test]
@@ -177,7 +177,7 @@ fn unexpected_error_is_named_and_logged() {
     assert_eq!(
         t.new_msgs(),
         [
-            "Failed to deliver the message: unexpected data: no agents. \
+            "Could not deliver the message: unexpected data: no agents. \
           This is a bug; the journal has the details."
         ]
     );
@@ -534,7 +534,7 @@ fn encrypted_file_is_refused() {
     );
     assert_eq!(
         t.new_msgs(),
-        ["Failed to take the file: the file is encrypted, and the bot cannot read encrypted chats"]
+        ["Could not take the file: the file is encrypted, and I cannot read encrypted chats"]
     );
     assert!(t.herdr.did("prompt").is_empty());
 }
@@ -582,7 +582,7 @@ fn failed_new_agent_is_said() {
     t.tell("!new beta");
     assert_eq!(
         t.new_msgs(),
-        ["Failed to deliver the message: herdr: create failed. Is herdr running?"]
+        ["Could not deliver the message: herdr: create failed. Is herdr running?"]
     );
     assert_eq!(t.bot.state().attached, None);
 }
@@ -654,7 +654,7 @@ fn herdr_failure_backs_off_the_poll_alone() {
     let lists = t.herdr.did("list").len();
     assert!(lists < 6, "{lists} lists in 20 s");
     t.tell("!agents");
-    assert!(t.last_msg().contains("Failed"));
+    assert!(t.last_msg().contains("Could not"));
     t.herdr.0.borrow_mut().fail = 0;
     t.advance(60.0);
     t.bot.tick().expect("tick");

@@ -550,6 +550,12 @@ fn encode(bins: &Bins, wav: &[u8], files: &[PathBuf; 2], deadline: Instant) -> R
     Ok(fs::read(&files[1])?)
 }
 
+/// True while a voice server listens on `socket`.
+#[must_use]
+pub fn ready(socket: &Path) -> bool {
+    std::os::unix::net::UnixStream::connect(socket).is_ok()
+}
+
 /// The wav that the voice server on `socket` makes of `text`, by `POST
 /// /v1/audio/speech`.
 fn synthesize(socket: &Path, text: &str, deadline: Instant) -> Result<Vec<u8>> {

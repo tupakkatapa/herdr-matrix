@@ -86,7 +86,7 @@ fn files_go_only_to_a_private_directory() {
     t.tell_with("shot.png", &image("mxc://x/y"));
     assert!(t.herdr.did("prompt").is_empty());
     assert_eq!(fs::read_dir(&elsewhere).expect("list").count(), 0);
-    assert!(t.new_msgs().iter().all(|m| m.starts_with("Failed")));
+    assert!(t.new_msgs().iter().all(|m| m.starts_with("Could not")));
     assert_eq!(t.new_msgs().len(), 2);
 }
 
@@ -583,7 +583,7 @@ fn place() -> serde_json::Value {
     json!({"itemtype": "m.location", "body": "Home", "geo_uri": "geo:60.1,24.9"})
 }
 
-const ENCRYPTED: &str = "the file is encrypted, and the bot cannot read encrypted chats";
+const ENCRYPTED: &str = "the file is encrypted, and I cannot read encrypted chats";
 
 /// The paths of a prompt for files, after its head, and the head.
 fn listed(prompt: &str) -> (&str, Vec<&str>) {
@@ -686,7 +686,7 @@ fn gallery_in_an_agents_own_chat_goes_to_that_agent() {
     assert_eq!((caption, paths.len()), ("Look", 1));
     assert_eq!(
         t.in_chat(&chat).last().map(String::as_str),
-        Some("Failed to take 1 of the 2 files:\n- 1 item of a kind the bot cannot read")
+        Some("Could not take 1 of the 2 files:\n- 1 item of a kind I cannot read")
     );
     assert_eq!(t.main().len(), main);
     assert!(
@@ -706,7 +706,7 @@ fn gallery_item_the_bot_cannot_read_is_said_once() {
     assert_eq!(
         t.new_msgs(),
         [format!(
-            "Failed to take 2 of the 4 files:\n- e.jpg: {ENCRYPTED}\n- 1 item of a kind the bot cannot read"
+            "Could not take 2 of the 4 files:\n- e.jpg: {ENCRYPTED}\n- 1 item of a kind I cannot read"
         )]
     );
     assert_eq!(
@@ -740,8 +740,8 @@ fn gallery_without_a_readable_item_is_only_said() {
     assert_eq!(
         t.new_msgs(),
         [
-            "Failed to take the files:\n- 2 items of a kind the bot cannot read".to_owned(),
-            format!("Failed to take the files:\n- e.jpg: {ENCRYPTED}"),
+            "Could not take the files:\n- 2 items of a kind I cannot read".to_owned(),
+            format!("Could not take the files:\n- e.jpg: {ENCRYPTED}"),
         ]
     );
     assert!(!t.bot.state().delivered.contains_key("$g"));
@@ -757,7 +757,7 @@ fn gallery_item_that_fails_to_download_does_not_lose_the_rest() {
     assert_eq!(
         t.new_msgs(),
         [format!(
-            "Failed to take 1 of the 3 files:\n- IMG_2.jpg: {said}"
+            "Could not take 1 of the 3 files:\n- IMG_2.jpg: {said}"
         )]
     );
     assert_eq!(t.log_lines(), [format!("error: {said}")]);
@@ -784,9 +784,10 @@ fn gallery_kept_for_an_agent_goes_once_one_is_attached() {
     assert_eq!(prompt[2], "wB:p1");
     let (caption, paths) = listed(&prompt[3]);
     assert_eq!((caption, paths.len()), ("Look", 2));
-    assert!(t.new_msgs().contains(
-        &"Failed to take 1 of the 3 files:\n- 1 item of a kind the bot cannot read".into()
-    ));
+    assert!(
+        t.new_msgs()
+            .contains(&"Could not take 1 of the 3 files:\n- 1 item of a kind I cannot read".into())
+    );
 }
 
 #[test]

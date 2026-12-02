@@ -36,7 +36,8 @@ impl Bot {
         self.show_typing(chat, true);
         let typed = self.hear(media).and_then(|heard| {
             if no_words(&heard) {
-                self.say("Could not understand the voice message.", To::chat(chat))?;
+                let said = "Could not understand the voice message. Say it again, or write it.";
+                self.say(said, To::chat(chat))?;
                 return Ok(None);
             }
             self.echo(&heard, id, chat, self.state.transcript).map(Some)

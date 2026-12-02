@@ -27,11 +27,16 @@ All notable changes to this project are in this file. The format follows [Keep a
   - Pauses show as `…`, and unsure words as `[word?]`.
   - `!transcript on` shows the text.
 - **Spoken answers**: `speak.enable`, Gradium Phonon on audio.cpp. `!speak voice` or `!speak on` turns them on; they are off by default.
-- **Calls** (experimental): `call.enable` and `call.serviceUrl`. Call the bot, talk to the agent, and hear the answer. Needs `transcribe.model` and `speak.enable`.
+- **Calls** (experimental): `call.enable` and `call.serviceUrl`. Call the bot, talk to the agent, and hear the answer. Evaluation fails without `call.serviceUrl` or `transcribe.model`, and warns without `speak.enable`.
 - **`[Matrix] [spoken]`** starts a prompt whose answer is spoken. The guide says how to write for the ear.
 - **Silent turns**: a last message of `NOOP` posts nothing.
 - **Small things**:
   - `!help`, numbered `!agents`, and hints for mistyped commands.
+  - `!away on` and `!away off`.
+  - `!agents` and `!help` show the modes in one line. `!agents` works in an own chat.
+  - `!help` lists only the commands that are set up, and says how to call when calls are.
+  - `!new` numbers the folders it lists, and `!new 2` starts an agent in the second.
+  - A permission prompt shows its command before its options. Spoken "number two" or "option two" picks option 2, and "escape" cancels any choice in a call.
   - `herdr-matrix help`.
   - `tokenFile` and `workspace`.
   - Away shows in the chat name.
@@ -51,8 +56,15 @@ All notable changes to this project are in this file. The format follows [Keep a
 - A voice message reaches the agent with unsure words marked `[word?]`. `transcribe.markUnsure = false` turns this off.
 - A message in a thread goes to the agent of the thread, not to the attached agent.
 - The chat name shows the attached agent as `herdr → repo`.
-- `!dm` is now `!chat`. `!dm` still works.
-- `spawnAvatar` is now `ownChat.avatar`. The old name still works, with a warning.
+- **Breaking:** `!dm` and `!spawn` are now `!chat`. Migration: use `!chat`.
+- **Breaking:** `!close`, `!kill` and `!auto` are gone: each named the opposite of what it did. Each answers with the command to use. Migration: use `!exit`, `!leave` and `!here`.
+- A hint for a mistyped command names a command, never another name of one.
+- The bot speaks as "I", and says a failure as `Could not <verb>: <error>`. A failure to join a call names the option to set.
+- The answer to a command is a quiet notice. `<name> is ready.` notifies when no message waits for the agent.
+- A call says at the join what works, and says "Done." for a turn without text. A long answer that went out already is spoken too.
+- The first failure of a spoken answer posts a quiet notice. `!speak on` says when the voice is not ready.
+- **Breaking:** `spawnAvatar` and `spawnPrefix` are now `ownChat.avatar` and `ownChat.prefix`. The old names are gone. Migration: rename them.
+- **Breaking:** the bot reads `HERDR_MATRIX_OWN_CHAT_AVATAR` and `HERDR_MATRIX_OWN_CHAT_PREFIX`, not `HERDR_MATRIX_SPAWN_AVATAR` and `HERDR_MATRIX_SPAWN_PREFIX`. Migration: the module sets them; without it, rename them.
 - Files from the chat go to `~/.cache/herdr-matrix`, and are kept 30 days.
 - The last message of a turn comes within about 1 s.
 - The README is short. Details are in [REFERENCE.md](docs/REFERENCE.md), and the trust model is in [SECURITY.md](docs/SECURITY.md).

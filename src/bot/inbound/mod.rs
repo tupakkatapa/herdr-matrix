@@ -459,11 +459,7 @@ impl Bot {
     /// Logs a failure, and says it in the chat with what to do about it.
     pub(super) fn failed(&mut self, verb: &str, err: &Error, chat: Option<&Chat>) {
         self.log(&format!("error: {err}"));
-        let mut said = format!("Failed to {verb}: {err}");
-        if let Some(hint) = err.hint() {
-            said = format!("{said}. {hint}");
-        }
-        self.notice(&said, To::chat(chat));
+        self.notice(&failure(verb, err), To::chat(chat));
     }
 
     /// Logs an event of the owner in the chat of `contact` that the bot
@@ -490,7 +486,7 @@ impl Bot {
         let chat = contact.and_then(|c| self.state.spawned.get(c)).cloned();
         let to = To::chat(chat.as_ref());
         if kind != ENCRYPTED {
-            let said = format!("The bot cannot read {kind}. Send text, a file or a voice message.");
+            let said = format!("I cannot read {kind}. Send text, a file or a voice message.");
             self.say(&said, to)?;
             return Ok(());
         }
@@ -504,8 +500,17 @@ impl Bot {
             return Ok(());
         }
         self.encrypted_said.insert(room, now);
-        let said = "The bot cannot read encrypted messages. Use a room without encryption.";
+        let said = "I cannot read encrypted messages. Use a room without encryption.";
         self.say(said, to)?;
         Ok(())
+    }
+}
+
+/// How the chat says that the bot could not `verb`, with what to do about
+/// it.
+pub(in crate::bot) fn failure(verb: &str, err: &Error) -> String {
+    match err.hint() {
+        Some(hint) => format!("Could not {verb}: {err}. {hint}"),
+        None => format!("Could not {verb}: {err}"),
     }
 }
