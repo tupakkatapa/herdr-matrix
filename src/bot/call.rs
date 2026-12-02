@@ -795,7 +795,7 @@ impl Bot {
         let voiced = self.deps.speak.is_some();
         let (hear_ready, voice_ready) = ((self.deps.hear_ready)(), (self.deps.speak_ready)());
         let said = match (hears, hear_ready, voiced, voice_ready) {
-            (false, ..) => "Joined the call, but I cannot hear you: set transcribe.model.",
+            (false, ..) => "Joined the call, but I cannot hear you: set transcribe.enable.",
             (true, false, true, false) => {
                 "Joined the call, but I cannot hear you yet: the model is still downloading. \
                  The voice is not ready yet either."
@@ -884,7 +884,7 @@ impl Bot {
         let set = &self.deps.calls.as_ref().ok_or_else(calls_off)?.service;
         if named != set.trim_end_matches('/') {
             return Err(Error::Refused(format!(
-                "its service {named} is not call.serviceUrl"
+                "its service {named} is not call.livekitServiceUrl"
             )));
         }
         Ok(named.to_owned())

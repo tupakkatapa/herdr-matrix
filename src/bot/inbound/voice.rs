@@ -28,7 +28,7 @@ impl Bot {
     ) -> Result<Option<(String, Option<String>)>> {
         if self.deps.transcribe.is_none() {
             self.say(
-                "Voice messages are not set up: set transcribe.model.",
+                "Voice messages are not set up: set transcribe.enable.",
                 To::chat(chat),
             )?;
             return Ok(None);

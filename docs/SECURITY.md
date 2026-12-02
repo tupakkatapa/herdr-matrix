@@ -21,7 +21,7 @@ Who can command the bot, what the agents can reach, and what is not enforced. [R
 With `call.enable`, the bot joins calls ([Calls](REFERENCE.md#calls)).
 
 - The bot never starts or rings a call. It joins only a call that your membership started, in the main chat or an own chat. It ignores the memberships of everyone else.
-- The bot sends an OpenID token of its user only to `call.serviceUrl`. Your call names the service, and the bot refuses a call that names another URL. `call.enable` needs `call.serviceUrl`.
+- The bot sends an OpenID token of its user only to `call.livekitServiceUrl`. Your call names the service, and the bot refuses a call that names another URL. `call.enable` needs `call.livekitServiceUrl`.
 - The helper gets the token of the media server on its stdin ([Helper protocol](REFERENCE.md#helper-protocol)). It gets no Matrix token: the bot gives it only `PATH`, `HOME` and `LANG` of its environment.
 - The media of a call is not end-to-end encrypted. It is encrypted to the media server (DTLS-SRTP) and plain on that server, as the messages of the chat are plain on the homeserver.
 - The helper receives only the audio of a participant whose identity starts with your user id and `:`. The authorization service sets that identity from the OpenID token of the user. The helper does not subscribe to the audio of anyone else.

@@ -439,7 +439,7 @@ fn call_of_another_service_is_refused_once() {
     let mut renewed = element();
     renewed["created_ts"] = json!(t.ts());
     t.event_in(None, member("PHONE", &renewed));
-    let why = "its service https://rtc.example.org/livekit/jwt is not call.serviceUrl";
+    let why = "its service https://rtc.example.org/livekit/jwt is not call.livekitServiceUrl";
     assert_eq!(requests(&t, from).len(), 1);
     assert!(rtc.borrow().posts.is_empty() && rtc.borrow().started.is_empty());
     assert_eq!(t.new_msgs(), [format!("Could not join the call: {why}")]);
@@ -3008,7 +3008,7 @@ fn join_says_what_works_in_the_call() {
     t.event_in(None, member("PHONE", &element()));
     assert_eq!(
         t.last_msg(),
-        "Joined the call, but I cannot hear you: set transcribe.model."
+        "Joined the call, but I cannot hear you: set transcribe.enable."
     );
 }
 

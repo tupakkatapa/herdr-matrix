@@ -223,7 +223,7 @@ impl Bot {
     /// answer; anything but `on` or `off` says which.
     fn set_transcript(&mut self, rest: &str, to: To) -> Result<()> {
         if self.deps.transcribe.is_none() {
-            self.say("Voice messages are not set up: set transcribe.model.", to)?;
+            self.say("Voice messages are not set up: set transcribe.enable.", to)?;
             return Ok(());
         }
         let calls = self.deps.calls.is_some();

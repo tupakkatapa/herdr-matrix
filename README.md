@@ -10,7 +10,7 @@ A Matrix chat with the coding agents that [herdr](https://github.com/ogulcanceli
 - **One chat, one agent at a time**: what you write goes to the attached agent. What it says comes back as it works.
 - **Away notices**: after `!away`, every agent that stops or waits on a choice posts in the chat.
 - **Choices**: questions and permission prompts come as numbered lists. Tap a number to answer.
-- **Files and voice**: pictures and files go to the agent. Once you set [`transcribe.model`](docs/REFERENCE.md#voice-model), voice messages are transcribed and count as written. `!transcript on` shows their text, and in a call both what you say and the answer. With [`speak.enable`](docs/REFERENCE.md#spoken-answers), `!speak voice` speaks the answer to a voice message, and `!speak on` speaks every answer.
+- **Files and voice**: pictures and files go to the agent. With [`transcribe.enable`](docs/REFERENCE.md#voice-model), voice messages are transcribed and count as written. `!transcript on` shows their text, and in a call both what you say and the answer. With [`speak.enable`](docs/REFERENCE.md#spoken-answers), `!speak voice` speaks the answer to a voice message, and `!speak on` speaks every answer.
 - **Calls** (experimental): call the bot in a chat, talk to the agent and hear its answer. While you are in the call, the agent's answer to a typed message or a timer is said too. A permission prompt still needs a tap or a typed answer. See [Set up calls](#set-up-calls).
 - **Record**: [`record.enable`](docs/REFERENCE.md#record-of-the-turns) keeps a local record of the turns.
 - **Replies, threads, edits and deletions**: a reply goes to the agent of its message. A message in a thread gets its answer in that thread. An edit or a deletion of your message reaches the agent that got it.
@@ -176,27 +176,23 @@ Calls are experimental. The bot joins a call that you start in Element X, hears 
    - Delayed events (MSC4140) on the homeserver are optional. Without them, the bot's membership outlasts a crash of the bot by up to 4 hours.
    - Outbound network from the bot's host to the media server. The call helper connects to it.
 
-2. **Set the options.** `call.serviceUrl` is the `livekit_service_url` of step 1. It must be `https://`, or `http://` on the bot's host. Evaluation refuses `call.enable` without `call.serviceUrl`, `transcribe.model` and `transcribe.vad`, and warns without `speak.enable`.
+2. **Set the options.** `call.livekitServiceUrl` is the `livekit_service_url` of step 1. It must be `https://`, or `http://` on the bot's host. Evaluation refuses `call.enable` without `call.livekitServiceUrl` and `transcribe.enable`, and warns without `speak.enable`. The whisper model and the VAD model have pinned defaults.
 
    ```nix
    programs.herdr.matrix = {
+     transcribe = {
+       enable = true;
+       gpuDevice = 0; # optional: hear on the first GPU, with the Vulkan build of whisper.cpp
+       vocabularyFile = "/run/agenix/herdr-matrix-vocabulary"; # optional
+       language = "en"; # optional: the default, "auto", detects the language
+     };
+     speak.enable = true;
      call = {
        enable = true;
-       serviceUrl = "https://matrix-rtc.example.org/livekit/jwt";
+       livekitServiceUrl = "https://matrix-rtc.example.org/livekit/jwt";
        silence = 1.5; # optional: the pause in seconds that does not end your turn
        unfinishedSilence = 3; # optional: the same, after words with no full stop
      };
-     transcribe = {
-       model = {
-         url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin";
-         hash = "sha256-G+OpsgY4Z7k35k4ux0gzZKeZF+FX+pjF2UtcH//qmHs=";
-       };
-       vad = {
-         url = "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v6.2.0.bin";
-         hash = "sha256-KqJpt4XutTqCmDogUB3ffB2cSOM6tjpBORrGyff7aYc=";
-       };
-     };
-     speak.enable = true;
      record = { # optional: a local record of each turn
        enable = true;
        keepDays = 30;
@@ -211,7 +207,7 @@ Calls are experimental. The bot joins a call that you start in Element X, hears 
    - The call plays two short blips and says "Hello. You talk to <agent>."
    - Talk, then pause. A cue of two soft notes plays when the agent gets what you said. The call then says the answer.
 
-   When the bot does not join, the chat says why. When `call.serviceUrl` is not the service of your call, the chat says `Could not join the call: its service <url> is not call.serviceUrl`: set `call.serviceUrl` to that `<url>`. See [Troubleshooting](docs/REFERENCE.md#troubleshooting).
+   When the bot does not join, the chat says why. When `call.livekitServiceUrl` is not the service of your call, the chat says `Could not join the call: its service <url> is not call.livekitServiceUrl`: set `call.livekitServiceUrl` to that `<url>`. See [Troubleshooting](docs/REFERENCE.md#troubleshooting).
 
 [Calls](docs/REFERENCE.md#calls) gives the rules, and [SECURITY.md](docs/SECURITY.md#calls) the trust model.
 

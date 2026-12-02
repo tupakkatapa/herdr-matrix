@@ -386,7 +386,7 @@ let
       a.prompts)
     cfg.matrix.agents);
   models = "${stateDir}/models";
-  transcribes = cfg.matrix.transcribe.model != null;
+  transcribes = cfg.matrix.transcribe.enable;
   speaks = cfg.matrix.speak.enable;
   # One `Environment=` entry, quoted, with `%` kept from specifier expansion
   env = name: value: "\"${name}=${lib.replaceStrings [ "\\" "\"" "%" ] [ "\\\\" "\\\"" "%%" ] value}\"";
@@ -455,6 +455,11 @@ let
   };
 in
 {
+  imports = [
+    (lib.mkRenamedOptionModule [ "programs" "herdr" "matrix" "transcribe" "gpu" ] [ "programs" "herdr" "matrix" "transcribe" "gpuDevice" ])
+    (lib.mkRenamedOptionModule [ "programs" "herdr" "matrix" "call" "serviceUrl" ] [ "programs" "herdr" "matrix" "call" "livekitServiceUrl" ])
+  ];
+
   options.programs.herdr = {
     matrix = {
       enable = lib.mkEnableOption "a Matrix chat with the herdr agents, the user service `herdr-matrix`";
@@ -522,16 +527,28 @@ in
         default = true;
         description = "Put {option}`programs.herdr.matrix.displayName` before the agent's name in the name of the user of an agent's own chat (`!chat`), as `herdr · repo`. Off, the name is the agent's alone. The name follows the agent when it changes. An agent's {option}`programs.herdr.matrix.agents.<name>.prefix` replaces it.";
       };
+      transcribe.enable = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = ''
+          Transcribe the owner's voice messages and what he says in a call, with whisper.cpp.
+          Off, voice messages are refused, and the other `transcribe` options do nothing.
+        '';
+      };
       transcribe.model = lib.mkOption {
-        type = lib.types.nullOr download;
-        default = null;
+        type = download;
+        default = {
+          url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin";
+          hash = "sha256-OUIhcJzVrR9AxG5gMcphvOiJMebgiMGIKUxtWlX/p+I=";
+        };
         example = {
           url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin";
           hash = "sha256-G+OpsgY4Z7k35k4ux0gzZKeZF+FX+pjF2UtcH//qmHs=";
         };
         description = ''
-          A whisper.cpp ggml model that transcribes the owner's voice messages and what he says in a call, downloaded by the `herdr-matrix-models` service.
-          Without one, voice messages are refused; while it downloads, they are refused with a note saying so, and a call cannot hear him yet.
+          The whisper.cpp ggml model, downloaded by the `herdr-matrix-models` service.
+          The default is large-v3-turbo, quantized to q5_0. It has 4 decoder layers, so a CPU runs it too, and it hears speech in a second language well.
+          While it downloads, voice messages are refused with a note saying so, and a call cannot hear the owner yet.
         '';
       };
       transcribe.language = lib.mkOption {
@@ -551,15 +568,14 @@ in
       };
       transcribe.vad = lib.mkOption {
         type = lib.types.nullOr download;
-        default = null;
-        example = {
+        default = {
           url = "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v6.2.0.bin";
           hash = "sha256-KqJpt4XutTqCmDogUB3ffB2cSOM6tjpBORrGyff7aYc=";
         };
         description = ''
           A Silero VAD model for whisper.cpp, downloaded by the `herdr-matrix-models` service.
           With one, whisper.cpp hears only speech: silence and noise give no invented text, and a stretch without speech is left out.
-          While it downloads, voice messages and calls are heard without it.
+          While it downloads, voice messages and calls are heard without it. `null` turns it off.
           {option}`programs.herdr.matrix.call.enable` needs it: in a call the microphone is open all the time.
         '';
       };
@@ -568,18 +584,20 @@ in
         default = true;
         description = "Mark each word that whisper.cpp is unsure of as `[word?]`, so that the agent can check it against the context.";
       };
-      transcribe.package = lib.mkPackageOption pkgs "whisper-cpp" {
-        extraDescription = "Set a build with GPU support, for example `pkgs.whisper-cpp.override { vulkanSupport = true; }`, together with {option}`programs.herdr.matrix.transcribe.gpu`.";
+      transcribe.package = lib.mkOption {
+        type = lib.types.package;
+        default = if cfg.matrix.transcribe.gpuDevice != null then pkgs.whisper-cpp.override { vulkanSupport = true; } else pkgs.whisper-cpp;
+        defaultText = lib.literalExpression "if config.programs.herdr.matrix.transcribe.gpuDevice != null then pkgs.whisper-cpp.override { vulkanSupport = true; } else pkgs.whisper-cpp";
+        description = "The whisper.cpp build. The default is the Vulkan build when {option}`programs.herdr.matrix.transcribe.gpuDevice` is set, else the CPU build. A package set here is used as it is.";
       };
-      transcribe.gpu = lib.mkOption {
+      transcribe.gpuDevice = lib.mkOption {
         type = lib.types.nullOr lib.types.ints.unsigned;
         default = null;
         example = 0;
         description = ''
-          The GPU that whisper.cpp uses, by its number as `whisper-cli -dev` takes it; the first one is 0.
-          {option}`programs.herdr.matrix.transcribe.package` must be a build with GPU support.
+          The GPU that whisper.cpp uses, by its number as `whisper-cli -dev` takes it; the first one is 0. Set, it selects the Vulkan build of {option}`programs.herdr.matrix.transcribe.package`.
           A voice message or an utterance of a call that the GPU cannot hear is heard on the CPU.
-          With `null`, the bot leaves the choice to `whisper-cli`.
+          With `null`, the bot leaves the choice to `whisper-cli`, and the default build runs on the CPU.
         '';
       };
       speak.enable = lib.mkOption {
@@ -636,7 +654,7 @@ in
           defaultText = lib.literalExpression "pkgs.callPackage ./nix/packages/herdr-matrix-call { }";
           description = "The helper that carries the audio of a call. The bot starts it for each call and gives it the URL of the media server, a token, the start of the owner's identity in the call and a directory for its audio files on its stdin. The helper gets no Matrix token.";
         };
-        serviceUrl = lib.mkOption {
+        livekitServiceUrl = lib.mkOption {
           type = lib.types.nullOr lib.types.str;
           default = null;
           example = "https://matrix-rtc.example.org/livekit/jwt";
@@ -776,12 +794,12 @@ in
           message = "programs.herdr.matrix.tokenFile = null: the bot needs its as_token from tokenFile or environmentFile. Set programs.herdr.matrix.tokenFile.";
         }
         {
-          assertion = !cfg.matrix.call.enable || cfg.matrix.call.serviceUrl != null;
-          message = "programs.herdr.matrix.call.serviceUrl = null: the bot joins a call only through the authorization service of its media server. Set programs.herdr.matrix.call.serviceUrl, or set programs.herdr.matrix.call.enable = false.";
+          assertion = !cfg.matrix.call.enable || cfg.matrix.call.livekitServiceUrl != null;
+          message = "programs.herdr.matrix.call.livekitServiceUrl = null: the bot joins a call only through the authorization service of its media server. Set programs.herdr.matrix.call.livekitServiceUrl, or set programs.herdr.matrix.call.enable = false.";
         }
         {
           assertion = !cfg.matrix.call.enable || transcribes;
-          message = "programs.herdr.matrix.transcribe.model = null: the bot hears what you say in a call with whisper. Set programs.herdr.matrix.transcribe.model, or set programs.herdr.matrix.call.enable = false.";
+          message = "programs.herdr.matrix.transcribe.enable = false: the bot hears what you say in a call with whisper. Set programs.herdr.matrix.transcribe.enable = true, or set programs.herdr.matrix.call.enable = false.";
         }
         {
           assertion = !cfg.matrix.call.enable || cfg.matrix.transcribe.vad != null;
@@ -792,8 +810,8 @@ in
           message = "programs.herdr.matrix.call.unfinishedSilence = ${show cfg.matrix.call.unfinishedSilence}: it is shorter than programs.herdr.matrix.call.silence = ${show cfg.matrix.call.silence}. Set programs.herdr.matrix.call.unfinishedSilence to ${show cfg.matrix.call.silence} or more.";
         }
         {
-          assertion = cfg.matrix.call.serviceUrl == null || safeUrl cfg.matrix.call.serviceUrl;
-          message = "programs.herdr.matrix.call.serviceUrl = ${show cfg.matrix.call.serviceUrl}: the bot sends an OpenID token to it, so the URL must be https://, or http:// to localhost, 127.0.0.1 or [::1]. Use the https:// URL of the service.";
+          assertion = cfg.matrix.call.livekitServiceUrl == null || safeUrl cfg.matrix.call.livekitServiceUrl;
+          message = "programs.herdr.matrix.call.livekitServiceUrl = ${show cfg.matrix.call.livekitServiceUrl}: the bot sends an OpenID token to it, so the URL must be https://, or http:// to localhost, 127.0.0.1 or [::1]. Use the https:// URL of the service.";
         }
         {
           assertion = cfg.matrix.record.enable || cfg.matrix.record.keepDays == null;
@@ -898,6 +916,8 @@ in
           (_: ids: lib.optional (lib.length ids > 1)
             "${agentOption (lib.head ids)}.cwd = ${show cfg.matrix.agents.${lib.head ids}.cwd}: the agents ${sentence ids} work in the same folder, and the bot applies the settings of one agent per folder. Give each agent its own cwd.")
           (lib.groupBy (id: lib.removeSuffix "/" cfg.matrix.agents.${id}.cwd) (lib.attrNames cfg.matrix.agents)))
+      ++ lib.optional (!transcribes && lib.any (name: options.programs.herdr.matrix.transcribe.${name}.highestPrio < (lib.mkOptionDefault { }).priority) [ "model" "vad" "vocabularyFile" "language" "gpuDevice" ])
+        "programs.herdr.matrix.transcribe.* is set but transcribe.enable is false: transcription is off. Set programs.herdr.matrix.transcribe.enable = true."
       ++ lib.optional (cfg.matrix.call.enable && !speaks)
         "programs.herdr.matrix.speak.enable = false: the bot cannot say the answers in a call; they come as text only. Set programs.herdr.matrix.speak.enable = true."
       ++ lib.concatLists (lib.mapAttrsToList
@@ -945,8 +965,8 @@ in
           // lib.optionalAttrs (transcribes && cfg.matrix.transcribe.vocabularyFile != null) {
             HERDR_MATRIX_WHISPER_VOCABULARY = cfg.matrix.transcribe.vocabularyFile;
           }
-          // lib.optionalAttrs (transcribes && cfg.matrix.transcribe.gpu != null) {
-            HERDR_MATRIX_WHISPER_GPU = toString cfg.matrix.transcribe.gpu;
+          // lib.optionalAttrs (transcribes && cfg.matrix.transcribe.gpuDevice != null) {
+            HERDR_MATRIX_WHISPER_GPU = toString cfg.matrix.transcribe.gpuDevice;
           }
           // lib.optionalAttrs (transcribes && cfg.matrix.transcribe.vad != null) {
             HERDR_MATRIX_WHISPER_VAD = modelPath cfg.matrix.transcribe.vad;
@@ -964,8 +984,8 @@ in
             HERDR_MATRIX_CALL_SILENCE = toString cfg.matrix.call.silence;
             HERDR_MATRIX_CALL_UNFINISHED_SILENCE = toString cfg.matrix.call.unfinishedSilence;
           }
-          // lib.optionalAttrs (cfg.matrix.call.enable && cfg.matrix.call.serviceUrl != null) {
-            HERDR_MATRIX_CALL_SERVICE = cfg.matrix.call.serviceUrl;
+          // lib.optionalAttrs (cfg.matrix.call.enable && cfg.matrix.call.livekitServiceUrl != null) {
+            HERDR_MATRIX_CALL_SERVICE = cfg.matrix.call.livekitServiceUrl;
           }
           // lib.optionalAttrs cfg.matrix.record.enable {
             HERDR_MATRIX_RECORD = "${config.xdg.stateHome}/herdr-matrix/record";

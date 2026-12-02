@@ -7,12 +7,13 @@ let
     programs.herdr = {
       enable = true;
       matrix = matrix // {
+        transcribe.enable = true;
         transcribe.model = {
           url = "https://e.org/ggml.bin";
           hash = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
         };
         transcribe.vocabularyFile = "/run/words";
-        transcribe.gpu = 0;
+        transcribe.gpuDevice = 0;
       };
     };
   };
@@ -233,14 +234,15 @@ in
       test "$(cat backends)" = vulkan
       touch $out
     '';
-  # VAD and unsure marks: by default, the unit is as without them; a
-  # VAD model is downloaded beside the whisper model, its path for the bot
+  # VAD and unsure marks: without the VAD model and with the marks, the
+  # unit is as without them; a VAD model is downloaded beside the whisper
+  # model, its path for the bot
   module-transcribe =
     let
       empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
       model = { url = "https://e.org/ggml.bin"; hash = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="; };
-      withTranscribe = transcribe: eval { programs.herdr = { enable = true; matrix = matrix // { transcribe = { inherit model; } // transcribe; }; }; };
-      plain = withTranscribe { };
+      withTranscribe = transcribe: eval { programs.herdr = { enable = true; matrix = matrix // { transcribe = { enable = true; inherit model; } // transcribe; }; }; };
+      plain = withTranscribe { vad = null; };
       vadded = withTranscribe {
         vad = { url = "https://e.org/silero.bin"; inherit (model) hash; };
         markUnsure = false;
@@ -260,6 +262,80 @@ in
       if grep -qF restart ${plain.systemd.user.services.herdr-matrix-models.Service.ExecStart}; then exit 1; fi
       touch $out
     '';
+  # Transcription only with `transcribe.enable`: off, no whisper and no
+  # whisper model, and a warning when another transcribe option is set; on,
+  # the pinned model and VAD; a GPU selects the Vulkan build, unless the
+  # package is set
+  module-transcribe-enable =
+    let
+      models = "/home/u/.config/herdr/models";
+      modelUrl = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin";
+      modelSha = "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2";
+      model = "${models}/${modelSha}-ggml-large-v3-turbo-q5_0.bin";
+      vadUrl = "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v6.2.0.bin";
+      vadSha = "2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987";
+      vad = "${models}/${vadSha}-ggml-silero-v6.2.0.bin";
+      # With speech, so that the models service is there without transcription
+      withTranscribe = transcribe: eval { programs.herdr = { enable = true; matrix = matrix // { inherit transcribe; speak = { enable = true; package = server; }; }; }; };
+      off = withTranscribe { model = { url = "https://e.org/ggml.bin"; hash = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="; }; };
+      on = withTranscribe { enable = true; };
+      gpu = withTranscribe { enable = true; gpuDevice = 0; };
+      own = pkgs.writeShellScriptBin "whisper-cli" "";
+      env = config: (service config).Service.Environment;
+      vulkan = pkgs.whisper-cpp.override { vulkanSupport = true; };
+      unused = "programs.herdr.matrix.transcribe.* is set but transcribe.enable is false: transcription is off. Set programs.herdr.matrix.transcribe.enable = true.";
+      fetch = config: config.systemd.user.services.herdr-matrix-models.Service.ExecStart;
+    in
+    assert holds
+      {
+        off-no-whisper-env = !(lib.any (lib.hasPrefix "\"HERDR_MATRIX_WHISPER_") (env off));
+        off-no-whisper = !(lib.hasInfix "whisper" (path off));
+        off-warns = off.warnings == [ unused ];
+        off-each-warns = lib.all (t: (withTranscribe t).warnings == [ unused ]) [{ vad = null; } { vocabularyFile = "/w"; } { language = "en"; } { gpuDevice = 0; }];
+        off-default-no-warnings = (withTranscribe { }).warnings == [ ];
+        on-no-warnings = on.warnings == [ ] && gpu.warnings == [ ];
+        on-model = lib.elem "\"HERDR_MATRIX_WHISPER_MODEL=${model}\"" (env on);
+        on-vad = lib.elem "\"HERDR_MATRIX_WHISPER_VAD=${vad}\"" (env on);
+        on-cpu = on.programs.herdr.matrix.transcribe.package == pkgs.whisper-cpp;
+        on-no-gpu = !(lib.any (lib.hasPrefix "\"HERDR_MATRIX_WHISPER_GPU=") (env on));
+        gpu-vulkan = gpu.programs.herdr.matrix.transcribe.package == vulkan;
+        gpu-on-path = lib.hasInfix (builtins.unsafeDiscardStringContext "${vulkan}/bin") (path gpu);
+        gpu-env = lib.elem "\"HERDR_MATRIX_WHISPER_GPU=0\"" (env gpu);
+        package-kept = (withTranscribe { enable = true; gpuDevice = 0; package = own; }).programs.herdr.matrix.transcribe.package == own;
+      };
+    pkgs.runCommand "herdr-matrix-module-transcribe-enable" { } ''
+      if grep -qF e.org/ggml.bin ${fetch off}; then exit 1; fi
+      grep -qxF ${lib.escapeShellArg "${model} ${modelUrl} ${modelSha}"} ${fetch on}
+      grep -qxF ${lib.escapeShellArg "${vad} ${vadUrl} ${vadSha}"} ${fetch on}
+      touch $out
+    '';
+  # The old names of renamed options set the new ones, with a warning
+  module-renamed =
+    let
+      url = "https://rtc.example.org/livekit/jwt";
+      old = eval {
+        programs.herdr = {
+          enable = true;
+          matrix = matrix // {
+            transcribe = { enable = true; gpu = 0; };
+            call = { enable = true; package = pkgs.writeShellScriptBin "herdr-matrix-call" ""; serviceUrl = url; };
+            speak.enable = true;
+          };
+        };
+      };
+      env = (service old).Service.Environment;
+      renamed = from: to: lib.any (w: lib.hasInfix "`programs.herdr.matrix.${from}' defined in" w && lib.hasInfix "renamed to `programs.herdr.matrix.${to}'" w) old.warnings;
+    in
+    pass "herdr-matrix-module-renamed" {
+      gpu-set = old.programs.herdr.matrix.transcribe.gpuDevice == 0;
+      gpu-env = lib.elem "\"HERDR_MATRIX_WHISPER_GPU=0\"" env;
+      gpu-warns = renamed "transcribe.gpu" "transcribe.gpuDevice";
+      service-set = old.programs.herdr.matrix.call.livekitServiceUrl == url;
+      service-env = lib.elem "\"HERDR_MATRIX_CALL_SERVICE=${url}\"" env;
+      service-warns = renamed "call.serviceUrl" "call.livekitServiceUrl";
+      only-renames-warn = lib.length old.warnings == 2;
+      old-ok = ok old;
+    };
   # Calls: off, the unit is the same whatever else `call` sets; on, the
   # helper, the service and the silences are in its environment. A call
   # needs the service and whisper; without a voice, a warning. A silence
@@ -267,13 +343,13 @@ in
   module-call =
     let
       model = { url = "https://e.org/ggml.bin"; hash = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="; };
-      withCall = settings: eval { programs.herdr = { enable = true; matrix = matrix // { transcribe = { inherit model; vad = model; }; } // settings; }; };
+      withCall = settings: eval { programs.herdr = { enable = true; matrix = matrix // { transcribe = { enable = true; inherit model; vad = model; }; } // settings; }; };
       helper = pkgs.writeShellScriptBin "herdr-matrix-call" "";
       url = "https://rtc.example.org/livekit/jwt";
-      call = { enable = true; package = helper; serviceUrl = url; };
+      call = { enable = true; package = helper; livekitServiceUrl = url; };
       on = withCall { inherit call; };
       plain = "http://rtc.example.org";
-      off = eval { programs.herdr = { enable = true; matrix = matrix // { call = { package = helper; serviceUrl = url; }; }; }; };
+      off = eval { programs.herdr = { enable = true; matrix = matrix // { call = { package = helper; livekitServiceUrl = url; }; }; }; };
       speakless = "programs.herdr.matrix.speak.enable = false: the bot cannot say the answers in a call; they come as text only. Set programs.herdr.matrix.speak.enable = true.";
     in
     pass "herdr-matrix-module-call" {
@@ -290,15 +366,16 @@ in
       on-ok = ok on;
       speakless-warns = on.warnings == [ speakless ];
       speaking-no-warnings = (withCall { inherit call; speak.enable = true; }).warnings == [ ];
-      default-helper = "${(withCall { call = { enable = true; serviceUrl = url; }; }).programs.herdr.matrix.call.package}" == "${self'.packages.herdr-matrix-call}";
-      needs-service = fails "programs.herdr.matrix.call.serviceUrl = null: the bot joins a call only through the authorization service of its media server. Set programs.herdr.matrix.call.serviceUrl, or set programs.herdr.matrix.call.enable = false."
+      default-helper = "${(withCall { call = { enable = true; livekitServiceUrl = url; }; }).programs.herdr.matrix.call.package}" == "${self'.packages.herdr-matrix-call}";
+      needs-service = fails "programs.herdr.matrix.call.livekitServiceUrl = null: the bot joins a call only through the authorization service of its media server. Set programs.herdr.matrix.call.livekitServiceUrl, or set programs.herdr.matrix.call.enable = false."
         (withCall { call = { enable = true; package = helper; }; });
-      needs-whisper = fails "programs.herdr.matrix.transcribe.model = null: the bot hears what you say in a call with whisper. Set programs.herdr.matrix.transcribe.model, or set programs.herdr.matrix.call.enable = false."
-        (eval { programs.herdr = { enable = true; matrix = matrix // { inherit call; }; }; });
+      needs-whisper = fails "programs.herdr.matrix.transcribe.enable = false: the bot hears what you say in a call with whisper. Set programs.herdr.matrix.transcribe.enable = true, or set programs.herdr.matrix.call.enable = false."
+        (eval { programs.herdr = { enable = true; matrix = matrix // { transcribe = { inherit model; vad = model; }; inherit call; }; }; });
       needs-vad = fails "programs.herdr.matrix.transcribe.vad = null: in a call the microphone is open all the time, and without the VAD model noise becomes invented prompts. Set programs.herdr.matrix.transcribe.vad, or set programs.herdr.matrix.call.enable = false."
-        (eval { programs.herdr = { enable = true; matrix = matrix // { transcribe.model = model; inherit call; }; }; });
-      needs-safe-service = fails "programs.herdr.matrix.call.serviceUrl = ${builtins.toJSON plain}: the bot sends an OpenID token to it, so the URL must be https://, or http:// to localhost, 127.0.0.1 or [::1]. Use the https:// URL of the service."
-        (withCall { call = call // { serviceUrl = plain; }; });
+        (eval { programs.herdr = { enable = true; matrix = matrix // { transcribe = { enable = true; vad = null; }; inherit call; }; }; });
+      default-vad-ok = ok (eval { programs.herdr = { enable = true; matrix = matrix // { transcribe.enable = true; inherit call; }; }; });
+      needs-safe-service = fails "programs.herdr.matrix.call.livekitServiceUrl = ${builtins.toJSON plain}: the bot sends an OpenID token to it, so the URL must be https://, or http:// to localhost, 127.0.0.1 or [::1]. Use the https:// URL of the service."
+        (withCall { call = call // { livekitServiceUrl = plain; }; });
     };
   # The helper runs in bubblewrap, which binds the store, what TLS and name
   # lookups read and the directory of the calls, and nothing else. The bot
@@ -312,8 +389,8 @@ in
         programs.herdr = {
           enable = true;
           matrix = matrix // {
-            transcribe = { inherit model; vad = model; };
-            call = { enable = true; package = helper; serviceUrl = "https://rtc.example.org/livekit/jwt"; };
+            transcribe = { enable = true; inherit model; vad = model; };
+            call = { enable = true; package = helper; livekitServiceUrl = "https://rtc.example.org/livekit/jwt"; };
           };
         };
       };

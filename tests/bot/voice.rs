@@ -250,7 +250,7 @@ fn voice_without_a_model() {
     t.speak("anything");
     assert_eq!(
         t.new_msgs(),
-        ["Voice messages are not set up: set transcribe.model."]
+        ["Voice messages are not set up: set transcribe.enable."]
     );
     assert!(t.heard.borrow().is_empty());
 }
@@ -960,7 +960,7 @@ fn transcript_without_a_model_is_not_set_up() {
         t.tell(word);
         assert_eq!(
             t.last_msg(),
-            "Voice messages are not set up: set transcribe.model.",
+            "Voice messages are not set up: set transcribe.enable.",
             "{word}"
         );
     }

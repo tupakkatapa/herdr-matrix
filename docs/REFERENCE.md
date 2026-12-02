@@ -70,7 +70,7 @@ The table of [Using the chat](../README.md#using-the-chat) lists the commands.
 - `!screen` shows 20 lines unless you give `n`. `!stop` works while the agent works.
 - `!exit` asks first. `!exit now` then works for that agent for 2 minutes. For another agent, or later, `!exit` asks again.
 - `!speak` works, and `!help` lists it, once [`speak.enable`](#spoken-answers) is set. `!speak` alone says which answers are spoken.
-- `!transcript` works, and `!help` lists it, once [`transcribe.model`](#voice-model) is set. `!transcript` alone says whether the text shows.
+- `!transcript` works, and `!help` lists it, once [`transcribe.enable`](#voice-model) is set. `!transcript` alone says whether the text shows.
 - [Starting agents](#starting-agents) gives the rules of `!new`, and [Away](#away) those of `!away` and `!here`. [Own chats](#own-chats) says which commands work in an own chat.
 - Small slips are understood: `!stop.`, `! stop` and `!Stop` all work. For an unknown command, the bot names the nearest one that works in that chat and is set up.
 - Other names of the commands work too. See [Also understood](#also-understood).
@@ -162,7 +162,7 @@ xdg.configFile."opencode/AGENTS.md".source = config.programs.herdr.matrix.guide;
 
 - The bot transcribes only a voice message, a recording that the client marks as one. An audio file is a file: the agent gets its path. A client that does not mark its voice messages sends files.
 - After `!transcript on`, the bot posts what it heard as a quiet notice, `🗣️ <text>`, before it acts on it. The notice is a reply to the voice message, in its thread if it has one.
-- `!transcript off` goes back to the default: no notice. The choice is for all chats, and stays after a restart of the bot. `!transcript` alone says the current choice. Without `transcribe.model`, `!transcript` answers `Voice messages are not set up: set transcribe.model.`
+- `!transcript off` goes back to the default: no notice. The choice is for all chats, and stays after a restart of the bot. `!transcript` alone says the current choice. Without `transcribe.enable`, `!transcript` answers `Voice messages are not set up: set transcribe.enable.`
 - In a call, `!transcript` also decides whether the chat shows the agent's answer to what you said. See [Speaking](#speaking).
 - The notice also comes after `!transcript off` when the text became a key or a command: `🗣️ <text> → <key or command>`.
 - The text of the notice is in italics. An unsure word `[word?]` is upright and bold. A key or a command is code. Marks such as `*` in what you said stay as they are.
@@ -183,47 +183,35 @@ xdg.configFile."opencode/AGENTS.md".source = config.programs.herdr.matrix.guide;
 
 ### Voice model
 
-The bot transcribes your voice messages, and what you say in a call, with whisper.cpp. It handles the text as if you wrote it. Set a model to turn it on:
+The bot transcribes your voice messages, and what you say in a call, with whisper.cpp. It handles the text as if you wrote it. Set `transcribe.enable` to turn it on:
 
 ```nix
 programs.herdr.matrix.transcribe = {
-  model = {
-    url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin";
-    hash = "sha256-G+OpsgY4Z7k35k4ux0gzZKeZF+FX+pjF2UtcH//qmHs=";
-  };
-  language = "en"; # default: "auto", which detects the language
+  enable = true;
+  gpuDevice = 0; # optional: hear on the first GPU
   vocabularyFile = "/run/agenix/herdr-matrix-vocabulary"; # optional
-  vad = { # optional
-    url = "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v6.2.0.bin";
-    hash = "sha256-KqJpt4XutTqCmDogUB3ffB2cSOM6tjpBORrGyff7aYc=";
-  };
+  language = "en"; # default: "auto", which detects the language
 };
 ```
 
+- `model` is the whisper.cpp model. The default is large-v3-turbo, quantized to q5_0. It has 4 decoder layers, so a CPU runs it too, and it hears speech in a second language well. To use another model, set its `url` and `hash`.
 - The model stays out of the Nix closure.
 - Each start of the bot starts the user service `herdr-matrix-models`. It downloads a missing model to `~/.config/herdr/models` and checks its hash. The bot looks for the model each time it hears, so it needs no restart, and a call goes on.
 - `curl` tries a download 6 times, 10 s apart, on any error. Each try takes 10 minutes at most, and goes on from the part that an earlier try downloaded.
 - When a download still fails, `herdr-matrix-models` starts again: after 30 s, and after up to 30 min when it fails again and again.
 - Watch the download with `journalctl --user -u herdr-matrix-models -f`.
-- While the model downloads, the bot refuses voice messages with a note that says so. Without `transcribe.model`, it refuses them.
+- While the model downloads, the bot refuses voice messages with a note that says so. Without `transcribe.enable`, it refuses them.
+- When `transcribe.enable` is off and another `transcribe` option is set, evaluation warns that transcription is off.
 - `language` takes what `whisper-cli -l` takes.
 - The bot takes at most 2 minutes to hear a voice message: all runs of `ffmpeg` and `whisper-cli` for it share that time.
 - `vocabularyFile` names words that whisper hears badly, such as names. Put one word or phrase on a line. `#` starts a comment. The bot gives whisper the words in file order, up to about 600 characters, and logs `vocabulary: <n> words do not fit` for the rest.
 - The bot reads the file each time it hears a voice message or an utterance of a call, so a change needs no restart. When it cannot read the file, it logs `vocabulary: <path>: <error>` and transcribes without the words.
 - Keep the file out of the Nix store when the words are private.
-- `vad` is a Silero VAD model. With it, whisper hears only speech: silence and noise give no text, such as an invented "Thank you.", and a stretch between pauses without speech is left out. `herdr-matrix-models` downloads it with the whisper model. While it downloads, the bot logs `vad: <path>: missing; voice is heard without it` and transcribes without it.
+- `vad` is a Silero VAD model, v6.2.0 by default. With it, whisper hears only speech: silence and noise give no text, such as an invented "Thank you.", and a stretch between pauses without speech is left out. `herdr-matrix-models` downloads it with the whisper model. While it downloads, the bot logs `vad: <path>: missing; voice is heard without it` and transcribes without it. `vad = null` turns it off.
 - When a run of `whisper-cli` with the VAD model fails, as with a corrupt model or a build without VAD, the bot runs it again without the model and logs `error: whisper-cli: <why>; heard again without VAD`.
-- To hear on a GPU, set `package` to a build of whisper.cpp with GPU support and `gpu` to the number of the GPU, as `whisper-cli -dev` takes it. The first GPU is 0:
-
-  ```nix
-  programs.herdr.matrix.transcribe = {
-    package = pkgs.whisper-cpp.override { vulkanSupport = true; };
-    gpu = 0;
-  };
-  ```
-
+- To hear on a GPU, set `gpuDevice` to the number of the GPU, as `whisper-cli -dev` takes it. The first GPU is 0. Then the default of `package` is the Vulkan build of whisper.cpp. A `package` that you set is used as it is.
 - When a run of `whisper-cli` on the GPU fails, the bot runs it again on the CPU and logs `error: whisper-cli: <why>; the CPU hears it`. A voice message is not lost when the GPU is absent or full.
-- Without `gpu`, the bot leaves the choice to `whisper-cli`.
+- Without `gpuDevice`, the bot leaves the choice to `whisper-cli`, and the default build runs on the CPU.
 
 ### Spoken answers
 
@@ -367,24 +355,24 @@ Experimental. You call in a chat, talk to its agent, and hear the answer. Elemen
 programs.herdr.matrix.call = {
   enable = true; # default: false
   package = callHelper; # the helper that carries the audio; default: herdr-matrix-call of this flake
-  serviceUrl = "https://matrix-rtc.example.org/livekit/jwt"; # default: null
+  livekitServiceUrl = "https://matrix-rtc.example.org/livekit/jwt"; # default: null
   silence = 1.5; # the pause in seconds that does not end a turn; default: 1.5
   unfinishedSilence = 3; # the same when it ends with no full stop; default: 3
 };
 ```
 
-- `call.enable` needs `call.serviceUrl`, `transcribe.model` and `transcribe.vad`: evaluation fails without them. Without the VAD model, noise near the open microphone becomes invented prompts. Without `speak.enable`, evaluation warns that the answers come as text only.
+- `call.enable` needs `call.livekitServiceUrl`, `transcribe.enable` and `transcribe.vad`: evaluation fails without them. `transcribe.vad` has a default. Without the VAD model, noise near the open microphone becomes invented prompts. Without `speak.enable`, evaluation warns that the answers come as text only.
 
 ### Joining
 
 - With `call.enable`, `!help` says `Call this chat to talk to the agent by voice.`
 - You start a call in the main chat or in an agent's own chat, in Element X or Element Call. The bot joins it: in the main chat as the bot, in an own chat as the user of that chat. It joins only a call that you started, and one call a chat. A second device of yours in the call starts nothing new.
 - The bot never starts or rings a call. It ignores the call memberships of everyone else, and logs the first one in each chat.
-- To join, the bot gets an OpenID token of its user, asks the service of your call for a token of the media server, and starts the helper with that token. The service must equal `serviceUrl`. The bot does not follow a redirect of the service. The media server must be `wss://`, or `ws://` to this host, as the token goes in it; else the bot says `Could not join the call: the call service named the media server <url>, which is not wss://, and not on this host`.
+- To join, the bot gets an OpenID token of its user, asks the service of your call for a token of the media server, and starts the helper with that token. The service must equal `livekitServiceUrl`. The bot does not follow a redirect of the service. The media server must be `wss://`, or `ws://` to this host, as the token goes in it; else the bot says `Could not join the call: the call service named the media server <url>, which is not wss://, and not on this host`.
 - The bot is in the call once the helper joined the room of the media server.
 - The bot tries again to join when one of these fails: the homeserver or the call service cannot be reached or fails, the helper writes an error or exits before it joined the room, or the helper does not join the room within 20 s. It tries 3 s later, then twice as long after each failure, 1 minute at most, while your membership lasts. The journal says the failure once. At the first failure, the chat says `Could not join the call yet: <why>. I try again while you are in the call.` `<why>` is the helper's error, for example `join the room: <error of LiveKit>`.
-- When the bot cannot join for another reason, it says once in that chat `Could not join the call: <why>`, for example `its service <url> is not call.serviceUrl`. A helper that cannot start at all, as when its program is missing, gives this message too. The bot tries again when you start a new call.
-- When the helper joined the room, the bot says what works as a quiet notice: `Joined the call: I hear you and say each answer.` Without `speak.enable`, it says `Joined the call: I hear you; answers come as text only.` Without `transcribe.model`, it says `Joined the call, but I cannot hear you: set transcribe.model.` Only a bot without the module can say this: evaluation refuses `call.enable` without `transcribe.model`.
+- When the bot cannot join for another reason, it says once in that chat `Could not join the call: <why>`, for example `its service <url> is not call.livekitServiceUrl`. A helper that cannot start at all, as when its program is missing, gives this message too. The bot tries again when you start a new call.
+- When the helper joined the room, the bot says what works as a quiet notice: `Joined the call: I hear you and say each answer.` Without `speak.enable`, it says `Joined the call: I hear you; answers come as text only.` Without transcription, it says `Joined the call, but I cannot hear you: set transcribe.enable.` Only a bot without the module can say this: evaluation refuses `call.enable` without `transcribe.enable`.
 - Then the bot greets you in the call with the name of the agent: "Hello. You talk to <agent>.", or "No agent is attached; say attach and its name."
 - When the model of `transcribe.model` is not there yet, or the voice server does not run, the notice says so and notifies: `Joined the call, but I cannot hear you yet: the model is still downloading.`, or `Joined the call: I hear you, but the voice is not ready yet; answers come as text until it is.` When both hold, the first notice ends with `The voice is not ready yet either.`
 - The bot leaves the call in these cases:
@@ -416,7 +404,7 @@ programs.herdr.matrix.call = {
 
 - The helper hears only you: a participant of the call whose identity starts with your user id and `:`. It does not receive the audio of the other participants. Only such a participant may receive the audio of the helper: the helper sets the subscription permissions of its track so, and updates them when a participant joins. While anyone else is in the room, the helper plays nothing, and gives `failed` for each Say line.
 - It finds speech by its level above the background noise. Speech starts after about 0.3 s of sound. A shorter sound, such as a click, is ignored. An utterance ends after 0.7 s of silence, or at 60 s. At 60 s, the helper cuts it after the quietest 10 ms of its last second, so no word is split, and the rest starts the next utterance, with a new `speaking` line.
-- whisper hears each utterance when it ends, with the settings of [Voice model](#voice-model), the vocabulary too. It hears the wav of the helper whole: ffmpeg neither converts it nor cuts it at its pauses, as the helper already did. The bot refuses a recording larger than 64 MiB, a voice message too, and copies no more of it. Without `transcribe.model`, the bot hears nothing in the call, and the journal says `<room or pane> call: no transcriber; nothing said in it is heard` once a call.
+- whisper hears each utterance when it ends, with the settings of [Voice model](#voice-model), the vocabulary too. It hears the wav of the helper whole: ffmpeg neither converts it nor cuts it at its pauses, as the helper already did. The bot refuses a recording larger than 64 MiB, a voice message too, and copies no more of it. Without transcription, the bot hears nothing in the call, and the journal says `<room or pane> call: no transcriber; nothing said in it is heard` once a call.
 - The bot drops these utterances without a notice:
   - An utterance without words, such as `[BLANK_AUDIO]` or `(silence)`.
   - Its own voice that came back through your microphone: an utterance of two words or more that holds only words of what the bot says, or said up to 1 s before the utterance ended. The journal says `<room or pane> call heard its own voice`. One word is never taken for its own voice.
@@ -637,21 +625,22 @@ These options of `programs.herdr.matrix` set voice messages, spoken answers, cal
 
 | Option | Default | What it sets |
 |---|---|---|
-| [`transcribe.model`](#voice-model) | `null`: voice messages are refused | The whisper.cpp model that hears voice messages and calls |
+| [`transcribe.enable`](#voice-model) | `false`: voice messages are refused | Transcribes voice messages and calls |
+| [`transcribe.model`](#voice-model) | `ggml-large-v3-turbo-q5_0.bin` | The whisper.cpp model |
 | [`transcribe.language`](#voice-model) | `"auto"`: whisper detects the language | The language, as `whisper-cli -l` takes it |
 | [`transcribe.vocabularyFile`](#voice-model) | `null` | A file of words that whisper hears badly, such as names |
-| [`transcribe.vad`](#voice-model) | `null` | A Silero VAD model, so whisper hears only speech. Calls need it |
+| [`transcribe.vad`](#voice-model) | `ggml-silero-v6.2.0.bin` | A Silero VAD model, so whisper hears only speech. Calls need it |
 | [`transcribe.markUnsure`](#voice-messages) | `true` | Marks an unsure word as `[word?]` |
-| [`transcribe.package`](#voice-model) | `pkgs.whisper-cpp` | The whisper.cpp build |
-| [`transcribe.gpu`](#voice-model) | `null`: `whisper-cli` chooses | The GPU that whisper uses, by its number |
+| [`transcribe.package`](#voice-model) | `pkgs.whisper-cpp`, the Vulkan build with `transcribe.gpuDevice` | The whisper.cpp build |
+| [`transcribe.gpuDevice`](#voice-model) | `null`: `whisper-cli` chooses | The GPU that whisper uses, by its number. Selects the Vulkan build |
 | [`speak.enable`](#spoken-answers) | `false` | Spoken answers, and answers said in a call |
 | [`speak.model`](#spoken-answers) | `phonon-31m-en-q8_0.gguf` | The Phonon model, a GGUF file |
 | [`speak.voice`](#spoken-answers) | Harper | The voice, a file of Phonon's voices |
 | [`speak.threads`](#spoken-answers) | `8` | The CPU threads of the voice server |
 | [`speak.package`](#spoken-answers) | `pkgs.callPackage ./nix/packages/audio-cpp { }` | The audio.cpp build |
-| [`call.enable`](#calls) | `false` | Joins the calls that you start. Needs `call.serviceUrl`, `transcribe.model` and `transcribe.vad` |
+| [`call.enable`](#calls) | `false` | Joins the calls that you start. Needs `call.livekitServiceUrl`, `transcribe.enable` and `transcribe.vad` |
 | [`call.package`](#helper-protocol) | `pkgs.callPackage ./nix/packages/herdr-matrix-call { }` | The helper that carries the audio of a call |
-| [`call.serviceUrl`](#joining) | `null` | The authorization service of the media server, as your call names it: `https://`, or `http://` on this host. The bot sends an OpenID token there only |
+| [`call.livekitServiceUrl`](#joining) | `null` | The authorization service of the media server, as your call names it: `https://`, or `http://` on this host. The bot sends an OpenID token there only |
 | [`call.silence`](#hearing) | `1.5` | The pause in seconds that does not end a turn in a call: 0.7 to 10 |
 | [`call.unfinishedSilence`](#hearing) | `3` | The same when the text ends with no full stop: 0.7 to 10, and not less than `call.silence` |
 | [`record.enable`](#record-of-the-turns) | `false` | A local record of each turn: what you say or write, the prompts from the machine, and the answers |
@@ -830,7 +819,7 @@ herdr-matrix help                           this text
 | Voice messages are refused | The model did not download. | Read `journalctl --user -u herdr-matrix-models`, then run `systemctl --user start herdr-matrix-models`. |
 | The journal shows `error: <pane> voice reply: the voice is not ready; it may still start or download` | `herdr-matrix-speak` does not run: the model or the voice did not download, or the server failed. | Read `journalctl --user -u herdr-matrix-speak -u herdr-matrix-models`, then run `systemctl --user restart herdr-matrix-speak`. |
 | The bot does not join a call, and the chat says nothing | `call.enable` is off, or the call is not in the main chat or an own chat, or someone else started it. | Set `call.enable`. Start the call yourself in the main chat or an own chat. |
-| The chat says `Could not join the call: its service <url> is not call.serviceUrl` | Your call names another authorization service than `call.serviceUrl`. | Set `call.serviceUrl` to `<url>`, then call again. |
+| The chat says `Could not join the call: its service <url> is not call.livekitServiceUrl` | Your call names another authorization service than `call.livekitServiceUrl`. | Set `call.livekitServiceUrl` to `<url>`, then call again. |
 | The chat says `Could not join the call: the call names no LiveKit service` | Your client found no LiveKit service. | Put `org.matrix.msc4143.rtc_foci` in `.well-known/matrix/client`. See [Set up calls](../README.md#set-up-calls). |
 | The chat says `Could not join the call: the call service named the media server <url>, which is not wss://, and not on this host` | The authorization service names the media server by a plain `ws://` URL on another host. | Give LiveKit a `wss://` URL in the settings of lk-jwt-service. |
 | The chat says `Could not join the call yet: cannot reach <url>/sfu/get: <why>` or `<url>/sfu/get answered <status>` | The authorization service is down or fails. The bot tries again while you are in the call. | Read the journal of lk-jwt-service. |
