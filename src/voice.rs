@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-use crate::process::{Ran, run_timed};
+use crate::process::{Ran, run_bounded};
 use crate::{Error, Result, files};
 
 /// How long ffmpeg and whisper-cli take at most for one voice message
@@ -30,6 +30,9 @@ pub struct Hearing {
     pub vad: Option<PathBuf>,
     /// Mark the words that whisper is unsure of as `[word?]`
     pub mark_unsure: bool,
+    /// The private directory that ffmpeg and whisper-cli read and write
+    /// in
+    pub work: PathBuf,
 }
 
 impl Default for Hearing {
@@ -41,6 +44,7 @@ impl Default for Hearing {
             gpu: None,
             vad: None,
             mark_unsure: false,
+            work: std::env::temp_dir().join("herdr-matrix-hear"),
         }
     }
 }
@@ -60,6 +64,30 @@ impl Default for Speaking {
             timeout: SPEAK_TIMEOUT,
         }
     }
+}
+
+/// How long the runs that heard a recording took, in ms: ffmpeg's
+/// conversion and cut, and each run of whisper-cli, true for one that
+/// failed and ran again.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Runs {
+    pub convert: u64,
+    pub cut: u64,
+    pub whisper: Vec<(u64, bool)>,
+}
+
+impl Runs {
+    /// Adds the runs of `other`.
+    pub fn add(&mut self, other: &Self) {
+        self.convert += other.convert;
+        self.cut += other.cut;
+        self.whisper.extend_from_slice(&other.whisper);
+    }
+}
+
+/// The ms since `started`.
+fn ms_since(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Hears voice messages with a whisper.cpp model, and the words of a
@@ -95,14 +123,14 @@ impl Transcriber {
         }
     }
 
-    /// What is said in the voice message `audio`, as [`whisper`] hears it.
-    /// A vocabulary that cannot be read is logged once and left out. A VAD
-    /// model that is not there yet is logged once; whisper hears without
-    /// it.
+    /// What is said in the voice message `audio`, or in the utterance of a
+    /// call, `whole`, as [`whisper`] hears it, and its runs. A vocabulary that cannot be read is logged once and
+    /// left out. A VAD model that is not there yet is logged once; whisper
+    /// hears without it.
     ///
     /// # Errors
     /// [`Error::Refused`] while the model downloads; else as [`whisper`].
-    pub fn hear(&self, audio: &Path) -> Result<String> {
+    pub fn hear(&self, audio: &Path, whole: bool) -> Result<(String, Runs)> {
         if !self.model.exists() {
             return Err(Error::Refused(
                 "the model is still downloading; try again in a few minutes".into(),
@@ -144,6 +172,7 @@ impl Transcriber {
             &self.model.to_string_lossy(),
             &self.language,
             &hint,
+            whole,
             &*self.log,
         )
     }
@@ -232,7 +261,7 @@ pub fn run_tool(program: &Path, args: &[&str], timeout: Duration) -> Result<Ran>
         .file_name()
         .map_or_else(|| program.to_string_lossy(), |n| n.to_string_lossy())
         .into_owned();
-    let ran = run_timed(program, args, timeout)?
+    let ran = run_bounded(program, args, timeout, u64::MAX)?
         .ok_or_else(|| Error::Tool(format!("{name} timed out")))?;
     if ran.code != 0 {
         let why = ran
@@ -445,33 +474,87 @@ fn seconds(ms: u64) -> String {
 ///
 /// A run of whisper-cli with the VAD model that fails runs again without
 /// it. With a GPU set, a run that fails then runs again on the CPU. Each
-/// such failure goes to `log`.
+/// such failure goes to `log`. The text comes with its runs.
+///
+/// `audio` may be in a directory that another program writes, such as the
+/// call helper's: ffmpeg and whisper-cli work on a copy in `hearing.work`.
+/// An utterance of a call, `whole`, is already a wav that whisper-cli
+/// reads, cut at its pauses: whisper hears it as it is, with no ffmpeg.
 ///
 /// # Errors
-/// When ffmpeg or whisper-cli fails.
+/// When `audio` is not a regular file by itself, or ffmpeg or whisper-cli
+/// fails.
 pub fn whisper(
     hearing: &Hearing,
     audio: &Path,
     model: &str,
     language: &str,
     hint: &str,
+    whole: bool,
     log: &dyn Fn(&str),
-) -> Result<String> {
+) -> Result<(String, Runs)> {
     let deadline = Instant::now() + hearing.timeout;
+    let copy = private_copy(audio, &hearing.work)?;
+    let audio = copy.as_path();
     let wav = suffixed(audio, ".wav");
     let mut pieces = Vec::new();
-    let heard = split(hearing, audio, &wav, &mut pieces, deadline).and_then(|whole| {
-        let inputs: Vec<&Path> = if whole {
-            vec![&wav]
-        } else {
-            pieces.iter().map(PathBuf::as_path).collect()
+    let mut runs = Runs::default();
+    let split = if whole {
+        Ok(None)
+    } else {
+        split(hearing, audio, &wav, &mut pieces, &mut runs, deadline).map(Some)
+    };
+    let heard = split.and_then(|one| {
+        let inputs: Vec<&Path> = match one {
+            None => vec![audio],
+            Some(true) => vec![&wav],
+            Some(false) => pieces.iter().map(PathBuf::as_path).collect(),
         };
-        transcribe(hearing, &inputs, model, language, hint, log, deadline)
+        let said = transcribe(hearing, &inputs, model, language, hint, log, deadline);
+        said.map(|(text, whisper)| {
+            runs.whisper = whisper;
+            text
+        })
     });
-    let removed = remove_all(std::iter::once(&wav).chain(&pieces));
+    let removed = remove_all([&copy, &wav].into_iter().chain(&pieces));
     let heard = heard?;
     removed?;
-    Ok(heard)
+    Ok((heard, runs))
+}
+
+/// The largest recording the bot hears, a voice message or an utterance
+/// of a call, in bytes
+pub const AUDIO_MAX: u64 = 64 << 20;
+
+/// A copy of `audio` in `dir`, a private directory. `audio` is opened as a
+/// regular file and never through a symlink. One larger than [`AUDIO_MAX`]
+/// is refused, also one that grows past it while it is copied.
+fn private_copy(audio: &Path, dir: &Path) -> Result<PathBuf> {
+    let from = files::open_inside(audio.parent().unwrap_or(audio), audio)?;
+    let too_big = || {
+        Error::Refused(format!(
+            "the recording is larger than {} MiB",
+            AUDIO_MAX >> 20
+        ))
+    };
+    if from.metadata()?.len() > AUDIO_MAX {
+        return Err(too_big());
+    }
+    let mut from = std::io::Read::take(from, AUDIO_MAX + 1);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64();
+    let name = audio.file_name().unwrap_or_default().to_string_lossy();
+    let copy = files::store(dir, now, &name, &mut |to| {
+        std::io::copy(&mut from, to)?;
+        Ok(())
+    })?;
+    if fs::metadata(&copy)?.len() > AUDIO_MAX {
+        files::remove(&copy)?;
+        return Err(too_big());
+    }
+    Ok(copy)
 }
 
 /// Removes those of `files` that are there; the first failure is the
@@ -490,14 +573,17 @@ fn remove_all<'a>(files: impl IntoIterator<Item = &'a PathBuf>) -> Result<()> {
 
 /// Converts `audio` to `wav` and cuts each stretch of speech in it to a
 /// file in `pieces`; true when the one stretch is the whole `wav`, with no
-/// pieces. Each run of ffmpeg ends by `deadline`.
+/// pieces. Each run of ffmpeg ends by `deadline`, and its time goes to
+/// `runs`.
 fn split(
     hearing: &Hearing,
     audio: &Path,
     wav: &Path,
     pieces: &mut Vec<PathBuf>,
+    runs: &mut Runs,
     deadline: Instant,
 ) -> Result<bool> {
+    let started = Instant::now();
     let wav_arg = wav.to_string_lossy().into_owned();
     let filter = format!("silencedetect=noise={NOISE}:d={PAUSE},ametadata=mode=print:file=-");
     let ran = run_tool(
@@ -524,17 +610,21 @@ fn split(
         ],
         deadline.saturating_duration_since(Instant::now()),
     )?;
+    runs.convert = ms_since(started);
     let length = fs::metadata(wav)?.len() / BYTES_PER_MS;
     let parts = stretches(&silences(&ran.stdout), length);
     if parts == [(0, length)] {
         return Ok(true);
     }
+    let started = Instant::now();
     cut(hearing, audio, &wav_arg, &parts, length, pieces, deadline)?;
+    runs.cut = ms_since(started);
     Ok(false)
 }
 
 /// What whisper-cli hears in `inputs`, one run each, all by `deadline`,
-/// joined by the mark of a pause.
+/// joined by the mark of a pause; and the time of each run, true for one
+/// that failed.
 fn transcribe(
     hearing: &Hearing,
     inputs: &[&Path],
@@ -543,7 +633,18 @@ fn transcribe(
     hint: &str,
     log: &dyn Fn(&str),
     deadline: Instant,
-) -> Result<String> {
+) -> Result<(String, Vec<(u64, bool)>)> {
+    let runs = RefCell::new(Vec::new());
+    let timed = |args: &[&str]| {
+        let started = Instant::now();
+        let ran = run_tool(
+            &hearing.whisper,
+            args,
+            deadline.saturating_duration_since(started),
+        );
+        runs.borrow_mut().push((ms_since(started), ran.is_err()));
+        ran
+    };
     let threads = std::thread::available_parallelism()
         .map_or(1, std::num::NonZero::get)
         .to_string();
@@ -568,22 +669,16 @@ fn transcribe(
         if hearing.mark_unsure {
             args.extend(["-ojf", "-of", "-"]);
         }
-        let left = || deadline.saturating_duration_since(Instant::now());
         // A VAD model that fails, such as a corrupt one or one that the build
         // cannot use, must not lose the recording
         let run = |on: &[&str]| {
             let Some(vad) = &vad else {
-                return run_tool(&hearing.whisper, &[&args[..], on].concat(), left());
+                return timed(&[&args[..], on].concat());
             };
             let with_vad = ["--vad", "-vm", vad, "-vsd", &pause, "-vp", &pad];
-            run_tool(
-                &hearing.whisper,
-                &[&args[..], on, &with_vad].concat(),
-                left(),
-            )
-            .or_else(|err| {
+            timed(&[&args[..], on, &with_vad].concat()).or_else(|err| {
                 log(&format!("error: {err}; heard again without VAD"));
-                run_tool(&hearing.whisper, &[&args[..], on].concat(), left())
+                timed(&[&args[..], on].concat())
             })
         };
         let device = hearing.gpu.map(|gpu| gpu.to_string());
@@ -610,7 +705,7 @@ fn transcribe(
             said.push(heard);
         }
     }
-    Ok(said.join(&format!(" {MARK} ")))
+    Ok((said.join(&format!(" {MARK} ")), runs.into_inner()))
 }
 
 /// What whisper-cli prints with `-ojf -of -`.

@@ -21,8 +21,10 @@ use super::{Bot, Here, RETRY_MAX, SENT_MAX, STALE, SYNC_TURN, To, due};
 use crate::matrix::{Api as _, As, ENCRYPTED, Inbound, Media, SYNC_WAIT, Sync, What};
 use crate::state::{Chat, Thread};
 use crate::{Error, Result};
+pub(super) use deliver::NO_AGENT_LINE;
 use held::files_prompt;
 use helpers::fold_edits;
+pub(super) use voice::typed;
 
 /// What a message from the chat became for its agent, or what a note of
 /// the owner tells it.
@@ -215,8 +217,9 @@ impl Kept {
 }
 
 /// A message of the owner on its way to an agent: the events it carries,
-/// each with its own text; what kind it is; and the quote of the message it
-/// replies to.
+/// each with its own text; what kind it is; the quote of the message it
+/// replies to; its turn in the record; and what the owner said in a call
+/// that the chat did not show.
 #[derive(Clone, Copy)]
 struct Message<'a> {
     events: &'a [(String, String)],
@@ -224,13 +227,35 @@ struct Message<'a> {
     kind: Delivery,
     chat: Option<&'a Chat>,
     quote: Option<&'a str>,
+    record: Option<&'a str>,
+    unshown: Option<&'a str>,
+}
+
+/// How a text of the owner came: its kind, its turn in the record, and
+/// what the chat did not show of what he said in a call.
+#[derive(Clone, Copy)]
+struct How<'a> {
+    kind: Delivery,
+    record: Option<&'a str>,
+    unshown: Option<&'a str>,
+}
+
+impl How<'_> {
+    fn of(kind: Delivery) -> Self {
+        Self {
+            kind,
+            record: None,
+            unshown: None,
+        }
+    }
 }
 
 impl Bot {
     /// New messages in the chat, then in each agent's own chat; an agent's
     /// own chat user sees only its own room. The first sync of a chat skips
-    /// history. While a turn is under way, the wait is short. The calls are
-    /// kept up after it, whether it failed or not.
+    /// history. While a turn is under way or the bot is in a call, the wait
+    /// is short, and it ends when what the owner said in a call is due. The
+    /// calls are kept up after it, whether it failed or not.
     ///
     /// # Errors
     /// When Matrix or herdr fails.
@@ -243,11 +268,12 @@ impl Bot {
 
     fn sync_chats(&mut self) -> Result<()> {
         let first = self.state.since.is_none();
-        let wait = if self.state.pending.is_empty() {
+        let wait = if self.state.pending.is_empty() && !self.in_call() {
             SYNC_WAIT
         } else {
             SYNC_TURN
         };
+        let wait = self.heard_due().map_or(wait, |due| wait.min(due));
         let mut resp = self
             .matrix
             .sync(self.state.since.as_deref(), As::Bot, wait)?;

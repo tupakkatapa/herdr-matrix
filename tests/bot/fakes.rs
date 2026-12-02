@@ -12,6 +12,7 @@ use herdr_matrix::herdr::Herdr;
 use herdr_matrix::kind::Turn;
 use herdr_matrix::matrix::{Matrix, Source, quote};
 use herdr_matrix::state::{Away, Store};
+use herdr_matrix::voice::Runs;
 use herdr_matrix::{Error, Result};
 use indexmap::IndexMap;
 use serde_json::{Value, json};
@@ -818,12 +819,17 @@ impl T {
                     }
                     Ok(answers.borrow().get(&ask.agent.pane_id).cloned())
                 }),
-                transcribe: Some(Box::new(move |path| {
+                transcribe: Some(Box::new(move |path, _| {
                     heard.borrow_mut().push(std::fs::read(path)?);
-                    Ok(transcript.borrow().clone())
+                    Ok((transcript.borrow().clone(), Runs::default()))
                 })),
                 speak: None,
+                sleep: Box::new({
+                    let clock = self.clock.clone();
+                    move |wait| clock.set(clock.get() + wait.as_secs_f64())
+                }),
                 speak_ready: Box::new(|| true),
+                hear_ready: Box::new(|| true),
                 log: Box::new(move |line| lines.borrow_mut().push(line.to_owned())),
                 files: self.dir.path().join("files"),
                 workspace: self.dir.path().join("ws"),
@@ -836,6 +842,7 @@ impl T {
                 reactions: Some(self.reactions()),
                 agents: Vec::new(),
                 calls: None,
+                record: None,
             },
         )
     }

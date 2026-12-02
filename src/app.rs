@@ -5,13 +5,14 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::bot::{AgentSettings, Bot, Deps};
+use crate::bot::{AgentSettings, Bot, Deps, RESTART_EVERY, Record};
 use crate::commands::emoji;
 use crate::helper::{self, Calls};
 use crate::inbox::{self, Prompt, Reaction, Upload};
-use crate::matrix::{Http, post_json};
+use crate::matrix::{Api as _, As, Http, post_json};
 use crate::state::Store;
 use crate::voice::{self, Hearing, Speaker, Speaking, Transcriber};
 use crate::{Error, Result};
@@ -53,6 +54,12 @@ pub struct Settings {
     pub call_helper: Option<PathBuf>,
     /// The authorization service of the media server that a call may name
     pub call_service: Option<String>,
+    /// The silence after which what the owner said in a call goes to the
+    /// agent, and the same after a text that ends with no full stop
+    pub call_silence: Duration,
+    pub call_unfinished_silence: Duration,
+    /// The local record of the turns; none keeps none
+    pub record: Option<Record>,
 }
 
 impl fmt::Debug for Settings {
@@ -77,14 +84,28 @@ impl fmt::Debug for Settings {
             .field("workspace", &self.workspace)
             .field("call_helper", &self.call_helper)
             .field("call_service", &self.call_service)
+            .field("call_silence", &self.call_silence)
+            .field("call_unfinished_silence", &self.call_unfinished_silence)
+            .field("record", &self.record)
             .finish()
     }
 }
 
 /// True for an `https://` URL, or an `http://` one on this host: the
-/// token goes in clear text over plain HTTP. A URL with a user is never
-/// safe: what reads as its host may be the user.
+/// token goes in clear text over plain HTTP.
 pub(crate) fn safe_url(url: &str) -> bool {
+    secure(url, "https", "http")
+}
+
+/// True for a `wss://` URL, or a `ws://` one on this host: the token of the
+/// media server goes in clear text over plain WebSocket.
+pub(crate) fn safe_media_url(url: &str) -> bool {
+    secure(url, "wss", "ws")
+}
+
+/// True for a URL of the scheme `tls`, or of `plain` on this host. A URL
+/// with a user is never safe: what reads as its host may be the user.
+fn secure(url: &str, tls: &str, plain: &str) -> bool {
     let Ok(uri) = url.parse::<ureq::http::Uri>() else {
         return false;
     };
@@ -97,8 +118,8 @@ pub(crate) fn safe_url(url: &str) -> bool {
         .and_then(|v6| v6.strip_suffix(']'))
         .unwrap_or(host);
     match uri.scheme_str() {
-        Some("https") => true,
-        Some("http") => {
+        Some(scheme) if scheme == tls => true,
+        Some(scheme) if scheme == plain => {
             host == "localhost"
                 || host
                     .parse::<std::net::IpAddr>()
@@ -198,6 +219,8 @@ pub fn settings(env: &dyn Fn(&str) -> Option<String>) -> Result<Settings> {
             "HERDR_MATRIX_CALL_HELPER needs HERDR_MATRIX_CALL_SERVICE".into(),
         ));
     }
+    let (call_silence, call_unfinished_silence) = call_silences(env)?;
+    let record = record(env)?;
     let token = match env("HERDR_MATRIX_TOKEN") {
         None if env("CREDENTIALS_DIRECTORY").is_some() => credential(env, "token")?,
         _ => need("HERDR_MATRIX_TOKEN")?,
@@ -238,7 +261,76 @@ pub fn settings(env: &dyn Fn(&str) -> Option<String>) -> Result<Settings> {
             ),
         call_helper,
         call_service,
+        call_silence,
+        call_unfinished_silence,
+        record,
     })
+}
+
+/// The record of the turns: its directory, an absolute path, and
+/// the days it keeps a line, a whole number above 0.
+///
+/// # Errors
+/// When the directory is not absolute, or the days are no such number, or
+/// come without a directory.
+fn record(env: &dyn Fn(&str) -> Option<String>) -> Result<Option<Record>> {
+    let dir = env("HERDR_MATRIX_RECORD").filter(|dir| !dir.is_empty());
+    let days = env("HERDR_MATRIX_RECORD_KEEP_DAYS").filter(|days| !days.is_empty());
+    let keep_days = match &days {
+        None => None,
+        Some(days) => Some(days.parse().ok().filter(|d| *d > 0).ok_or_else(|| {
+            Error::Setting(format!(
+                "HERDR_MATRIX_RECORD_KEEP_DAYS {days} is not a whole number of days above 0"
+            ))
+        })?),
+    };
+    match dir {
+        Some(dir) if !dir.starts_with('/') => Err(Error::Setting(format!(
+            "HERDR_MATRIX_RECORD {dir} is not an absolute path"
+        ))),
+        Some(dir) => Ok(Some(Record {
+            dir: dir.into(),
+            keep_days,
+        })),
+        None if days.is_some() => Err(Error::Setting(
+            "HERDR_MATRIX_RECORD_KEEP_DAYS needs HERDR_MATRIX_RECORD".into(),
+        )),
+        None => Ok(None),
+    }
+}
+
+/// The silence after which what the owner said in a call goes to the
+/// agent, and the same after a text that ends with no full stop.
+///
+/// # Errors
+/// When one is not seconds within the bounds, or the second is shorter.
+fn call_silences(env: &dyn Fn(&str) -> Option<String>) -> Result<(Duration, Duration)> {
+    let silence = |name: &str, default: Duration| match env(name).filter(|s| !s.is_empty()) {
+        None => Ok(default),
+        Some(secs) => secs
+            .parse()
+            .ok()
+            .and_then(|s| Duration::try_from_secs_f64(s).ok())
+            .filter(|d| (helper::UTTERANCE_END..=helper::SILENCE_MAX).contains(d))
+            .ok_or_else(|| {
+                Error::Setting(format!(
+                    "{name} {secs} is not seconds from {} to {}",
+                    helper::UTTERANCE_END.as_secs_f64(),
+                    helper::SILENCE_MAX.as_secs()
+                ))
+            }),
+    };
+    let done = silence("HERDR_MATRIX_CALL_SILENCE", helper::SILENCE)?;
+    let unfinished = silence(
+        "HERDR_MATRIX_CALL_UNFINISHED_SILENCE",
+        helper::UNFINISHED_SILENCE.max(done),
+    )?;
+    if unfinished < done {
+        return Err(Error::Setting(
+            "HERDR_MATRIX_CALL_UNFINISHED_SILENCE is shorter than HERDR_MATRIX_CALL_SILENCE".into(),
+        ));
+    }
+    Ok((done, unfinished))
 }
 
 /// The bot as the service's environment sets it up. The
@@ -262,6 +354,7 @@ pub fn from_env(env: &dyn Fn(&str) -> Option<String>) -> Result<Bot> {
         own_chat_prefix: s.own_chat_prefix,
         agents: s.agents,
         workspace: s.workspace,
+        record: s.record,
         ..Deps::default()
     };
     // The transcriber's journal is the bot's
@@ -275,14 +368,19 @@ pub fn from_env(env: &dyn Fn(&str) -> Option<String>) -> Result<Bot> {
             gpu: s.gpu,
             vad: s.vad,
             mark_unsure: s.mark_unsure,
+            work: deps.files.join("hear"),
             ..Hearing::default()
         };
         let log = Rc::clone(&log);
-        let transcriber =
-            Transcriber::new(hearing, model.into(), language, s.vocabulary, move |line| {
-                log(line);
-            });
-        deps.transcribe = Some(Box::new(move |path| transcriber.hear(path)));
+        let model = std::path::PathBuf::from(model);
+        deps.hear_ready = Box::new({
+            let model = model.clone();
+            move || model.exists()
+        });
+        let transcriber = Transcriber::new(hearing, model, language, s.vocabulary, move |line| {
+            log(line);
+        });
+        deps.transcribe = Some(Box::new(move |path, whole| transcriber.hear(path, whole)));
     }
     if let Some(socket) = s.speak_socket {
         let speaker = Speaker::new(
@@ -294,10 +392,20 @@ pub fn from_env(env: &dyn Fn(&str) -> Option<String>) -> Result<Bot> {
         deps.speak_ready = Box::new(move || voice::ready(&socket));
     }
     if let (Some(program), Some(service)) = (s.call_helper, s.call_service) {
+        let (homeserver, token) = (s.homeserver.clone(), s.token.clone());
         deps.calls = Some(Calls {
             service,
             post: Box::new(post_json),
             start: Box::new(move |first| helper::spawn(&program, first)),
+            keep: Box::new(move |id, user| {
+                let mut http = Http::new(&homeserver, &token);
+                let (id, user) = (id.to_owned(), user.map(str::to_owned));
+                helper::keep_alive(RESTART_EVERY, move || {
+                    http.delayed(&id, user.as_deref().map_or(As::Bot, As::User), "restart")
+                })
+            }),
+            silence: s.call_silence,
+            unfinished_silence: s.call_unfinished_silence,
         });
     }
     let store = Store::new(s.state_path);
@@ -474,17 +582,27 @@ fn queue_owner(
     Ok((None, pane))
 }
 
-/// The longest wait after failures while the bot is in a call: a tick
-/// must put off the end of its membership before the homeserver ends it
-const CALL_BACKOFF_MAX: Duration = Duration::from_secs(
-    (crate::bot::LEAVE_DELAY.as_secs() - crate::bot::RESTART_EVERY.as_secs()) / 2,
-);
+/// How often a nap looks whether to stop
+const NAP_STEP: Duration = Duration::from_millis(50);
+
+/// Sleeps for `wait`, or until `stop` is set; false once it is.
+pub fn nap(wait: Duration, stop: &AtomicBool) -> bool {
+    let until = Instant::now() + wait;
+    while !stop.load(Ordering::SeqCst) {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return true;
+        }
+        std::thread::sleep(left.min(NAP_STEP));
+    }
+    false
+}
 
 /// Ticks until `sleep` says stop, waiting longer after each failure in a
-/// row; less long while `in_call`.
+/// row. A tick lasts `MIN_TICK` at least, or until the time `due` says.
 pub fn serve(
     tick: &mut dyn FnMut() -> Result<()>,
-    in_call: &dyn Fn() -> bool,
+    due: &dyn Fn() -> Option<Duration>,
     log: &dyn Fn(&str),
     sleep: &mut dyn FnMut(Duration) -> bool,
 ) {
@@ -496,18 +614,14 @@ pub fn serve(
             Err(err) => {
                 failures = failures.saturating_add(1);
                 log(&format!("error: {err}"));
-                let most = if in_call() {
-                    CALL_BACKOFF_MAX
-                } else {
-                    BACKOFF_MAX
-                };
-                let backoff = Duration::from_secs(1 << failures.min(6)).min(most);
+                let backoff = Duration::from_secs(1 << failures.min(6)).min(BACKOFF_MAX);
                 if !sleep(backoff) {
                     return;
                 }
             }
         }
-        if !sleep(MIN_TICK.saturating_sub(started.elapsed())) {
+        let rest = MIN_TICK.saturating_sub(started.elapsed());
+        if !sleep(due().map_or(rest, |due| rest.min(due))) {
             return;
         }
     }
@@ -602,6 +716,86 @@ mod tests {
     }
 
     #[test]
+    fn call_silences_are_seconds_within_bounds() {
+        let dir = TempDir::new();
+        let silences = |silence: &str, unfinished: &str| {
+            let env = env(
+                dir.path(),
+                &[
+                    ("HERDR_MATRIX_CALL_SILENCE", silence.into()),
+                    ("HERDR_MATRIX_CALL_UNFINISHED_SILENCE", unfinished.into()),
+                ],
+            );
+            settings(&|k| env.get(k).cloned())
+                .map(|s| (s.call_silence, s.call_unfinished_silence))
+                .map_err(|err| err.to_string())
+        };
+        let secs = Duration::from_secs_f64;
+        assert_eq!(silences("", ""), Ok((secs(1.5), secs(3.0))));
+        assert_eq!(silences("1.000000", "2"), Ok((secs(1.0), secs(2.0))));
+        assert_eq!(silences("5", ""), Ok((secs(5.0), secs(5.0))));
+        assert_eq!(
+            silences("0.5", ""),
+            Err("HERDR_MATRIX_CALL_SILENCE 0.5 is not seconds from 0.7 to 10".into())
+        );
+        for bad in ["11", "-1", "NaN", "soon"] {
+            assert!(silences("", bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            silences("2", "1"),
+            Err(
+                "HERDR_MATRIX_CALL_UNFINISHED_SILENCE is shorter than HERDR_MATRIX_CALL_SILENCE"
+                    .into()
+            )
+        );
+    }
+
+    #[test]
+    fn record_is_an_absolute_directory_and_whole_days() {
+        let dir = TempDir::new();
+        let record = |path: &str, days: &str| {
+            let env = env(
+                dir.path(),
+                &[
+                    ("HERDR_MATRIX_RECORD", path.into()),
+                    ("HERDR_MATRIX_RECORD_KEEP_DAYS", days.into()),
+                ],
+            );
+            settings(&|k| env.get(k).cloned())
+                .map(|s| s.record)
+                .map_err(|err| err.to_string())
+        };
+        let kept = |keep_days| {
+            Ok(Some(Record {
+                dir: "/s/spoken".into(),
+                keep_days,
+            }))
+        };
+        assert_eq!(record("", ""), Ok(None));
+        assert_eq!(record("/s/spoken", ""), kept(None));
+        assert_eq!(record("/s/spoken", "30"), kept(Some(30)));
+        assert_eq!(
+            record("spoken", ""),
+            Err("HERDR_MATRIX_RECORD spoken is not an absolute path".into())
+        );
+        for bad in ["0", "-1", "1.5", "soon"] {
+            assert_eq!(
+                record("/s/spoken", bad),
+                Err(format!(
+                    "HERDR_MATRIX_RECORD_KEEP_DAYS {bad} is not a whole number of days above 0"
+                ))
+            );
+        }
+        assert_eq!(
+            record("", "30"),
+            Err("HERDR_MATRIX_RECORD_KEEP_DAYS needs HERDR_MATRIX_RECORD".into())
+        );
+        let env = env(dir.path(), &[("HERDR_MATRIX_RECORD", "/s/spoken".into())]);
+        let bot = from_env(&|k| env.get(k).cloned()).expect("bot");
+        assert_eq!(bot.deps().record, kept(None).expect("kept"));
+    }
+
+    #[test]
     fn missing_model_is_said_to_be_downloading() {
         let dir = TempDir::new();
         let model = dir.path().join("ggml.bin");
@@ -621,7 +815,7 @@ mod tests {
         assert_eq!(s.own_chat_avatar.as_deref(), Some(Path::new("/pic.png")));
         let bot = from_env(&|k| env.get(k).cloned()).expect("bot");
         let hear = bot.deps().transcribe.as_ref().expect("a transcriber");
-        let err = hear(&dir.path().join("a.ogg")).expect_err("no model yet");
+        let err = hear(&dir.path().join("a.ogg"), false).expect_err("no model yet");
         assert!(err.to_string().contains("still downloading"), "{err}");
     }
 
@@ -1051,6 +1245,20 @@ mod tests {
     }
 
     #[test]
+    fn media_server_in_clear_only_on_this_host() {
+        for (url, ok) in [
+            ("wss://sfu.example.org", true),
+            ("ws://localhost:7880", true),
+            ("ws://[::1]:7880", true),
+            ("ws://sfu.example.org", false),
+            ("ws://localhost@evil.example", false),
+            ("https://sfu.example.org", false),
+        ] {
+            assert_eq!(safe_media_url(url), ok, "{url}");
+        }
+    }
+
+    #[test]
     fn plain_http_only_on_this_host() {
         for (url, ok) in [
             ("https://m.example.org", true),
@@ -1113,7 +1321,7 @@ mod tests {
         };
         serve(
             &mut tick,
-            &|| false,
+            &|| None,
             &|line| lines.borrow_mut().push(line.to_owned()),
             &mut sleep,
         );
@@ -1122,23 +1330,15 @@ mod tests {
     }
 
     #[test]
-    fn failures_in_a_call_wait_less_than_the_end_of_the_membership() {
-        let failures = RefCell::new(6);
-        let mut tick = || {
-            *failures.borrow_mut() -= 1;
-            Err(Error::Herdr("down".into()))
-        };
-        let mut waits = Vec::new();
-        let mut sleep = |wait: Duration| {
-            if wait >= Duration::from_secs(1) {
-                waits.push(wait);
-            }
-            *failures.borrow() > 0
-        };
-        serve(&mut tick, &|| true, &|_| {}, &mut sleep);
-        let most = crate::bot::LEAVE_DELAY.saturating_sub(crate::bot::RESTART_EVERY);
-        assert!(waits.iter().all(|w| *w < most), "{waits:?}");
-        assert_eq!(waits.len(), 6);
+    fn nap_ends_once_stop_is_set() {
+        let stop = AtomicBool::new(false);
+        let started = Instant::now();
+        assert!(nap(Duration::from_millis(60), &stop));
+        assert!(started.elapsed() >= Duration::from_millis(60));
+        stop.store(true, Ordering::SeqCst);
+        let started = Instant::now();
+        assert!(!nap(Duration::from_mins(1), &stop));
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[test]
@@ -1148,8 +1348,20 @@ mod tests {
             waits.push(wait);
             waits.len() < 3
         };
-        serve(&mut || Ok(()), &|| false, &|_| {}, &mut sleep);
+        serve(&mut || Ok(()), &|| None, &|_| {}, &mut sleep);
         assert_eq!(waits.len(), 3);
         assert!(waits.iter().all(|w| *w > Duration::ZERO && *w <= MIN_TICK));
+    }
+
+    #[test]
+    fn tick_ends_when_something_is_due() {
+        let mut waits = Vec::new();
+        let mut sleep = |wait: Duration| {
+            waits.push(wait);
+            false
+        };
+        let due = || Some(Duration::from_millis(120));
+        serve(&mut || Ok(()), &due, &|_| {}, &mut sleep);
+        assert_eq!(waits, [Duration::from_millis(120)]);
     }
 }

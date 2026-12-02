@@ -97,4 +97,5 @@ lib.mergeAttrsList (map (file: import file args) [
   ./models.nix
   ./audit.nix
   ./call-clippy.nix
+  ./call-test.nix
 ])

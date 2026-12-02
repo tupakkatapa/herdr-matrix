@@ -5,7 +5,7 @@ use super::{Delivery, HeldNote, Then};
 use crate::bot::poll::Expect;
 use crate::bot::{Bot, STALE, To, herdr_failed};
 use crate::herdr::{self, Agent, Status};
-use crate::state::{Chat, Origin};
+use crate::state::{Chat, InCall, Origin};
 use crate::{Error, Result};
 
 impl Bot {
@@ -137,7 +137,9 @@ impl Bot {
     fn note(&mut self, a: &Agent, kind: Delivery, text: &str, chat: Option<&Chat>) -> Result<bool> {
         let pane = a.pane_id.as_str();
         let turn = self.turn(a);
-        let mark = self.mark(kind);
+        // A note to a turn under way leaves that turn as it is
+        let aloud = !self.state.pending.contains_key(pane) && self.aloud(a, chat);
+        let mark = self.mark(kind, aloud);
         let herdr = self.deps.herdr.as_mut();
         match herdr::prompt(herdr, pane, &format!("{mark} {text}")) {
             Err(Error::Herdr(out)) => {
@@ -156,6 +158,7 @@ impl Bot {
             let what = Expect {
                 origin,
                 spoken: self.spoken(kind),
+                call: if aloud { InCall::Aloud } else { InCall::No },
                 ..Expect::default()
             };
             self.expect(pane, &turn, what);

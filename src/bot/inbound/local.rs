@@ -13,14 +13,14 @@ use serde_json::json;
 use super::helpers::plain_words;
 use super::{Put, Unput};
 use crate::bot::poll::Expect;
-use crate::bot::{Bot, POLL_EVERY, RETRY_MAX, SENT_MAX, STALE, Sandbox, To, due, same_dir};
+use crate::bot::{Bot, POLL_EVERY, RETRY_MAX, SENT_MAX, SPOKEN, STALE, Sandbox, To, due, same_dir};
 use crate::commands::emoji;
 use crate::files;
 use crate::herdr::{self, Agent, Status};
 use crate::inbox::{self, Prompt, Reaction, Upload};
 use crate::matrix::{Api as _, As};
 use crate::media;
-use crate::state::{Chat, Origin, Reacted};
+use crate::state::{Chat, InCall, Origin, Reacted};
 use crate::{Error, Result};
 
 /// Tries of a queued file the homeserver fails to take
@@ -620,7 +620,15 @@ impl Bot {
             return;
         }
         let turn = self.turn(a);
-        if let Err(err) = herdr::prompt(self.deps.herdr.as_mut(), pane, &prompt.text) {
+        let chat = self.state.own_chats.get(pane).cloned();
+        let slash = prompt.text.starts_with('/');
+        let aloud = !slash && self.aloud(a, chat.as_ref());
+        let text = if aloud {
+            format!("{SPOKEN} {}", prompt.text)
+        } else {
+            prompt.text.clone()
+        };
+        if let Err(err) = herdr::prompt(self.deps.herdr.as_mut(), pane, &text) {
             self.log(&format!("error: {pane} prompt: {err}"));
             self.requeue_prompt(prompt, pane, true);
             return;
@@ -628,15 +636,19 @@ impl Bot {
         taken.push((pane.to_owned(), prompt.text.clone()));
         self.log(&format!("{pane} local {}", prompt.text.chars().count()));
         self.end_choice(pane);
-        let own = self.state.own_chats.contains_key(pane);
         let origin = Origin {
-            slash: prompt.text.starts_with('/'),
-            own,
+            slash,
+            own: chat.is_some(),
             ..Origin::default()
         };
+        let record = self
+            .record_heard("machine", &prompt.text, Some(pane), chat.as_ref())
+            .map(|turn| (turn, "machine"));
         let what = Expect {
             origin,
             local: true,
+            call: if aloud { InCall::Aloud } else { InCall::No },
+            record,
             ..Expect::default()
         };
         self.expect(pane, &turn, what);

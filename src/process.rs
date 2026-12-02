@@ -1,5 +1,6 @@
 //! A program run to its end, or killed after a timeout.
 
+use std::ffi::OsStr;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -9,6 +10,19 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::{Error, Result};
+
+/// The variables of the bot's environment that a tool gets: what
+/// whisper-cli, its GPU backends, ffmpeg and sqlite3 read. No token.
+const KEPT: [&str; 4] = ["PATH", "HOME", "LANG", "XDG_DATA_DIRS"];
+/// The same by the start of their names: ggml's and the Vulkan loader's
+const KEPT_PREFIXES: [&str; 2] = ["GGML_", "VK_"];
+
+/// True for a variable that a tool gets.
+fn kept(name: &OsStr) -> bool {
+    name.to_str().is_some_and(|name| {
+        KEPT.contains(&name) || KEPT_PREFIXES.iter().any(|p| name.starts_with(p))
+    })
+}
 
 /// A finished process.
 pub struct Ran {
@@ -37,26 +51,42 @@ fn drain<R: Read + Send + 'static>(
     })
 }
 
-/// Runs a program to its end, or kills it after `timeout`: None.
+/// Runs a program with the bot's environment to its end, or kills it
+/// after `timeout`: None. herdr finds its socket by that environment.
 ///
 /// # Errors
 /// When the program cannot be started.
 pub fn run_timed(program: &Path, args: &[&str], timeout: Duration) -> Result<Option<Ran>> {
-    run_bounded(program, args, timeout, u64::MAX)
+    run(Command::new(program), program, args, timeout, u64::MAX)
 }
 
-/// `run_timed`; the program is killed once it writes more than `max` bytes
-/// to its output or its errors.
+/// Runs a tool as `run_timed` does, with only the variables of the bot's
+/// environment in `KEPT`. It is killed once it writes more than `max`
+/// bytes to its output or its errors.
 ///
 /// # Errors
-/// When the program cannot be started, or writes more than `max` bytes.
+/// When the tool cannot be started, or writes more than `max` bytes.
 pub fn run_bounded(
     program: &Path,
     args: &[&str],
     timeout: Duration,
     max: u64,
 ) -> Result<Option<Ran>> {
-    let mut child = Command::new(program)
+    let mut command = Command::new(program);
+    command
+        .env_clear()
+        .envs(std::env::vars_os().filter(|(name, _)| kept(name)));
+    run(command, program, args, timeout, max)
+}
+
+fn run(
+    mut command: Command,
+    program: &Path,
+    args: &[&str],
+    timeout: Duration,
+    max: u64,
+) -> Result<Option<Ran>> {
+    let mut child = command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -118,6 +148,43 @@ mod tests {
         .expect("started");
         assert!(ran.is_none());
         assert!(started.elapsed() < Duration::from_millis(1500));
+    }
+
+    #[test]
+    fn token_is_no_kept_variable() {
+        for name in [
+            "HERDR_MATRIX_TOKEN",
+            "CREDENTIALS_DIRECTORY",
+            "XDG_RUNTIME_DIR",
+            "HOMEX",
+        ] {
+            assert!(!kept(OsStr::new(name)), "{name}");
+        }
+        for name in ["PATH", "GGML_VK_VISIBLE_DEVICES", "VK_ICD_FILENAMES"] {
+            assert!(kept(OsStr::new(name)), "{name}");
+        }
+    }
+
+    #[test]
+    fn tool_gets_only_the_kept_variables() {
+        let ran = run_bounded(
+            Path::new("sh"),
+            &["-c", "env"],
+            Duration::from_secs(5),
+            u64::MAX,
+        )
+        .expect("ran")
+        .expect("in time");
+        // sh sets these itself
+        let shell = ["PWD", "SHLVL", "_", "OLDPWD"];
+        let names: Vec<&str> = ran
+            .stdout
+            .lines()
+            .filter_map(|line| line.split_once('=').map(|(name, _)| name))
+            .filter(|name| !shell.contains(name))
+            .collect();
+        assert!(names.contains(&"PATH"), "{names:?}");
+        assert!(names.iter().all(|name| kept(OsStr::new(name))), "{names:?}");
     }
 
     #[test]

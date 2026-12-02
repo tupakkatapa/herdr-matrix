@@ -20,9 +20,12 @@ All notable changes to this project are in this file. The format follows [Keep a
 - **Breaking:** `spawnAvatar` and `spawnPrefix` are now `ownChat.avatar` and `ownChat.prefix`. Migration: rename them.
 - **Breaking:** the bot reads `HERDR_MATRIX_OWN_CHAT_AVATAR` and `HERDR_MATRIX_OWN_CHAT_PREFIX`, not `HERDR_MATRIX_SPAWN_AVATAR` and `HERDR_MATRIX_SPAWN_PREFIX`. Migration: the module sets them. Without the module, rename them.
 - **Breaking:** `agents.<id>.name` is now `agents.<id>.displayName`. Migration: rename it.
+- **Breaking:** evaluation refuses a confined agent's `cwd` or `allow.readPaths` in or above `~/.cache/herdr-matrix` or `~/.local/state/herdr-matrix`. Migration: move the folder out of them.
+- **Breaking:** the record holds every turn, typed and from the machine too, in `~/.local/state/herdr-matrix/record`, not `spoken`. Migration: `mv ~/.local/state/herdr-matrix/spoken ~/.local/state/herdr-matrix/record`.
 - The bot speaks as "I", and says a failure as `Could not <verb>: <error>`.
 - The answer to a command is a quiet notice, also a list to pick from and an error. `<name> is ready.` notifies when no message waits for the agent.
 - Files from the chat go to `~/.cache/herdr-matrix`, and are kept 30 days.
+- A model download does not restart the bot: the bot looks for a model each time it uses one.
 
 ### Removed
 
@@ -52,8 +55,18 @@ All notable changes to this project are in this file. The format follows [Keep a
   - Pauses show as `…`, and unsure words as `[word?]`. `transcribe.markUnsure = false` turns the marks off.
   - `!transcript on` shows the text.
 - **Spoken answers**: `speak.enable`, Gradium Phonon on audio.cpp. `!speak voice` or `!speak on` turns them on. They are off by default. The first failure posts a quiet notice. A voice server that does not answer is left alone for a while, and holds up no answer.
-- **Calls** (experimental): `call.enable` and `call.serviceUrl`. Call the bot, talk to the agent, and hear the answer. The bot says at the join what works, and says in the chat why it leaves. It leaves a call that is empty for 2 minutes. After a restart, it joins your call again and keeps its membership. Evaluation fails without `call.serviceUrl` or `transcribe.model`, and warns without `speak.enable`.
-- **`[Matrix] [spoken]`** starts a prompt whose answer is spoken. The guide says how to write for the ear.
+- **Calls** (experimental): `call.enable` and `call.serviceUrl`. Call the bot in the main chat or an own chat, talk to the agent, and hear the answer. See [Set up calls](README.md#set-up-calls) and [Calls](docs/REFERENCE.md#calls).
+  - Your turn ends after a pause: `call.silence` (1.5 s), or `call.unfinishedSilence` (3 s) when what you said ends with no full stop. A key alone goes at once while a choice is open.
+  - The call says the answer to each prompt to the agent of its chat: spoken, typed, a voice message, or from the machine at a quiet moment. A turn or a choice under way at the join is said too.
+  - The bot greets you with the name of the agent. A cue marks a prompt that reached the agent, a tone each line of the bot, and a failure tone a failure.
+  - Speech over an answer lowers it. More than two words, a key or a command drop it. Fillers such as "mm-hm" go to no agent.
+  - A choice is read out. A permission prompt needs a tap or a typed answer in the chat; "cancel" works.
+  - `!transcript` decides what the chat shows of a spoken turn. The chat shows an answer that the call did not say whole.
+  - The bot tries a failed join again, starts a new helper once, and says in the chat why it leaves. It hangs up its calls when it stops, and after a restart it joins your call again.
+  - The journal times each stage of a call turn.
+  - Evaluation fails without `call.serviceUrl`, `transcribe.model` or `transcribe.vad`, and warns without `speak.enable`.
+- **Record of the turns** (`record.enable`, off by default): JSON lines of each turn through the bot, typed, spoken or from the machine, and of its answer, in `~/.local/state/herdr-matrix/record`. `record.keepDays` removes old lines. No confined agent can read it. See [SECURITY.md](docs/SECURITY.md#record-of-the-turns).
+- **`[Matrix] [spoken]`** starts a prompt whose answer is spoken, and `[spoken]` a prompt from the machine during a call. The guide says how to write for the ear.
 - **Silent turns**: a last message of `NOOP` posts nothing.
 - **Small things**:
   - `!help`, numbered `!agents`, and hints for mistyped commands. A hint names only a command that works in that chat and is set up.
@@ -84,6 +97,14 @@ All notable changes to this project are in this file. The format follows [Keep a
 - A link whose text is not its address shows its host.
 - ffmpeg opens local files only.
 - A transcript that starts with `!` or `/` runs no command and no slash command. Commands come only from the spoken words.
+- The module runs the call helper in a bubblewrap sandbox: the network, the Nix store, what TLS reads, and the directory of the calls.
+- ffmpeg and whisper-cli hear a private copy of each recording, so a symlink in the call directory leads them nowhere.
+- ffmpeg, whisper-cli and sqlite3 get no token from the bot's environment.
+- The voice server runs without network, home or devices other than the GPU, on a read-only file system.
+- The bot sends an OpenID token only to `call.serviceUrl`, and follows no redirect. The token of the media server goes only over `wss://`, or to this host.
+- In a call, the helper hears only you, and only you can receive the audio of the bot.
+- The bot drops its own voice heard back in a call, and refuses a spoken `attach` while the call plays.
+- The bot copies a recording of 64 MiB at most.
 
 ## [0.1.0]
 

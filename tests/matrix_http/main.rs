@@ -1,7 +1,7 @@
 mod server;
 
 use herdr_matrix::Error;
-use herdr_matrix::matrix::{Api as _, As, Http, Matrix as _};
+use herdr_matrix::matrix::{Api as _, As, Http, Matrix as _, post_json};
 use serde_json::json;
 use server::Server;
 use std::io::Cursor;
@@ -304,6 +304,21 @@ fn rate_limit_is_waited_out_once() {
     );
     assert!(started.elapsed() >= Duration::from_millis(50));
     assert_eq!(server.requests.lock().expect("lock").len(), 2);
+}
+
+#[test]
+fn call_service_that_redirects_is_not_followed() {
+    let target = answering(
+        200,
+        "application/json",
+        br#"{"url": "wss://x", "jwt": "J"}"#,
+    );
+    // The test server writes the type as is: a line break adds a header
+    let moved = format!("application/json\r\nLocation: {}/sfu/get", target.url);
+    let server = answering(302, &moved, b"{}");
+    let err = post_json(&format!("{}/sfu/get", server.url), &json!({})).expect_err("a redirect");
+    assert!(target.requests.lock().expect("lock").is_empty());
+    assert!(err.to_string().contains("302"), "{err}");
 }
 
 fn answering(code: u16, kind: &str, body: &[u8]) -> Server {

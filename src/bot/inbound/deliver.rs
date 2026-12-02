@@ -7,19 +7,27 @@ use indexmap::IndexMap;
 use serde_json::Value;
 
 use super::helpers::{plain_words, quoted};
-use super::{Delivery, Holder, Kept, Message, Unsent};
+use super::{Delivery, Holder, How, Kept, Message, Unsent};
 use crate::bot::poll::{Expect, Reached};
 use crate::bot::{Bot, MARK, REPLY_HINT, SENT_MAX, SPOKEN, To, herdr_failed, not_running};
 use crate::commands::{KEY_HINT, KEYS, NUMBER_KEYS, named, typed_key};
 use crate::herdr::{self, Agent, Herdr, Status};
 use crate::kind::{self, Turn};
 use crate::matrix::{Api as _, Inbound, What, unquoted};
-use crate::state::{Asked, Chat, Origin, Speaking, fingerprint};
+use crate::state::{Asked, Chat, InCall, Origin, Speaking, fingerprint};
 use crate::{Error, Result};
 
 /// What a chat says to what the owner said in a call while a choice waits
 /// that only the chat answers
 const NOT_BY_VOICE: &str = "Not sent: answer this choice in the chat.";
+/// What a call says when herdr does not take what the owner said
+const NOT_REACHED: &str = "I could not reach the agent.";
+/// What a call says when what the owner said finds no agent: none is
+/// attached, or it does not run
+pub(in crate::bot) const NO_AGENT_LINE: [&str; 2] = [
+    "No agent is attached; say attach and its name.",
+    "The agent is not running.",
+];
 
 impl Bot {
     /// A message from the owner in the chat, or in the own chat of the
@@ -30,10 +38,22 @@ impl Bot {
             None => None,
         };
         let (text, files) = match &ev.what {
-            What::Voice(media) => match self.listen(media, ev.id.as_deref(), chat.as_ref())? {
-                Some(text) => (text, None),
-                None => return Ok(()),
-            },
+            What::Voice(media) => {
+                let to = own_pane
+                    .map(str::to_owned)
+                    .or_else(|| self.replied(ev))
+                    .or_else(|| self.attached(&self.listed).map(|a| a.pane_id.clone()));
+                match self.listen(media, ev.id.as_deref(), chat.as_ref(), to.as_deref())? {
+                    Some((text, record)) => {
+                        let how = How {
+                            record: record.as_deref(),
+                            ..How::of(Delivery::Voice)
+                        };
+                        return self.route(ev, own_pane, chat.as_ref(), &text, None, how);
+                    }
+                    None => return Ok(()),
+                }
+            }
             What::File(media) => (String::new(), Some(Unsent::File(media.clone()))),
             What::Files {
                 caption,
@@ -59,15 +79,11 @@ impl Bot {
                 return Ok(());
             }
         };
-        let kind = if matches!(ev.what, What::Voice(_)) {
-            Delivery::Voice
-        } else {
-            Delivery::Prompt
-        };
-        self.route(ev, own_pane, chat.as_ref(), &text, files, kind)
+        let how = How::of(Delivery::Prompt);
+        self.route(ev, own_pane, chat.as_ref(), &text, files, how)
     }
 
-    /// The text or files of the owner's message `ev`, of `kind`, from the
+    /// The text or files of the owner's message `ev`, come as `how`, from the
     /// chat or from the own chat of the agent in pane `own_pane`: a command,
     /// else for that agent. A command that fails says so quietly, as it
     /// answers.
@@ -78,8 +94,9 @@ impl Bot {
         chat: Option<&Chat>,
         text: &str,
         files: Option<Unsent>,
-        kind: Delivery,
+        how: How,
     ) -> Result<()> {
+        let kind = how.kind;
         // A space after `!`, trailing punctuation and capitals are slips
         if let Some(command) = text.strip_prefix('!') {
             let command = command.trim_start();
@@ -91,12 +108,25 @@ impl Bot {
                 word.trim_end_matches(|c: char| c.is_ascii_punctuation())
                     .to_lowercase()
             );
+            // The voice of an agent can come back through the microphone
+            if kind == Delivery::Call && word == "!attach" && self.call_plays(chat) {
+                let said = "Not attached: say attach again when the call is quiet.";
+                self.say(said, To::chat(chat).quiet())?;
+                return Ok(());
+            }
             let ran = self.agents().and_then(|agents| {
                 let mine = own_pane.and_then(|c| agents.iter().find(|a| a.pane_id == c));
                 self.command(&word, rest.trim(), &agents, ev, own_pane, mine)
             });
-            if let Err(err) = ran {
-                self.failed(&format!("run {word}"), &err, To::chat(chat).quiet());
+            match ran {
+                Err(err) => {
+                    self.failed(&format!("run {word}"), &err, To::chat(chat).quiet());
+                    if kind == Delivery::Call {
+                        self.call_failed(chat, "command", "That did not work; see the chat.");
+                    }
+                }
+                Ok(Some(line)) if kind == Delivery::Call => self.call_line(chat, &line),
+                Ok(_) => {}
             }
             return Ok(());
         }
@@ -105,6 +135,9 @@ impl Bot {
         if let Some(own_pane) = own_pane.filter(|_| mine.is_none()) {
             let name = self.chat_agent_name(own_pane);
             self.say(&not_running(name.as_deref()), To::chat(chat))?;
+            if kind == Delivery::Call {
+                self.call_failed(chat, "agent", NO_AGENT_LINE[1]);
+            }
             return Ok(());
         }
         let item = files
@@ -116,6 +149,10 @@ impl Bot {
         };
         let Some(a) = mine.map_or_else(|| self.target(ev, &agents, Some(kept)), |a| Ok(Some(a)))?
         else {
+            if kind == Delivery::Call {
+                let line = self.no_agent_line();
+                self.call_failed(chat, "agent", line);
+            }
             return Ok(());
         };
         if let Some(files) = files {
@@ -126,6 +163,17 @@ impl Bot {
             let dir = self.files_dir(a);
             return self.hold(to, &files, ev.id.as_deref(), &dir);
         }
+        let typed;
+        let how = match how.record {
+            None if kind == Delivery::Prompt => {
+                typed = self.record_heard("text", text, Some(&a.pane_id), chat);
+                How {
+                    record: typed.as_deref(),
+                    ..how
+                }
+            }
+            _ => how,
+        };
         // A key or a written answer to a choice, and a slash command, go bare
         let quote = if a.status == Status::Blocked || text.starts_with('/') {
             None
@@ -146,9 +194,20 @@ impl Bot {
                 kind,
                 chat,
                 quote: quote.as_deref(),
+                record: how.record,
+                unshown: how.unshown,
             },
         )
         .map(|_| ())
+    }
+
+    /// What a call says when what the owner said finds no agent.
+    pub(in crate::bot) fn no_agent_line(&self) -> &'static str {
+        if self.state.attached.is_some() {
+            NO_AGENT_LINE[1]
+        } else {
+            NO_AGENT_LINE[0]
+        }
     }
 
     /// Where files from the chat for `a` go; a confined agent reads only
@@ -232,16 +291,20 @@ impl Bot {
             mut kind,
             chat,
             quote,
+            unshown,
             ..
         } = message;
         let pane = a.pane_id.as_str();
         let turn = self.turn(a);
         if kind == Delivery::Call && typed_key(text) != Some("esc") && self.not_by_voice(a, &turn) {
+            if let Some(heard) = unshown {
+                self.echo(heard, None, chat, true)?;
+            }
             self.say(NOT_BY_VOICE, To::chat(chat).pane(pane).quiet())?;
             let shown = self.state.asked.get(pane).and_then(|x| x.shown.clone());
             if self.voice_refused.get(pane) != Some(&shown) {
                 self.voice_refused.insert(pane.to_owned(), shown);
-                self.call_say(chat, NOT_BY_VOICE);
+                self.call_line(chat, NOT_BY_VOICE);
             }
             return Ok(false);
         }
@@ -286,7 +349,8 @@ impl Bot {
                 return Ok(false);
             }
         }
-        let mark = self.mark(kind);
+        let mark = self.mark(kind, self.aloud(a, chat));
+        let asked = self.now();
         let herdr = self.deps.herdr.as_mut();
         let sent = match (kind, written) {
             (Delivery::Key, _) => herdr::send_keys(herdr, pane, &key),
@@ -303,18 +367,25 @@ impl Bot {
         };
         match sent {
             Err(Error::Herdr(out)) => {
+                if let Some(heard) = unshown {
+                    self.echo(heard, None, chat, true)?;
+                }
                 let said = herdr_failed("send to", &a.name, &out);
                 self.say(&said, To::chat(chat).pane(pane))?;
+                if message.kind == Delivery::Call {
+                    self.call_failed(chat, "herdr", NOT_REACHED);
+                }
                 return Ok(false);
             }
             other => other?,
         }
-        self.delivered(a, &turn, message, kind, screen)?;
+        self.delivered(a, &turn, message, kind, screen, asked)?;
         Ok(true)
     }
 
     /// What follows `message` that reached `a` as `kind`, while `a` waited
-    /// on `turn`; `screen` when the screen of a slash command was up.
+    /// on `turn`; `screen` when the screen of a slash command was up, and
+    /// `asked` when it went to herdr.
     fn delivered(
         &mut self,
         a: &Agent,
@@ -322,6 +393,7 @@ impl Bot {
         message: Message,
         kind: Delivery,
         screen: bool,
+        asked: f64,
     ) -> Result<()> {
         let Message {
             events, text, chat, ..
@@ -357,11 +429,19 @@ impl Bot {
             own: chat.is_some(),
             ..Origin::default()
         };
-        let call = message.kind == Delivery::Call;
+        let heard = message.kind == Delivery::Call;
         let reached = if matches!(kind, Delivery::Key | Delivery::Answer) {
             Reached::Other
         } else {
             Reached::Prompt
+        };
+        // As `deliver` marked the prompt; a slash command goes bare
+        let call = if heard {
+            InCall::Heard
+        } else if reached == Reached::Prompt && !origin.slash && self.aloud(a, chat) {
+            InCall::Aloud
+        } else {
+            InCall::No
         };
         let what = Expect {
             reached,
@@ -369,10 +449,18 @@ impl Bot {
             spoken: self.spoken(message.kind),
             call,
             local: false,
+            record: message
+                .record
+                .map(|turn| (turn.to_owned(), medium(message.kind))),
+            heard: message
+                .unshown
+                .filter(|_| heard && reached == Reached::Prompt)
+                .map(str::to_owned),
         };
         self.expect(pane, turn, what);
-        if call {
+        if heard {
             self.call_cue(chat);
+            self.call_delivered(chat, asked);
         }
         self.mark_read(events.last().map(|(id, _)| id.as_str()), chat)
     }
@@ -438,10 +526,11 @@ impl Bot {
     }
 
     /// The mark of a prompt from the chat that reaches the agent as `kind`:
-    /// [`MARK`], and [`SPOKEN`] when its answer is spoken in the chat or the
-    /// call.
-    pub(super) fn mark(&self, kind: Delivery) -> String {
-        if self.deps.speak.is_some() && (kind == Delivery::Call || self.spoken(kind)) {
+    /// [`MARK`], and [`SPOKEN`] when its answer is spoken in the chat, or
+    /// said in a call: one it came from, or one it is `aloud` in.
+    pub(super) fn mark(&self, kind: Delivery, aloud: bool) -> String {
+        let said = kind == Delivery::Call || aloud;
+        if self.deps.speak.is_some() && (said || self.spoken(kind)) {
             format!("{MARK} {SPOKEN}")
         } else {
             MARK.to_owned()
@@ -550,12 +639,21 @@ impl Bot {
 
     /// The name of the agent in `pane`, as last listed, else as its own
     /// chat names it.
-    pub(super) fn known_name(&self, pane: &str) -> Option<String> {
+    pub(in crate::bot) fn known_name(&self, pane: &str) -> Option<String> {
         self.listed
             .iter()
             .find(|a| a.pane_id == pane)
             .map(|a| a.name.clone())
             .or_else(|| self.chat_agent_name(pane))
+    }
+}
+
+/// How the owner started a turn that came as `kind`, as the record says it.
+fn medium(kind: Delivery) -> &'static str {
+    match kind {
+        Delivery::Call => "call",
+        Delivery::Voice => "voice",
+        _ => "text",
     }
 }
 

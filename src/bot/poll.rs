@@ -12,13 +12,14 @@ use std::time::Duration;
 
 use super::inbound::failure;
 use super::own_chats::Why;
+use super::route::{By, Call, Facts, Part, Show, route};
 use super::{Bot, FOLLOW_UP, HOLD, Here, PENDING_TTL, Post, To, due, silent};
 use crate::Result;
 use crate::herdr::{Agent, Status};
 use crate::kind::Turn;
 use crate::matrix::{Api as _, TYPING_TIMEOUT};
 use crate::render::speech;
-use crate::state::{Chat, Origin, Pending, Speaking};
+use crate::state::{Chat, InCall, Origin, Pending, Speaking};
 use crate::voice::Audio;
 
 /// Polls and time a pane is missing before its own chat ends
@@ -30,17 +31,24 @@ const AGAIN_MAX: usize = 500;
 /// How long after an answer to a choice an agent that still waits is taken
 /// to wait on that same choice
 const ANSWERED: Duration = Duration::from_secs(2);
+/// How long after a look at the record of a call turn that ended the bot
+/// looks again, to be sure of the end
+const SURE_AGAIN: Duration = Duration::from_millis(150);
 
 /// What reached an agent, whose answer the bot waits for, from `origin`.
-/// The answer is spoken when `spoken`; it came from a call when `call`,
-/// and from the machine when `local`.
+/// The answer is spoken when `spoken`, and said in the call `call`; it
+/// came from the machine when `local`.
 #[derive(Default)]
 pub(super) struct Expect {
     pub reached: Reached,
     pub origin: Origin,
     pub spoken: bool,
-    pub call: bool,
+    pub call: InCall,
     pub local: bool,
+    /// The turn in the record, and how the owner started it
+    pub record: Option<(String, &'static str)>,
+    /// What the owner said in the call that the chat did not show
+    pub heard: Option<String>,
 }
 
 /// What reached an agent.
@@ -572,6 +580,13 @@ impl Bot {
     /// so that the last one of a turn can notify. A turn from an agent's own
     /// chat goes there. True when the turn is over.
     fn reply(&mut self, a: &Agent, agents: &[Agent]) -> Result<bool> {
+        self.reply_look(a, agents, true)
+    }
+
+    /// `reply`. A call turn that the agent ended without a new message is
+    /// sure of its end only at the second look at its record: with
+    /// `again`, that look comes `SURE_AGAIN` later in the same poll.
+    fn reply_look(&mut self, a: &Agent, agents: &[Agent], again: bool) -> Result<bool> {
         let pane = a.pane_id.as_str();
         let Some(own) = self.state.pending.get(pane).map(|w| w.origin.own) else {
             return Ok(false);
@@ -591,6 +606,10 @@ impl Bot {
         let begun = self.begun(pane, &turn)?;
         let fresh = self.take_new(a, agents, chat, &turn, begun)?;
         let held = self.waiting(pane).held.clone();
+        let call = self.waiting(pane).call == InCall::Heard;
+        if call {
+            self.time_call_turn(chat, fresh, &a.status, unread);
+        }
         match a.status {
             Status::Working => {
                 let waiting = self.waiting(pane);
@@ -616,48 +635,158 @@ impl Bot {
         let record = reader.then_some(Said { fresh, begun });
         let expired = now - waiting.at >= PENDING_TTL.as_secs_f64();
         let held = held.map(|(text, _)| text);
-        let (slash, call) = (waiting.origin.slash, waiting.call);
         let end = verdict(&waiting, held.as_deref(), record, ended, expired);
         let answered = matches!(end, End::Answer(_) | End::Above(_));
-        let said = match end {
+        match end {
+            End::Wait if again && ended && waiting.polls == 1 && waiting.call != InCall::No => {
+                (self.deps.sleep)(SURE_AGAIN);
+                self.turns.read.remove(pane);
+                return self.reply_look(a, agents, false);
+            }
             End::Wait => return Ok(false),
             End::Drop => {
                 self.done(pane)?;
                 return Ok(false);
             }
-            End::Answer(text) => self.end(pane, &waiting, |bot| {
-                if !silent(&text) {
-                    bot.post(a, "", Post::new(agents, chat).text(Some(&text)).no_hint())?;
-                    bot.speak(&text, chat, pane, &waiting);
-                }
-                Ok(())
-            }),
-            End::Above(text) => self.end(pane, &waiting, |bot| {
-                let said = format!("**{}** is done; its answer is above.", a.name);
-                bot.say(&said, To::chat(chat).pane(pane))?;
-                bot.speak(&text, chat, pane, &waiting);
-                Ok(())
-            }),
-            end @ (End::Screen | End::Done) => self.end(pane, &waiting, |bot| {
-                if end == End::Screen && slash {
-                    bot.show_screen(a, agents, chat)?;
-                } else if end == End::Screen {
-                    bot.post(a, "", Post::new(agents, chat).no_hint())?;
-                } else if !waiting.local {
-                    let done = Post::new(agents, chat).text(Some("Done.")).no_hint();
-                    bot.post(a, "", done)?;
-                }
-                if call && !slash {
-                    bot.call_say(chat, "Done.");
-                }
-                Ok(())
-            }),
+            _ => {}
+        }
+        if call {
+            self.call_turn(chat, |times, now| times.ended = Some(now));
+        }
+        let answer = match &end {
+            End::Answer(text) | End::Above(text) if !silent(text) => Some(text.clone()),
+            End::Done => Some("Done.".to_owned()),
+            _ => None,
         };
-        said?;
+        self.post_end(a, agents, chat, &waiting, end)?;
+        if call {
+            self.call_turn_over(chat);
+        }
+        if let Some((turn, text)) = waiting.record.as_deref().zip(answer) {
+            let medium = waiting.medium.as_deref().unwrap_or("text");
+            self.record_answer(turn, medium, pane, &text, chat);
+        }
         if answered && let Some((uuid, _)) = turn.messages.last() {
             self.reported.insert(pane.to_owned(), uuid.clone());
         }
         Ok(true)
+    }
+
+    /// Ends the turn `waiting` of `a`, from `chat`, as `end` says.
+    fn post_end(
+        &mut self,
+        a: &Agent,
+        agents: &[Agent],
+        chat: Option<&Chat>,
+        waiting: &Pending,
+        end: End,
+    ) -> Result<()> {
+        let pane = a.pane_id.as_str();
+        let (text, part, above) = match end {
+            End::Wait | End::Drop => return Ok(()),
+            End::Screen if waiting.origin.slash => {
+                return self.end(pane, waiting, |bot| bot.show_screen(a, agents, chat));
+            }
+            End::Screen => {
+                return self.end(pane, waiting, |bot| {
+                    bot.post(a, "", Post::new(agents, chat).no_hint())?;
+                    Ok(())
+                });
+            }
+            End::Answer(text) if silent(&text) => return self.end(pane, waiting, |_| Ok(())),
+            End::Answer(text) => (text, Part::Answer { whole: true }, false),
+            End::Above(text) => (text, Part::Answer { whole: true }, true),
+            End::Done => ("Done.".to_owned(), Part::Done, false),
+        };
+        let part = match part {
+            Part::Answer { .. } => Part::Answer {
+                whole: !speech(&text).left_out,
+            },
+            part => part,
+        };
+        let route = route(self.facts(part, waiting, chat));
+        let again = Pending {
+            called: true,
+            ..waiting.clone()
+        };
+        self.end(pane, &again, |bot| {
+            let post = Post::new(agents, chat).text(Some(&text)).no_hint();
+            if matches!(route.chat, Show::Quiet | Show::Shown)
+                && let Some(heard) = &waiting.heard
+            {
+                bot.echo(heard, None, chat, true)?;
+            }
+            match route.call {
+                _ if waiting.called => {}
+                Call::Now if route.chat != Show::Unsaid => {
+                    bot.call_say(chat, &text);
+                }
+                Call::Later => {
+                    let of = if chat.is_none() {
+                        format!(" of {}", a.name)
+                    } else {
+                        String::new()
+                    };
+                    bot.call_later(chat, &format!("From a timer{of}: {text}"));
+                }
+                Call::Now | Call::Never => {}
+            }
+            match route.chat {
+                Show::Hidden => {}
+                Show::Unsaid => {
+                    bot.call_answer(chat, pane, &text);
+                }
+                Show::Quiet => {
+                    bot.post(a, "", post.quiet())?;
+                }
+                Show::Shown if above => {
+                    let said = format!("**{}** is done; its answer is above.", a.name);
+                    bot.say(&said, To::chat(chat).pane(pane))?;
+                }
+                Show::Shown => {
+                    bot.post(a, "", post)?;
+                }
+            }
+            if route.voice {
+                bot.voice_message(&text, chat, pane);
+            }
+            Ok(())
+        })
+    }
+
+    /// What decides where `part` of the turn `waiting`, from `chat`, goes.
+    fn facts(&self, part: Part, waiting: &Pending, chat: Option<&Chat>) -> Facts {
+        Facts {
+            part,
+            call: waiting.call,
+            by: if waiting.local {
+                By::Machine
+            } else {
+                By::Owner
+            },
+            up: self.call_room(chat).is_some(),
+            transcript: self.state.transcript,
+            spoken: waiting.spoken && self.state.speaking != Speaking::Off,
+        }
+    }
+
+    /// Marks the times of the call turn in the room of `chat` as a poll saw
+    /// it: the first message of the turn when `fresh`, and when the agent
+    /// in `status` stopped; a record `unread` cannot tell that.
+    fn time_call_turn(&mut self, chat: Option<&Chat>, fresh: bool, status: &Status, unread: bool) {
+        self.call_turn(chat, |times, now| {
+            if fresh {
+                times.first.get_or_insert(now);
+            }
+            match status {
+                Status::Working => times.stopped = None,
+                Status::Blocked => {}
+                status if status.notifies() && !unread => {
+                    times.stopped.get_or_insert(now);
+                }
+                _ => {}
+            }
+        });
     }
 
     /// Ends the turn `waiting` in `pane`, then posts its end with `post`, in
@@ -701,26 +830,27 @@ impl Bot {
             return Ok(false);
         }
         self.flush(a, agents, chat)?;
-        self.ask(a, turn, Post::new(agents, chat).no_hint())?;
+        let read_out = self.ask(a, turn, Post::new(agents, chat).no_hint())?;
         if !waits {
+            let waiting = self.waiting(pane).clone();
+            let record = waiting.record.zip(waiting.medium);
+            if let Some((turn, medium)) = &record
+                && waiting.call != InCall::No
+            {
+                self.record_answer(turn, medium, pane, &read_out, chat);
+            }
+            self.choice_turns
+                .insert(pane.to_owned(), (waiting.call, record));
             self.done(pane)?;
         }
         Ok(true)
     }
 
-    /// `text` said in the call that the turn `waiting` of the agent in
-    /// `pane` came from, while the bot is in it; else as a voice message,
-    /// in the chat of the turn, when that turn is spoken. A failure is
-    /// logged. Outside a call, nothing when the bot has no voice, speaking
-    /// is off, or the text has nothing to say.
-    fn speak(&mut self, text: &str, chat: Option<&Chat>, pane: &str, waiting: &Pending) {
-        if (waiting.call && self.call_say(chat, text))
-            || self.state.speaking == Speaking::Off
-            || !waiting.spoken
-        {
-            return;
-        }
-        let said = speech(text);
+    /// `text` as a voice message in the chat of the turn of the agent in
+    /// `pane`. A failure is logged. Nothing when the bot has no voice, or
+    /// the text has nothing to say.
+    fn voice_message(&mut self, text: &str, chat: Option<&Chat>, pane: &str) {
+        let said = speech(text).said;
         let Some(speak) = self.deps.speak.as_ref().filter(|_| !said.is_empty()) else {
             return;
         };
@@ -744,7 +874,7 @@ impl Bot {
     /// Says quietly in the chat of `to` that the voice failed, the first
     /// time in a run.
     pub(super) fn speak_failed(&mut self, err: &crate::Error, to: To) {
-        if !std::mem::replace(&mut self.speak_failed, true) {
+        if self.told.insert("speak") {
             self.notice(&failure("speak the answer", err), to.quiet());
         }
     }
@@ -818,7 +948,8 @@ impl Bot {
         Ok(())
     }
 
-    /// Posts `text` quietly, unless the turn is from the machine.
+    /// Posts `text` quietly, unless `route` hides it; what the owner said
+    /// in a call that the chat did not show goes first.
     fn progress(
         &mut self,
         a: &Agent,
@@ -826,8 +957,15 @@ impl Bot {
         chat: Option<&Chat>,
         text: &str,
     ) -> Result<()> {
-        if silent(text) || self.waiting(&a.pane_id).local {
+        let waiting = self.waiting(&a.pane_id).clone();
+        let shown = route(self.facts(Part::Progress, &waiting, chat)).chat;
+        if silent(text) || shown == Show::Hidden {
             return Ok(());
+        }
+        if let Some(heard) = &waiting.heard {
+            self.echo(heard, None, chat, true)?;
+            self.waiting(&a.pane_id).heard = None;
+            self.save()?;
         }
         self.post(
             a,
@@ -878,7 +1016,8 @@ impl Bot {
     /// handles. The prompt reached its agent: a failed save is logged, not a
     /// failed delivery. What a turn under way said that the bot did not post
     /// or hold yet, and what it holds, is posted as the progress of this
-    /// one.
+    /// one. A key or an answer to a choice goes on with the call and the
+    /// record turn of the turn that the choice stopped.
     pub(super) fn expect(&mut self, pane: &str, turn: &Turn, what: Expect) {
         let Expect {
             reached,
@@ -886,6 +1025,8 @@ impl Bot {
             spoken,
             call,
             local,
+            record,
+            heard,
         } = what;
         let under_way = self.state.pending.get(pane);
         let held = under_way.and_then(|w| w.held.clone());
@@ -905,6 +1046,21 @@ impl Bot {
         } else {
             Some(turn.prompt.clone().unwrap_or_default())
         };
+        let stopped = self.choice_turns.remove(pane).unwrap_or_default();
+        let record = record.map(|(turn, medium)| (turn, medium.to_owned()));
+        let (call, record) = match reached {
+            Reached::Other => (
+                [call, under_way.map_or(InCall::No, |w| w.call), stopped.0]
+                    .into_iter()
+                    .find(|c| *c != InCall::No)
+                    .unwrap_or_default(),
+                record
+                    .or_else(|| under_way.and_then(|w| w.record.clone().zip(w.medium.clone())))
+                    .or(stopped.1),
+            ),
+            Reached::Prompt => (call, record),
+        };
+        let (record, medium) = record.unzip();
         let pending = Pending {
             seen,
             before,
@@ -915,6 +1071,9 @@ impl Bot {
             spoken,
             call,
             local,
+            record,
+            medium,
+            heard,
             ..Pending::default()
         };
         self.state.pending.insert(pane.to_owned(), pending);

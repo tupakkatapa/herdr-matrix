@@ -1,7 +1,8 @@
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use herdr_matrix::app::{Target, from_env, queue_file, queue_prompt, queue_reaction, serve};
+use herdr_matrix::app::{Target, from_env, nap, queue_file, queue_prompt, queue_reaction, serve};
 use herdr_matrix::{chats, gate};
 
 const USAGE: &str = "usage: herdr-matrix                                run the bot, as its service does
@@ -16,6 +17,25 @@ const USAGE: &str = "usage: herdr-matrix                                run the 
        herdr-matrix help                           this text";
 
 const GUIDE: &str = include_str!("../docs/guide.md");
+
+/// Set by SIGTERM and SIGINT: the bot hangs up its calls and stops
+static STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn stop(_: libc::c_int) {
+    STOP.store(true, Ordering::SeqCst);
+}
+
+/// SIGTERM and SIGINT set `STOP`.
+fn stop_on_signals() {
+    let handler = stop as extern "C" fn(libc::c_int);
+    for signal in [libc::SIGTERM, libc::SIGINT] {
+        // SAFETY: the handler only stores to an atomic, which a signal
+        // handler may do
+        unsafe {
+            libc::signal(signal, handler as libc::sighandler_t);
+        }
+    }
+}
 
 /// True for an argument after a command that asks for the usage; alone,
 /// `help` asks too.
@@ -110,14 +130,13 @@ fn run() -> anyhow::Result<ExitCode> {
     }
     let bot = std::cell::RefCell::new(from_env(&env)?);
     bot.borrow().log_start();
+    stop_on_signals();
     serve(
         &mut || bot.borrow_mut().tick(),
-        &|| bot.borrow().in_call(),
+        &|| bot.borrow().heard_due(),
         &|line| eprintln!("{line}"),
-        &mut |wait| {
-            std::thread::sleep(wait);
-            true
-        },
+        &mut |wait| nap(wait, &STOP),
     );
+    bot.borrow_mut().shutdown();
     Ok(ExitCode::SUCCESS)
 }

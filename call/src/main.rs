@@ -1,18 +1,22 @@
 use std::collections::VecDeque;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail};
 use futures_util::StreamExt as _;
 use hound::{SampleFormat, WavReader, WavSpec, WavWriter};
 use livekit::options::TrackPublishOptions;
+use livekit::participant::ParticipantTrackPermission;
 use livekit::prelude::*;
 use livekit::webrtc::audio_frame::AudioFrame;
 use livekit::webrtc::audio_source::native::NativeAudioSource;
 use livekit::webrtc::audio_source::{AudioSourceOptions, RtcAudioSource};
 use livekit::webrtc::audio_stream::native::NativeAudioStream;
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -39,6 +43,8 @@ const START_MS: u32 = 300;
 const END_MS: u32 = 700;
 /// The longest utterance, in ms; a longer one is cut
 const MAX_MS: u32 = 60_000;
+/// How far back from its limit a long utterance is cut, in ms
+const CUT_MS: u32 = 1000;
 /// What an utterance keeps before its start and after its end, in ms
 const PRE_MS: u32 = 200;
 const TAIL_MS: u32 = 200;
@@ -50,12 +56,19 @@ const FLOOR_MIN_DB: f64 = -60.0;
 /// How fast the noise floor rises, in dB a second; it falls at once
 const FLOOR_RISE_DB: f64 = 1.0;
 
-/// The notes of the cue: Hz and ms
+/// The notes of the cue that the agent works, rising: Hz and ms
 const CUE_NOTES: [(u32, u32); 2] = [(660, 110), (880, 130)];
+/// The notes of the tone that the voice cannot speak, falling and lower
+const FAILED_NOTES: [(u32, u32); 2] = [(440, 150), (294, 220)];
+/// The notes before a line of the bot: two short high blips
+const NOTICE_NOTES: [(u32, u32); 2] = [(1175, 50), (1175, 50)];
 /// The peak of the cue, of full scale
 const CUE_PEAK: i64 = 4000;
 /// The fade at each end of a note, in ms
 const CUE_FADE_MS: u32 = 10;
+/// The share of its volume that a clip keeps while the owner speaks over
+/// it, in percent
+const DUCK_PERCENT: i32 = 25;
 
 #[derive(Deserialize)]
 struct Join {
@@ -67,11 +80,22 @@ struct Join {
     dir: PathBuf,
 }
 
+/// A tone the bot asks for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Tone {
+    Working,
+    Failed,
+    Notice,
+}
+
 /// A line of the bot after the join line.
 #[derive(Debug, PartialEq)]
 enum Command {
     Say(PathBuf),
-    Cue,
+    Cue(Tone),
+    Hush,
+    /// Play at full volume again what plays ducked
+    Resume,
     Quit,
     Other,
 }
@@ -82,16 +106,69 @@ fn parse_command(line: &str) -> Command {
         say: Option<PathBuf>,
         cue: Option<String>,
         #[serde(default)]
+        hush: bool,
+        #[serde(default)]
+        resume: bool,
+        #[serde(default)]
         quit: bool,
     }
     match serde_json::from_str::<Line>(line) {
         Ok(Line { quit: true, .. }) => Command::Quit,
+        Ok(Line { hush: true, .. }) => Command::Hush,
+        Ok(Line { resume: true, .. }) => Command::Resume,
         Ok(Line {
             say: Some(path), ..
         }) => Command::Say(path),
-        Ok(Line { cue: Some(cue), .. }) if cue == "working" => Command::Cue,
+        Ok(Line { cue: Some(cue), .. }) => match cue.as_str() {
+            "working" => Command::Cue(Tone::Working),
+            "failed" => Command::Cue(Tone::Failed),
+            "notice" => Command::Cue(Tone::Notice),
+            _ => Command::Other,
+        },
         _ => Command::Other,
     }
+}
+
+/// A line of the helper to the bot.
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+enum Event {
+    Joined {
+        room: String,
+        identity: String,
+        end_ms: u32,
+        max_ms: u32,
+    },
+    Participants {
+        count: usize,
+        strangers: usize,
+    },
+    Participant {
+        identity: String,
+    },
+    Rising,
+    Fizzled,
+    Speaking,
+    Heard {
+        path: PathBuf,
+        ms: u32,
+        end: u64,
+        at: u64,
+    },
+    Lost,
+    BargeIn,
+    Said {
+        path: PathBuf,
+    },
+    Failed {
+        path: PathBuf,
+    },
+    Error {
+        message: String,
+    },
+    Reconnecting,
+    Reconnected,
+    Left,
 }
 
 #[tokio::main]
@@ -105,12 +182,16 @@ async fn main() -> ExitCode {
     }
 }
 
-fn emit(event: &Value) {
-    println!("{event}");
+fn emit(event: &Event) {
+    if let Ok(line) = serde_json::to_string(event) {
+        println!("{line}");
+    }
 }
 
 fn report(error: &anyhow::Error) {
-    emit(&json!({ "event": "error", "message": format!("{error:#}") }));
+    emit(&Event::Error {
+        message: format!("{error:#}"),
+    });
 }
 
 fn check_args(mut args: impl Iterator<Item = String>) -> Result<()> {
@@ -118,6 +199,51 @@ fn check_args(mut args: impl Iterator<Item = String>) -> Result<()> {
         bail!("unknown argument {arg}; herdr-matrix-call takes none");
     }
     Ok(())
+}
+
+/// The join line of the bot, which names an owner and a safe media server.
+fn read_join(line: &str) -> Result<Join> {
+    let join: Join = serde_json::from_str(line).context("join line")?;
+    if join.owner.is_empty() {
+        bail!("the join line names no owner");
+    }
+    if !safe_url(&join.url) {
+        bail!(
+            "the media server {} is not wss://, and not on this host",
+            join.url
+        );
+    }
+    Ok(join)
+}
+
+/// True for a `wss://` URL, or a `ws://` one to this host: the token goes
+/// in clear text over plain WebSocket. A URL with a user is never safe:
+/// what reads as its host may be the user.
+fn safe_url(url: &str) -> bool {
+    let (tls, rest) = match (url.strip_prefix("wss://"), url.strip_prefix("ws://")) {
+        (Some(rest), _) => (true, rest),
+        (None, Some(rest)) => (false, rest),
+        (None, None) => return false,
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    if tls {
+        return true;
+    }
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => authority
+            .rsplit_once(':')
+            .map_or(authority, |(host, _)| host),
+    };
+    host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// The steps of the speech detector in `ms`.
+fn steps(ms: u32) -> usize {
+    usize::try_from(ms / STEP_MS).unwrap_or(usize::MAX)
 }
 
 /// Samples in `ms` at `rate`.
@@ -140,10 +266,15 @@ fn level(samples: &[i16]) -> f64 {
 
 #[derive(Debug, PartialEq)]
 enum Heard {
+    /// A sound rose, which may become speech
+    Rising,
+    /// It fizzled out before it did
+    Fizzled,
     /// Speech started
     Started,
-    /// An utterance ended, its samples
-    Utterance(Vec<i16>),
+    /// An utterance ended: its samples, and the silence since its last
+    /// sound, in ms
+    Utterance(Vec<i16>, u32),
 }
 
 #[derive(Debug, PartialEq)]
@@ -168,6 +299,8 @@ struct Detector {
     quiet: u32,
     /// A part of a step from the last push
     partial: Vec<i16>,
+    /// The levels of the last steps, `CUT_MS` of them
+    levels: VecDeque<f64>,
 }
 
 impl Detector {
@@ -179,6 +312,7 @@ impl Detector {
             voiced: 0,
             quiet: 0,
             partial: Vec::new(),
+            levels: VecDeque::new(),
         }
     }
 
@@ -189,7 +323,15 @@ impl Detector {
         let mut heard = Vec::new();
         while self.partial.len() >= step {
             let chunk: Vec<i16> = self.partial.drain(..step).collect();
-            heard.extend(self.step(&chunk));
+            let Some(one) = self.step(&chunk) else {
+                continue;
+            };
+            // An utterance that ends while speech goes on was too long
+            let long = matches!(one, Heard::Utterance(..)) && self.phase == Phase::Speech;
+            heard.push(one);
+            if long {
+                heard.push(Heard::Started);
+            }
         }
         heard
     }
@@ -204,10 +346,15 @@ impl Detector {
         });
         let over = level - floor;
         self.samples.extend_from_slice(chunk);
+        if self.levels.len() == steps(CUT_MS) {
+            self.levels.pop_front();
+        }
+        self.levels.push_back(level);
         match self.phase {
             Phase::Silent if over >= START_DB => {
                 self.phase = Phase::Rising;
                 self.voiced = STEP_MS;
+                return Some(Heard::Rising);
             }
             Phase::Silent => self.keep_pre(),
             Phase::Rising => {
@@ -219,6 +366,7 @@ impl Detector {
                 if self.voiced == 0 {
                     self.phase = Phase::Silent;
                     self.keep_pre();
+                    return Some(Heard::Fizzled);
                 } else if self.voiced >= START_MS {
                     self.phase = Phase::Speech;
                     self.quiet = 0;
@@ -231,8 +379,11 @@ impl Detector {
                 } else {
                     self.quiet + STEP_MS
                 };
-                if self.quiet >= END_MS || millis(self.samples.len(), HEAR_RATE) >= MAX_MS {
+                if self.quiet >= END_MS {
                     return Some(self.cut());
+                }
+                if millis(self.samples.len(), HEAR_RATE) >= MAX_MS {
+                    return Some(self.cut_long());
                 }
             }
         }
@@ -246,13 +397,48 @@ impl Detector {
         }
     }
 
+    /// The utterance under way, as the audio ends; the detector starts
+    /// afresh.
+    fn end(&mut self) -> Option<Heard> {
+        self.partial.clear();
+        self.voiced = 0;
+        let heard = match self.phase {
+            Phase::Speech => Some(self.cut()),
+            Phase::Rising => Some(Heard::Fizzled),
+            Phase::Silent => None,
+        };
+        self.phase = Phase::Silent;
+        self.samples.clear();
+        heard
+    }
+
+    /// The utterance, too long to go on, cut after the quietest step of its
+    /// last `CUT_MS`, so no word is split; the rest starts the next one.
+    fn cut_long(&mut self) -> Heard {
+        let quietest = self
+            .levels
+            .iter()
+            .rev()
+            .enumerate()
+            .min_by(|a, b| a.1.total_cmp(b.1))
+            .map_or(0, |(back, _)| back);
+        let at = self
+            .samples
+            .len()
+            .saturating_sub(quietest * samples(STEP_MS, HEAR_RATE));
+        let rest = self.samples.split_off(at);
+        self.levels.clear();
+        self.quiet = 0;
+        Heard::Utterance(std::mem::replace(&mut self.samples, rest), 0)
+    }
+
     /// The utterance, with `TAIL_MS` of its closing silence.
     fn cut(&mut self) -> Heard {
         let tail = samples(self.quiet.saturating_sub(TAIL_MS), HEAR_RATE);
         self.samples
             .truncate(self.samples.len().saturating_sub(tail));
         self.phase = Phase::Silent;
-        Heard::Utterance(std::mem::take(&mut self.samples))
+        Heard::Utterance(std::mem::take(&mut self.samples), self.quiet)
     }
 }
 
@@ -308,12 +494,17 @@ fn resample(samples: &[i16], from: u32, to: u32) -> Vec<i16> {
         .collect()
 }
 
-/// The cue: two soft notes at `PLAY_RATE`.
-fn cue() -> Vec<i16> {
+/// The cue of `tone`: two soft notes at `PLAY_RATE`.
+fn cue(tone: Tone) -> Vec<i16> {
+    let notes = match tone {
+        Tone::Working => CUE_NOTES,
+        Tone::Failed => FAILED_NOTES,
+        Tone::Notice => NOTICE_NOTES,
+    };
     let rate = i64::from(PLAY_RATE);
     let fade = i64::try_from(samples(CUE_FADE_MS, PLAY_RATE)).unwrap_or(1);
     let mut out = Vec::new();
-    for (hz, ms) in CUE_NOTES {
+    for (hz, ms) in notes {
         let n = i64::try_from(samples(ms, PLAY_RATE)).unwrap_or_default();
         let half = rate / 2;
         for i in 0..n {
@@ -329,20 +520,85 @@ fn cue() -> Vec<i16> {
     out
 }
 
+/// Where the clips play: the published track.
+trait Sink: Clone + Send + 'static {
+    /// Plays `samples` at `PLAY_RATE` to their end, at `DUCK_PERCENT` of
+    /// their volume while `ducked`.
+    fn play(
+        &self,
+        samples: Vec<i16>,
+        ducked: Arc<AtomicBool>,
+    ) -> impl Future<Output = Result<()>> + Send;
+    /// Drops what it holds that did not play yet.
+    fn clear(&self);
+}
+
+impl Sink for NativeAudioSource {
+    async fn play(&self, samples: Vec<i16>, ducked: Arc<AtomicBool>) -> Result<()> {
+        for data in samples.chunks(self::samples(STEP_MS, PLAY_RATE)) {
+            let data: Vec<i16> = if ducked.load(Ordering::Relaxed) {
+                data.iter()
+                    .map(|&s| i16::try_from(i32::from(s) * DUCK_PERCENT / 100).unwrap_or(s))
+                    .collect()
+            } else {
+                data.to_vec()
+            };
+            let frame = AudioFrame {
+                data: data.as_slice().into(),
+                sample_rate: PLAY_RATE,
+                num_channels: 1,
+                samples_per_channel: u32::try_from(data.len())?,
+            };
+            self.capture_frame(&frame).await?;
+        }
+        Ok(())
+    }
+
+    fn clear(&self) {
+        self.clear_buffer();
+    }
+}
+
 /// What plays into the call: a queue of clips, each with the path the bot
 /// gave or none for the cue.
-struct Player {
-    source: NativeAudioSource,
+struct Player<S> {
+    sink: S,
     queue: VecDeque<(Option<PathBuf>, Vec<i16>)>,
     /// The clip that plays: its number, path and task
     playing: Option<(u64, Option<PathBuf>, JoinHandle<()>)>,
     clips: u64,
-    done: mpsc::UnboundedSender<u64>,
+    /// The number of each clip that ended, and whether it played whole
+    done: mpsc::UnboundedSender<(u64, bool)>,
+    /// True while what plays is ducked
+    ducked: Arc<AtomicBool>,
 }
 
-impl Player {
+impl<S: Sink> Player<S> {
+    /// A player into `sink`, and where the number of each clip that
+    /// finished comes.
+    fn new(sink: S) -> (Self, mpsc::UnboundedReceiver<(u64, bool)>) {
+        let (done, finished) = mpsc::unbounded_channel();
+        let player = Self {
+            sink,
+            queue: VecDeque::new(),
+            playing: None,
+            clips: 0,
+            done,
+            ducked: Arc::default(),
+        };
+        (player, finished)
+    }
+
     fn busy(&self) -> bool {
         self.playing.is_some() || !self.queue.is_empty()
+    }
+
+    /// True while a clip of the bot plays or waits.
+    fn saying(&self) -> bool {
+        self.playing
+            .as_ref()
+            .is_some_and(|(_, path, _)| path.is_some())
+            || self.queue.iter().any(|(path, _)| path.is_some())
     }
 
     fn add(&mut self, path: Option<PathBuf>, samples: Vec<i16>) {
@@ -358,25 +614,36 @@ impl Player {
             return;
         };
         self.clips += 1;
-        let (source, done, clip) = (self.source.clone(), self.done.clone(), self.clips);
+        let (sink, done, clip) = (self.sink.clone(), self.done.clone(), self.clips);
+        let ducked = Arc::clone(&self.ducked);
         let task = tokio::spawn(async move {
-            if let Err(error) = play(&source, &samples).await {
-                report(&error);
+            let played = sink.play(samples, ducked).await;
+            if let Err(error) = &played {
+                report(error);
             }
-            let _ = done.send(clip);
+            let _ = done.send((clip, played.is_ok()));
         });
         self.playing = Some((clip, path, task));
     }
 
-    /// The clip `clip` finished: says so, and plays the next.
-    fn finished(&mut self, clip: u64) {
+    /// The clip `clip` ended, `played` whole or not: plays the next; for a
+    /// clip of the bot, the line that says how it ended.
+    fn finished(&mut self, (clip, played): (u64, bool)) -> Option<Event> {
         if !matches!(&self.playing, Some((playing, _, _)) if *playing == clip) {
-            return;
+            return None;
         }
-        if let Some((_, Some(path), _)) = self.playing.take() {
-            emit(&json!({ "event": "said", "path": path }));
-        }
+        let path = self.playing.take().and_then(|(_, path, _)| path);
         self.next();
+        if !self.busy() {
+            self.resume();
+        }
+        path.map(|path| {
+            if played {
+                Event::Said { path }
+            } else {
+                Event::Failed { path }
+            }
+        })
     }
 
     fn hush(&mut self) {
@@ -384,21 +651,22 @@ impl Player {
             task.abort();
         }
         self.queue.clear();
-        self.source.clear_buffer();
+        self.sink.clear();
+        self.resume();
     }
-}
 
-async fn play(source: &NativeAudioSource, samples: &[i16]) -> Result<()> {
-    for data in samples.chunks(self::samples(STEP_MS, PLAY_RATE)) {
-        let frame = AudioFrame {
-            data: data.into(),
-            sample_rate: PLAY_RATE,
-            num_channels: 1,
-            samples_per_channel: u32::try_from(data.len())?,
-        };
-        source.capture_frame(&frame).await?;
+    /// Lowers the volume of what plays and waits, until `resume`.
+    fn duck(&self) {
+        self.ducked.store(true, Ordering::Relaxed);
     }
-    Ok(())
+
+    fn resume(&self) {
+        self.ducked.store(false, Ordering::Relaxed);
+    }
+
+    fn is_ducked(&self) -> bool {
+        self.ducked.load(Ordering::Relaxed)
+    }
 }
 
 /// The owner's audio, the detector, and the utterances written so far.
@@ -408,11 +676,17 @@ struct Ear {
     stream: Option<NativeAudioStream>,
     detector: Detector,
     written: u64,
+    /// The participants in the room who are not the owner
+    strangers: usize,
 }
 
 impl Ear {
+    fn owner_identity(&self, identity: &str) -> bool {
+        identity.starts_with(&self.owner)
+    }
+
     fn owns(&self, participant: &RemoteParticipant) -> bool {
-        participant.identity().as_str().starts_with(&self.owner)
+        self.owner_identity(participant.identity().as_str())
     }
 
     /// Subscribes to `publication` when it is audio of the owner.
@@ -423,28 +697,87 @@ impl Ear {
     }
 
     /// Hears `frame`: an utterance goes to a file of its own; speech that
-    /// starts while something plays stops it.
-    fn hear(&mut self, frame: &[i16], player: &mut Player) {
+    /// starts while a clip of the bot plays or waits ducks it, and stops
+    /// the cue alone. The lines for the bot.
+    fn hear<S: Sink>(&mut self, frame: &[i16], player: &mut Player<S>) -> Vec<Event> {
+        let mut events = Vec::new();
         for heard in self.detector.push(frame) {
             match heard {
-                Heard::Started if player.busy() => {
-                    player.hush();
-                    emit(&json!({ "event": "barge_in" }));
-                }
-                Heard::Started => {}
-                Heard::Utterance(samples) => {
-                    self.written += 1;
-                    let path = self.dir.join(format!("{}.wav", self.written));
-                    if let Err(error) = write_wav(&path, &samples) {
-                        report(&error);
-                        continue;
+                Heard::Rising => events.push(Event::Rising),
+                Heard::Fizzled => events.push(Event::Fizzled),
+                Heard::Started => {
+                    let saying = player.saying();
+                    if saying {
+                        player.duck();
+                    } else if player.busy() {
+                        player.hush();
                     }
-                    let ms = millis(samples.len(), HEAR_RATE);
-                    emit(&json!({ "event": "heard", "path": path, "ms": ms }));
+                    events.extend(started(saying));
                 }
+                Heard::Utterance(samples, quiet) => events.push(self.utterance(&samples, quiet)),
             }
         }
+        events
     }
+
+    /// Plays `samples`, the wav `path` of the bot; while the owner speaks,
+    /// the bot spoke over him, and that is a barge-in: it plays ducked.
+    /// While someone else is in the room, it plays nothing.
+    fn say<S: Sink>(&self, path: PathBuf, samples: Vec<i16>, player: &mut Player<S>) -> Vec<Event> {
+        if self.strangers > 0 {
+            return vec![Event::Failed { path }];
+        }
+        let over = self.detector.phase == Phase::Speech && !player.is_ducked();
+        if over {
+            player.duck();
+        }
+        player.add(Some(path), samples);
+        if over {
+            vec![Event::BargeIn]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// The owner's audio ended: the utterance under way ends with it.
+    fn end(&mut self) -> Option<Event> {
+        match self.detector.end()? {
+            Heard::Utterance(samples, quiet) => Some(self.utterance(&samples, quiet)),
+            Heard::Fizzled => Some(Event::Fizzled),
+            Heard::Rising | Heard::Started => None,
+        }
+    }
+
+    /// Writes an utterance that ended `quiet` ms ago to a file of its own:
+    /// the line that says so, or that it is lost.
+    fn utterance(&mut self, samples: &[i16], quiet: u32) -> Event {
+        let end = unix_ms().saturating_sub(quiet.into());
+        self.written += 1;
+        let path = self.dir.join(format!("{}.wav", self.written));
+        if let Err(error) = write_wav(&path, samples) {
+            report(&error);
+            return Event::Lost;
+        }
+        let ms = millis(samples.len(), HEAR_RATE);
+        let at = unix_ms();
+        Event::Heard { path, ms, end, at }
+    }
+}
+
+/// The time of the system clock, in ms since 1970.
+fn unix_ms() -> u64 {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    u64::try_from(since.unwrap_or_default().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// The lines that the start of the owner's speech gives, `saying` while
+/// a clip of the bot plays: that he speaks, and that he spoke over it.
+fn started(saying: bool) -> Vec<Event> {
+    let mut events = vec![Event::Speaking];
+    if saying {
+        events.push(Event::BargeIn);
+    }
+    events
 }
 
 async fn run() -> Result<()> {
@@ -454,52 +787,51 @@ async fn run() -> Result<()> {
         .next_line()
         .await?
         .context("stdin closed before the join line")?;
-    let join: Join = serde_json::from_str(&line).context("join line")?;
-    if join.owner.is_empty() {
-        bail!("the join line names no owner");
-    }
+    let join = read_join(&line)?;
 
     let mut options = RoomOptions::default();
     options.auto_subscribe = false;
     let (room, mut events) = Room::connect(&join.url, &join.token, options)
         .await
         .context("join the room")?;
-    emit(&json!({
-        "event": "joined",
-        "room": room.name(),
-        "identity": room.local_participant().identity().as_str(),
-    }));
-    participants(&room);
-    let source = publish(&room).await?;
-    let (done, mut finished) = mpsc::unbounded_channel();
-    let mut player = Player {
-        source,
-        queue: VecDeque::new(),
-        playing: None,
-        clips: 0,
-        done,
-    };
+    emit(&Event::Joined {
+        room: room.name(),
+        identity: room.local_participant().identity().as_str().to_owned(),
+        end_ms: END_MS,
+        max_ms: MAX_MS,
+    });
     let mut ear = Ear {
         owner: join.owner,
         dir: join.dir,
         stream: None,
         detector: Detector::new(),
         written: 0,
+        strangers: 0,
     };
+    permit(&room, &ear).await?;
+    let (mut player, mut finished) = Player::new(publish(&room).await?);
+    emit(&participants(&room, &mut ear, &mut player));
 
     loop {
         tokio::select! {
             line = stdin.next_line() => match line?.as_deref().map(parse_command) {
                 None | Some(Command::Quit) => break,
                 Some(Command::Say(path)) => match read_wav(&path) {
-                    Ok(samples) => player.add(Some(path), samples),
-                    Err(error) => report(&error),
+                    Ok(samples) => ear.say(path, samples, &mut player).iter().for_each(emit),
+                    Err(error) => {
+                        report(&error);
+                        emit(&Event::Failed { path });
+                    }
                 },
-                Some(Command::Cue) => player.add(None, cue()),
+                Some(Command::Cue(tone)) => player.add(None, cue(tone)),
+                Some(Command::Hush) => player.hush(),
+                Some(Command::Resume) => player.resume(),
                 Some(Command::Other) => {}
             },
             event = events.recv() => match event {
                 None | Some(RoomEvent::Disconnected { .. }) => break,
+                Some(RoomEvent::Reconnecting) => emit(&Event::Reconnecting),
+                Some(RoomEvent::Reconnected) => emit(&Event::Reconnected),
                 Some(RoomEvent::Connected { participants_with_tracks }) => {
                     for (participant, publications) in &participants_with_tracks {
                         for publication in publications {
@@ -507,37 +839,78 @@ async fn run() -> Result<()> {
                         }
                     }
                 }
-                Some(RoomEvent::ParticipantConnected(_) | RoomEvent::ParticipantDisconnected(_)) => {
-                    participants(&room);
+                Some(RoomEvent::ParticipantConnected(_)) => {
+                    permit(&room, &ear).await?;
+                    emit(&participants(&room, &mut ear, &mut player));
+                }
+                Some(RoomEvent::ParticipantDisconnected(_)) => {
+                    emit(&participants(&room, &mut ear, &mut player));
                 }
                 Some(RoomEvent::TrackPublished { publication, participant }) => {
                     ear.offer(&participant, &publication);
                 }
                 Some(RoomEvent::TrackSubscribed { track: RemoteTrack::Audio(track), participant, .. }) if ear.owns(&participant) => {
-                    emit(&json!({ "event": "participant", "identity": participant.identity().as_str() }));
+                    emit(&Event::Participant { identity: participant.identity().as_str().to_owned() });
                     let rate = i32::try_from(HEAR_RATE)?;
+                    ear.end().iter().for_each(emit);
                     ear.stream = Some(NativeAudioStream::new(track.rtc_track(), rate, 1));
                 }
                 Some(_) => {}
             },
-            frame = next_frame(ear.stream.as_mut()), if ear.stream.is_some() => match frame {
-                Some(frame) => ear.hear(&frame.data, &mut player),
-                None => ear.stream = None,
+            frame = next_frame(ear.stream.as_mut()), if ear.stream.is_some() => {
+                let events = if let Some(frame) = frame {
+                    ear.hear(&frame.data, &mut player)
+                } else {
+                    ear.stream = None;
+                    ear.end().into_iter().collect()
+                };
+                events.iter().for_each(emit);
+            }
+            Some(clip) = finished.recv() => if let Some(said) = player.finished(clip) {
+                emit(&said);
             },
-            Some(clip) = finished.recv() => player.finished(clip),
         }
     }
 
     player.hush();
     room.close().await.context("leave the room")?;
-    emit(&json!({ "event": "left" }));
+    emit(&Event::Left);
     Ok(())
 }
 
-/// Says how many others are in `room`. Their identities may be hashed by
-/// the authorization service, so the bot counts them.
-fn participants(room: &Room) {
-    emit(&json!({ "event": "participants", "count": room.remote_participants().len() }));
+/// How many others are in `room`, and how many of them are not the owner.
+/// While one is not, nothing plays.
+fn participants<S: Sink>(room: &Room, ear: &mut Ear, player: &mut Player<S>) -> Event {
+    let identities: Vec<ParticipantIdentity> = room.remote_participants().into_keys().collect();
+    ear.strangers = identities
+        .iter()
+        .filter(|identity| !ear.owner_identity(identity.as_str()))
+        .count();
+    if ear.strangers > 0 {
+        player.hush();
+    }
+    Event::Participants {
+        count: identities.len(),
+        strangers: ear.strangers,
+    }
+}
+
+/// Lets only the owner's participants in `room` receive the bot's track.
+async fn permit(room: &Room, ear: &Ear) -> Result<()> {
+    let permissions = room
+        .remote_participants()
+        .into_keys()
+        .filter(|identity| ear.owner_identity(identity.as_str()))
+        .map(|participant_identity| ParticipantTrackPermission {
+            participant_identity,
+            allow_all: true,
+            allowed_track_sids: Vec::new(),
+        })
+        .collect();
+    room.local_participant()
+        .set_track_subscription_permissions(false, permissions)
+        .await
+        .context("let only the owner hear the bot")
 }
 
 async fn next_frame(stream: Option<&mut NativeAudioStream>) -> Option<AudioFrame<'static>> {
@@ -563,7 +936,28 @@ async fn publish(room: &Room) -> Result<NativeAudioSource> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
+
+    #[test]
+    fn media_server_in_clear_only_on_this_host() {
+        for (url, ok) in [
+            ("wss://sfu.example.org", true),
+            ("wss://sfu.example.org:443/rtc?x=1", true),
+            ("ws://localhost:7880", true),
+            ("ws://127.0.0.1:7880/", true),
+            ("ws://[::1]:7880", true),
+            ("ws://sfu.example.org", false),
+            ("ws://127.0.0.1.example.org", false),
+            ("ws://localhost@evil.example", false),
+            ("wss://user@sfu.example.org", false),
+            ("https://sfu.example.org", false),
+            ("wss://", false),
+        ] {
+            assert_eq!(safe_url(url), ok, "{url}");
+        }
+    }
 
     #[test]
     fn refuses_arguments() {
@@ -572,14 +966,109 @@ mod tests {
         assert!(args(&["--record", "x.wav"]).is_err());
     }
 
+    /// The fixture of the protocol line `name`, which the bot's tests read
+    /// too.
+    macro_rules! fixture {
+        ($name:literal) => {
+            include_str!(concat!("../../tests/fixtures/helper/", $name, ".json")).trim_end()
+        };
+    }
+
+    #[test]
+    fn events_are_the_lines_the_bot_reads() {
+        let events = [
+            (
+                fixture!("joined"),
+                Event::Joined {
+                    room: "!r1:example.org".into(),
+                    identity: "@herdr:example.org:HERDRCALL".into(),
+                    end_ms: END_MS,
+                    max_ms: MAX_MS,
+                },
+            ),
+            (
+                fixture!("participants"),
+                Event::Participants {
+                    count: 1,
+                    strangers: 0,
+                },
+            ),
+            (
+                fixture!("participant"),
+                Event::Participant {
+                    identity: "@alice:example.org:PHONE".into(),
+                },
+            ),
+            (fixture!("rising"), Event::Rising),
+            (fixture!("fizzled"), Event::Fizzled),
+            (fixture!("speaking"), Event::Speaking),
+            (
+                fixture!("heard"),
+                Event::Heard {
+                    path: "/d/1.wav".into(),
+                    ms: 1200,
+                    end: 1_700_000_000_000,
+                    at: 1_700_000_000_700,
+                },
+            ),
+            (fixture!("lost"), Event::Lost),
+            (fixture!("barge_in"), Event::BargeIn),
+            (
+                fixture!("said"),
+                Event::Said {
+                    path: "/d/say-1.wav".into(),
+                },
+            ),
+            (
+                fixture!("failed"),
+                Event::Failed {
+                    path: "/d/say-1.wav".into(),
+                },
+            ),
+            (
+                fixture!("error"),
+                Event::Error {
+                    message: "join the room: timed out".into(),
+                },
+            ),
+            (fixture!("reconnecting"), Event::Reconnecting),
+            (fixture!("reconnected"), Event::Reconnected),
+            (fixture!("left"), Event::Left),
+        ];
+        for (line, event) in events {
+            assert_eq!(serde_json::to_string(&event).unwrap(), line);
+        }
+    }
+
+    #[test]
+    fn join_line_of_the_bot_is_read() {
+        let join = read_join(fixture!("join")).unwrap();
+        let clear = fixture!("join").replace("wss://", "ws://");
+        assert!(read_join(&clear).is_err());
+        assert_eq!(
+            (join.url, join.token, join.owner, join.dir),
+            (
+                "wss://sfu.example.org".into(),
+                "J".into(),
+                "@alice:example.org:".into(),
+                PathBuf::from("/d")
+            )
+        );
+    }
+
     #[test]
     fn reads_the_lines_of_the_bot() {
         for (line, want) in [
-            (r#"{"say":"/d/1.wav"}"#, Command::Say("/d/1.wav".into())),
-            (r#"{"cue":"working"}"#, Command::Cue),
+            (fixture!("say"), Command::Say("/d/say-1.wav".into())),
+            (fixture!("cue"), Command::Cue(Tone::Working)),
+            (fixture!("cue_failed"), Command::Cue(Tone::Failed)),
+            (fixture!("cue_notice"), Command::Cue(Tone::Notice)),
             (r#"{"cue":"other"}"#, Command::Other),
-            (r#"{"hush":true}"#, Command::Other),
-            (r#"{"quit":true}"#, Command::Quit),
+            (fixture!("hush"), Command::Hush),
+            (fixture!("resume"), Command::Resume),
+            (r#"{"resume":false}"#, Command::Other),
+            (r#"{"hush":false}"#, Command::Other),
+            (fixture!("quit"), Command::Quit),
             (r#"{"quit":false}"#, Command::Other),
             ("not json", Command::Other),
         ] {
@@ -605,16 +1094,21 @@ mod tests {
             .collect()
     }
 
+    /// What `audio` brings beside the sounds that rise and fizzle.
     fn feed(detector: &mut Detector, audio: &[i16]) -> Vec<Heard> {
-        audio.chunks(160).flat_map(|f| detector.push(f)).collect()
+        audio
+            .chunks(160)
+            .flat_map(|f| detector.push(f))
+            .filter(|h| !matches!(h, Heard::Rising | Heard::Fizzled))
+            .collect()
     }
 
     fn lengths(heard: &[Heard]) -> Vec<u32> {
         heard
             .iter()
             .filter_map(|h| match h {
-                Heard::Utterance(s) => Some(millis(s.len(), HEAR_RATE)),
-                Heard::Started => None,
+                Heard::Utterance(s, _) => Some(millis(s.len(), HEAR_RATE)),
+                Heard::Rising | Heard::Fizzled | Heard::Started => None,
             })
             .collect()
     }
@@ -640,6 +1134,47 @@ mod tests {
         audio.extend(tone(290, 8000));
         assert_eq!(feed(&mut detector, &audio), []);
         assert_eq!(feed(&mut detector, &tone(20, 8000)), [Heard::Started]);
+    }
+
+    #[test]
+    fn each_utterance_starts_and_ends() {
+        let mut detector = Detector::new();
+        let mut audio = vec![0; samples(500, HEAR_RATE)];
+        for _ in 0..2 {
+            audio.extend(tone(600, 8000));
+            audio.extend(vec![0; samples(1000, HEAR_RATE)]);
+        }
+        let heard = feed(&mut detector, &audio);
+        let started: Vec<bool> = heard.iter().map(|h| *h == Heard::Started).collect();
+        assert_eq!(started, [true, false, true, false]);
+        assert!(matches!(heard[1], Heard::Utterance(_, END_MS)));
+    }
+
+    #[test]
+    fn start_of_speech_is_said_and_over_playback_is_a_barge_in() {
+        assert_eq!(started(false), [Event::Speaking]);
+        assert_eq!(started(true), [Event::Speaking, Event::BargeIn]);
+    }
+
+    #[test]
+    fn sound_rises_at_once_and_fizzles_or_becomes_speech() {
+        let mut detector = Detector::new();
+        let all = |detector: &mut Detector, audio: &[i16]| -> Vec<Heard> {
+            audio.chunks(160).flat_map(|f| detector.push(f)).collect()
+        };
+        let mut audio = vec![0; samples(500, HEAR_RATE)];
+        audio.extend(tone(10, 20_000));
+        assert_eq!(all(&mut detector, &audio), [Heard::Rising]);
+        let quiet = vec![0; samples(200, HEAR_RATE)];
+        assert_eq!(all(&mut detector, &quiet), [Heard::Fizzled]);
+        assert_eq!(
+            all(&mut detector, &tone(300, 8000)),
+            [Heard::Rising, Heard::Started]
+        );
+        assert_eq!(all(&mut detector, &tone(10, 8000)), []);
+        let mut rising = Detector::new();
+        all(&mut rising, &audio);
+        assert_eq!(rising.end(), Some(Heard::Fizzled));
     }
 
     #[test]
@@ -689,8 +1224,18 @@ mod tests {
             audio.extend(tone(450, 8000));
             audio.extend(vec![0; samples(50, HEAR_RATE)]);
         }
+        audio.extend(vec![0; samples(1000, HEAR_RATE)]);
         let heard = feed(&mut detector, &audio);
-        assert_eq!(lengths(&heard)[0], MAX_MS);
+        let ms = lengths(&heard)[0];
+        assert!((MAX_MS - CUT_MS..MAX_MS).contains(&ms), "{ms}");
+        let Heard::Utterance(first, 0) = &heard[1] else {
+            panic!("{:?}", heard[1]);
+        };
+        let step = samples(STEP_MS, HEAR_RATE);
+        assert!(first[first.len() - step..].iter().all(|&s| s == 0));
+        assert_eq!(heard[2], Heard::Started);
+        let rest = lengths(&heard)[1];
+        assert!(rest > 10_000, "{rest}");
     }
 
     #[test]
@@ -732,13 +1277,256 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A track that keeps the length of each clip it plays; while
+    /// `endless`, a clip never ends.
+    #[derive(Clone, Default)]
+    struct Track {
+        played: Arc<Mutex<Vec<usize>>>,
+        cleared: Arc<Mutex<usize>>,
+        endless: bool,
+        /// A clip of this length fails
+        fails: Option<usize>,
+    }
+
+    impl Sink for Track {
+        async fn play(&self, samples: Vec<i16>, _ducked: Arc<AtomicBool>) -> Result<()> {
+            self.played.lock().unwrap().push(samples.len());
+            if self.fails == Some(samples.len()) {
+                anyhow::bail!("the track is gone");
+            }
+            if self.endless {
+                std::future::pending::<()>().await;
+            }
+            Ok(())
+        }
+
+        fn clear(&self) {
+            *self.cleared.lock().unwrap() += 1;
+        }
+    }
+
+    fn played(track: &Track) -> Vec<usize> {
+        track.played.lock().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn clips_play_in_order_and_each_of_the_bot_is_said() {
+        let track = Track {
+            fails: Some(4),
+            ..Track::default()
+        };
+        let (mut player, mut finished) = Player::new(track.clone());
+        player.add(Some("/d/say-1.wav".into()), vec![0; 1]);
+        player.add(None, vec![0; 2]);
+        player.add(Some("/d/say-2.wav".into()), vec![0; 3]);
+        player.add(Some("/d/say-3.wav".into()), vec![0; 4]);
+        let mut said = Vec::new();
+        while player.busy() {
+            let clip = finished.recv().await.unwrap();
+            said.extend(player.finished(clip));
+        }
+        let path = |name: &str| Event::Said {
+            path: Path::new("/d").join(name),
+        };
+        let failed = Event::Failed {
+            path: "/d/say-3.wav".into(),
+        };
+        assert_eq!(said, [path("say-1.wav"), path("say-2.wav"), failed]);
+        assert_eq!(played(&track), [1, 2, 3, 4]);
+    }
+
+    #[tokio::test]
+    async fn hush_drops_the_clip_that_plays_and_the_queue() {
+        let track = Track {
+            endless: true,
+            ..Track::default()
+        };
+        let (mut player, mut finished) = Player::new(track.clone());
+        player.add(Some("/d/say-1.wav".into()), vec![0; 1]);
+        player.add(Some("/d/say-2.wav".into()), vec![0; 2]);
+        tokio::task::yield_now().await;
+        player.hush();
+        tokio::task::yield_now().await;
+        assert!(!player.busy());
+        assert_eq!(played(&track), [1]);
+        assert_eq!(*track.cleared.lock().unwrap(), 1);
+        assert!(finished.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn speech_over_a_clip_ducks_it_as_a_barge_in() {
+        let dir = std::env::temp_dir().join(format!("herdr-matrix-ear-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let track = Track {
+            endless: true,
+            ..Track::default()
+        };
+        let (mut player, _finished) = Player::new(track.clone());
+        let mut ear = Ear {
+            owner: "@alice:example.org:".into(),
+            dir: dir.clone(),
+            stream: None,
+            detector: Detector::new(),
+            written: 0,
+            strangers: 0,
+        };
+        let mut hear = |audio: &[i16], player: &mut Player<Track>| -> Vec<Event> {
+            audio
+                .chunks(160)
+                .flat_map(|frame| ear.hear(frame, player))
+                .collect()
+        };
+        let mut speech = vec![0; samples(500, HEAR_RATE)];
+        speech.extend(tone(400, 8000));
+        assert_eq!(hear(&speech, &mut player), [Event::Rising, Event::Speaking]);
+        let heard = hear(&vec![0; samples(1000, HEAR_RATE)], &mut player);
+        assert!(matches!(&heard[..], [Event::Heard { path, .. }] if path.is_file()));
+        player.add(Some("/d/say-1.wav".into()), vec![0; 1]);
+        tokio::task::yield_now().await;
+        assert_eq!(
+            hear(&tone(400, 8000), &mut player),
+            [Event::Rising, Event::Speaking, Event::BargeIn]
+        );
+        assert!(player.busy() && player.is_ducked());
+        assert_eq!(*track.cleared.lock().unwrap(), 0);
+        player.resume();
+        assert!(player.busy() && !player.is_ducked());
+        player.duck();
+        player.hush();
+        assert!(!player.busy() && !player.is_ducked());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn clip_of_the_bot_while_the_owner_speaks_plays_ducked_as_a_barge_in() {
+        let track = Track {
+            endless: true,
+            ..Track::default()
+        };
+        let (mut player, _finished) = Player::new(track.clone());
+        let mut ear = Ear {
+            owner: "@alice:example.org:".into(),
+            dir: std::env::temp_dir(),
+            stream: None,
+            detector: Detector::new(),
+            written: 0,
+            strangers: 0,
+        };
+        let mut speech = vec![0; samples(500, HEAR_RATE)];
+        speech.extend(tone(400, 8000));
+        let heard: Vec<Event> = speech
+            .chunks(160)
+            .flat_map(|frame| ear.hear(frame, &mut player))
+            .collect();
+        assert_eq!(heard, [Event::Rising, Event::Speaking]);
+        player.add(None, vec![0; 1]);
+        let said = ear.say("/d/say-1.wav".into(), vec![0; 2], &mut player);
+        assert_eq!(said, [Event::BargeIn]);
+        assert!(player.is_ducked());
+        let again = ear.say("/d/say-2.wav".into(), vec![0; 3], &mut player);
+        assert_eq!(again, []);
+        tokio::task::yield_now().await;
+        assert_eq!(played(&track), [1]);
+    }
+
+    #[test]
+    fn clip_of_the_bot_while_someone_else_is_in_the_room_fails() {
+        let (mut player, _finished) = Player::new(Track::default());
+        let ear = Ear {
+            owner: "@alice:example.org:".into(),
+            dir: std::env::temp_dir(),
+            stream: None,
+            detector: Detector::new(),
+            written: 0,
+            strangers: 1,
+        };
+        assert!(ear.owner_identity("@alice:example.org:PHONE"));
+        assert!(!ear.owner_identity("@alice:example.org.evil:X"));
+        let said = ear.say("/d/say-1.wav".into(), vec![0; 2], &mut player);
+        let path = PathBuf::from("/d/say-1.wav");
+        assert_eq!(said, [Event::Failed { path }]);
+        assert!(!player.busy());
+    }
+
+    #[tokio::test]
+    async fn speech_over_the_cue_alone_stops_it_and_is_no_barge_in() {
+        let track = Track {
+            endless: true,
+            ..Track::default()
+        };
+        let (mut player, _finished) = Player::new(track.clone());
+        let mut ear = Ear {
+            owner: "@alice:example.org:".into(),
+            dir: std::env::temp_dir(),
+            stream: None,
+            detector: Detector::new(),
+            written: 0,
+            strangers: 0,
+        };
+        player.add(None, cue(Tone::Working));
+        tokio::task::yield_now().await;
+        let mut speech = vec![0; samples(500, HEAR_RATE)];
+        speech.extend(tone(400, 8000));
+        let heard: Vec<Event> = speech
+            .chunks(160)
+            .flat_map(|frame| ear.hear(frame, &mut player))
+            .collect();
+        assert_eq!(heard, [Event::Rising, Event::Speaking]);
+        assert!(!player.busy());
+        assert_eq!(*track.cleared.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn audio_that_ends_mid_speech_ends_the_utterance() {
+        let dir = std::env::temp_dir().join(format!("herdr-matrix-end-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ear = Ear {
+            owner: "@alice:example.org:".into(),
+            dir: dir.clone(),
+            stream: None,
+            detector: Detector::new(),
+            written: 0,
+            strangers: 0,
+        };
+        assert_eq!(ear.end(), None);
+        let mut speech = vec![0; samples(500, HEAR_RATE)];
+        speech.extend(tone(400, 8000));
+        let (mut player, _) = Player::new(Track::default());
+        let mut hear = |ear: &mut Ear, audio: &[i16]| -> Vec<Event> {
+            audio
+                .chunks(160)
+                .flat_map(|frame| ear.hear(frame, &mut player))
+                .collect()
+        };
+        assert_eq!(hear(&mut ear, &speech), [Event::Rising, Event::Speaking]);
+        assert!(matches!(ear.end(), Some(Event::Heard { path, .. }) if path.is_file()));
+        assert_eq!(ear.end(), None);
+        assert_eq!(hear(&mut ear, &speech), [Event::Rising, Event::Speaking]);
+        ear.dir = dir.join("gone");
+        assert_eq!(ear.end(), Some(Event::Lost));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn cue_is_two_soft_notes_under_300_ms() {
-        let cue = cue();
+        let cue = cue(Tone::Working);
         assert!(millis(cue.len(), PLAY_RATE) < 300);
         let peak = cue.iter().map(|s| s.unsigned_abs()).max().unwrap();
         assert!((3000..=4000).contains(&peak), "{peak}");
         assert_eq!((cue[0], *cue.last().unwrap()), (0, 0));
+    }
+
+    #[test]
+    fn failed_tone_falls_and_differs_from_the_cue() {
+        let failed = cue(Tone::Failed);
+        assert_ne!(failed, cue(Tone::Working));
+        assert!(millis(failed.len(), PLAY_RATE) < 400);
+        assert!(FAILED_NOTES[0].0 > FAILED_NOTES[1].0);
+        assert!(FAILED_NOTES[0].0 < CUE_NOTES[0].0);
+        assert_eq!((failed[0], *failed.last().unwrap()), (0, 0));
+        let notice = cue(Tone::Notice);
+        assert!(millis(notice.len(), PLAY_RATE) <= 100);
+        assert_ne!(notice, cue(Tone::Working));
     }
 
     #[test]

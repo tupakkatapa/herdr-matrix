@@ -13,12 +13,12 @@ A prompt that starts with `[Matrix]` comes from the Matrix chat of your owner, w
 
 ## Spoken answers
 
-When a prompt starts with `[Matrix] [spoken]`, the owner also hears your last message, after the text. The prompt comes from a call, from the chat after `!speak on`, or from a voice message after `!speak voice`. When the call ends before your turn does, `!speak` decides. Write that message for the ear:
+When a prompt starts with `[Matrix] [spoken]`, your owner hears your last message. The prompt comes from a call, from the chat or a voice message while your owner is in a call there, from the chat after `!speak on`, or from a voice message after `!speak voice`. A prompt from the machine, such as a timer, has no `[Matrix]`: it starts with `[spoken]` while your owner is in a call, and with no mark at other times. When the call ends before your turn does, `!speak` decides. Write that message for the ear:
 
 - Lead with the answer, in a few short sentences. Offer details. Do not read them out.
 - Use plain sentences, one idea each. Do not use lists, tables, colons or other formatting.
 - Say numbers and times as people say them.
-- Put paths, links, code and commands in an earlier message or a file.
+- In a call, the chat may not show your earlier messages, or your last one. It shows the last one when the voice leaves part of it out: code, a link, or the rest of a long message. Put paths, links, code and commands at the end of the last message, or in a file.
 
 ## What comes in
 

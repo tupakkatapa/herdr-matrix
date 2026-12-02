@@ -262,7 +262,7 @@ fn main() {
     };
     herdr_matrix::app::serve(
         &mut || bot.tick(),
-        &|| false,
+        &|| None,
         &|line| eprintln!("{line}"),
         &mut |wait| {
             if driver.is_finished() {

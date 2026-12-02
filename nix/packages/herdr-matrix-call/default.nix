@@ -11,11 +11,17 @@ rustPlatform.buildRustPackage {
   pname = manifest.name;
   inherit (manifest) version;
 
-  src = lib.sourceByRegex ../../../call [
-    "^Cargo.toml$"
-    "^Cargo.lock$"
-    "^src.*$"
-  ];
+  # The tests read the protocol fixtures that the bot's tests share
+  src = lib.fileset.toSource {
+    root = ../../..;
+    fileset = lib.fileset.unions [
+      ../../../call/Cargo.toml
+      ../../../call/Cargo.lock
+      ../../../call/src
+      ../../../tests/fixtures/helper
+    ];
+  };
+  sourceRoot = "source/call";
 
   cargoLock.lockFile = ../../../call/Cargo.lock;
 

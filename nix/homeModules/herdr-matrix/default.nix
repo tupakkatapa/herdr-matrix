@@ -100,7 +100,7 @@ let
           type = lib.types.listOf lib.types.str;
           default = [ ];
           example = [ "/run/systemd/resolve" ];
-          description = "Paths the agent reads and cannot write, inside the sandbox at the same path. A missing path stops the start.";
+          description = "Paths the agent reads and cannot write, inside the sandbox at the same path. A missing path stops the start. A path in or above `$XDG_CACHE_HOME/herdr-matrix` or `$XDG_STATE_HOME/herdr-matrix`, where the bot keeps the audio of calls, its queues and the record, is refused.";
         };
         network = lib.mkOption {
           type = lib.types.bool;
@@ -159,6 +159,7 @@ let
         description = ''
           Absolute path of the folder the agent works in. It must equal the working directory herdr reports for the agent. A trailing `/` is ignored.
           Each agent has its own folder. It takes no systemd specifier such as `%h`.
+          The folder of a confined agent must not be in or above `$XDG_CACHE_HOME/herdr-matrix` or `$XDG_STATE_HOME/herdr-matrix`, where the bot keeps the audio of calls, its queues and the record.
         '';
       };
       kind = lib.mkOption {
@@ -271,6 +272,15 @@ let
     ++ lib.optional (s.allow.chats.rooms != [ ]) "sandbox.allow.chats.rooms"
     ++ lib.optional (!s.allow.sendFiles) "sandbox.allow.sendFiles"
     ++ lib.optional (!s.allow.react) "sandbox.allow.react";
+  # Where the bot keeps the audio of calls, its queues and the record: no
+  # folder that a confined agent reads or writes is in or above one
+  ownDirs = [ "${config.xdg.cacheHome}/herdr-matrix" "${config.xdg.stateHome}/herdr-matrix" ];
+  parts = path: lib.filter (part: part != "") (lib.splitString "/" path);
+  ownDir = path: lib.findFirst
+    (dir: lib.lists.hasPrefix (parts dir) (parts path) || lib.lists.hasPrefix (parts path) (parts dir))
+    null
+    ownDirs;
+  ownText = dir: "${show dir}, where the bot keeps the audio of calls, its queues and the record";
   # For the messages of the assertions
   show = lib.generators.toPretty { multiline = false; };
   agentOption = id: "programs.herdr.matrix.agents.${lib.strings.escapeNixIdentifier id}";
@@ -425,6 +435,19 @@ let
     echo "the Vulkan backend failed; the CPU speaks"
     serve cpu
   '';
+  # The bot gives each call a directory in it, which the helper writes
+  calls = "${config.xdg.cacheHome}/herdr-matrix/calls";
+  # The helper in bubblewrap: the network, the store, what TLS and name
+  # lookups read, and the calls; no home, no /run/user and no credentials.
+  # stdin and stdout pass through.
+  callHelper = pkgs.writeShellScript "herdr-matrix-call" ''
+    (umask 077 && ${lib.getExe' pkgs.coreutils "mkdir"} -p -- ${lib.escapeShellArg calls})
+    exec ${lib.getExe' pkgs.bubblewrap "bwrap"} ${lib.escapeShellArgs (
+      [ "--unshare-all" "--share-net" "--die-with-parent" "--new-session" "--clearenv" "--ro-bind" "/nix/store" "/nix/store" ]
+      ++ lib.concatMap (file: [ "--ro-bind-try" file file ]) [ "/etc/ssl/certs/ca-certificates.crt" "/etc/resolv.conf" "/etc/hosts" "/etc/nsswitch.conf" ]
+      ++ [ "--proc" "/proc" "--dev" "/dev" "--tmpfs" "/tmp" "--bind" calls calls "--" (lib.getExe cfg.matrix.call.package) ]
+    )} "$@"
+  '';
   fetchModels = pkgs.callPackage ./models.nix {
     dir = models;
     speak = speaks;
@@ -507,23 +530,23 @@ in
           hash = "sha256-G+OpsgY4Z7k35k4ux0gzZKeZF+FX+pjF2UtcH//qmHs=";
         };
         description = ''
-          A whisper.cpp ggml model that transcribes the owner's voice messages, downloaded by the `herdr-matrix-models` service.
-          Without one, voice messages are refused; while it downloads, they are refused with a note saying so.
+          A whisper.cpp ggml model that transcribes the owner's voice messages and what he says in a call, downloaded by the `herdr-matrix-models` service.
+          Without one, voice messages are refused; while it downloads, they are refused with a note saying so, and a call cannot hear him yet.
         '';
       };
       transcribe.language = lib.mkOption {
         type = lib.types.str;
         default = "auto";
         example = "en";
-        description = "The language of the voice messages, as `whisper-cli -l` takes it; `auto` detects it.";
+        description = "The language of the voice messages and the calls, as `whisper-cli -l` takes it; `auto` detects it.";
       };
       transcribe.vocabularyFile = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
         example = "/run/agenix/herdr-matrix-vocabulary";
         description = ''
-          A text file with words that the voice messages hold, such as names, one word or phrase a line; `#` starts a comment.
-          The bot reads it at each voice message. Keep it out of the Nix store when the words are private.
+          A text file with words that the owner says, such as names, one word or phrase a line; `#` starts a comment.
+          The bot reads it each time it hears a voice message or an utterance of a call. Keep it out of the Nix store when the words are private.
         '';
       };
       transcribe.vad = lib.mkOption {
@@ -536,7 +559,8 @@ in
         description = ''
           A Silero VAD model for whisper.cpp, downloaded by the `herdr-matrix-models` service.
           With one, whisper.cpp hears only speech: silence and noise give no invented text, and a stretch without speech is left out.
-          While it downloads, voice messages are heard without it.
+          While it downloads, voice messages and calls are heard without it.
+          {option}`programs.herdr.matrix.call.enable` needs it: in a call the microphone is open all the time.
         '';
       };
       transcribe.markUnsure = lib.mkOption {
@@ -554,7 +578,7 @@ in
         description = ''
           The GPU that whisper.cpp uses, by its number as `whisper-cli -dev` takes it; the first one is 0.
           {option}`programs.herdr.matrix.transcribe.package` must be a build with GPU support.
-          A voice message that the GPU cannot hear is heard on the CPU.
+          A voice message or an utterance of a call that the GPU cannot hear is heard on the CPU.
           With `null`, the bot leaves the choice to `whisper-cli`.
         '';
       };
@@ -605,7 +629,7 @@ in
         '';
       };
       call = {
-        enable = lib.mkEnableOption "joining the calls that the owner starts in the main chat or an agent's own chat: the bot hears the owner, and says the answers. Experimental";
+        enable = lib.mkEnableOption "joining the calls that the owner starts in the main chat or an agent's own chat: the bot hears the owner, and says the answer to each prompt to the agent of that chat while it is in the call. `!transcript` decides whether the chat shows what the owner says and the answer to it. Experimental";
         package = lib.mkOption {
           type = lib.types.package;
           default = pkgs.callPackage ../../packages/herdr-matrix-call { };
@@ -618,7 +642,46 @@ in
           example = "https://matrix-rtc.example.org/livekit/jwt";
           description = ''
             The authorization service of the media server (lk-jwt-service), as the owner's call names it in `livekit_service_url`. The bot sends an OpenID token of its user to this URL only.
+            It must be `https://`, or `http://` to `localhost`, `127.0.0.1` or `[::1]`.
             {option}`programs.herdr.matrix.call.enable` needs it.
+          '';
+        };
+        silence = lib.mkOption {
+          type = lib.types.numbers.between 0.7 10;
+          default = 1.5;
+          description = ''
+            The pause, in seconds, that does not end a turn in a call: what the owner says after a shorter pause joins what the bot keeps, as one prompt.
+            After a longer silence, what he said goes to the agent. A sound of his that rises in the pause holds it, until the sound fizzles out or is heard.
+            The helper ends an utterance after 0.7 s of silence, so a shorter pause cannot be set.
+          '';
+        };
+        unfinishedSilence = lib.mkOption {
+          type = lib.types.numbers.between 0.7 10;
+          default = 3;
+          description = ''
+            The pause, in seconds, that does not end a turn in a call when what the owner said ends with no full stop, question mark or exclamation mark, or with an ellipsis.
+            It is at least {option}`programs.herdr.matrix.call.silence`.
+          '';
+        };
+      };
+      record = {
+        enable = lib.mkOption {
+          type = lib.types.bool;
+          default = false;
+          description = ''
+            A local record of each turn through the bot: what the owner says in a call or a voice message, what he writes, the names of the files he sends, the prompts from the machine, and the answers to them. Edits and reactions are not in it, and no audio is.
+            The bot appends a JSON line for each to `$XDG_STATE_HOME/herdr-matrix/record/YYYY-MM.jsonl`, a file of mode 0600 in a directory of mode 0700.
+            It never sends the record, and the journal does not show its text. The sandbox of a confined agent does not hold it.
+            It holds the owner's words, and in a call, words of people near him.
+          '';
+        };
+        keepDays = lib.mkOption {
+          type = lib.types.nullOr lib.types.ints.positive;
+          default = null;
+          example = 30;
+          description = ''
+            The days the record keeps a line. Each hour, the bot removes the older lines, and a month file that then holds none.
+            With `null`, a line stays until you delete it.
           '';
         };
       };
@@ -721,8 +784,20 @@ in
           message = "programs.herdr.matrix.transcribe.model = null: the bot hears what you say in a call with whisper. Set programs.herdr.matrix.transcribe.model, or set programs.herdr.matrix.call.enable = false.";
         }
         {
+          assertion = !cfg.matrix.call.enable || cfg.matrix.transcribe.vad != null;
+          message = "programs.herdr.matrix.transcribe.vad = null: in a call the microphone is open all the time, and without the VAD model noise becomes invented prompts. Set programs.herdr.matrix.transcribe.vad, or set programs.herdr.matrix.call.enable = false.";
+        }
+        {
+          assertion = cfg.matrix.call.unfinishedSilence >= cfg.matrix.call.silence;
+          message = "programs.herdr.matrix.call.unfinishedSilence = ${show cfg.matrix.call.unfinishedSilence}: it is shorter than programs.herdr.matrix.call.silence = ${show cfg.matrix.call.silence}. Set programs.herdr.matrix.call.unfinishedSilence to ${show cfg.matrix.call.silence} or more.";
+        }
+        {
           assertion = cfg.matrix.call.serviceUrl == null || safeUrl cfg.matrix.call.serviceUrl;
           message = "programs.herdr.matrix.call.serviceUrl = ${show cfg.matrix.call.serviceUrl}: the bot sends an OpenID token to it, so the URL must be https://, or http:// to localhost, 127.0.0.1 or [::1]. Use the https:// URL of the service.";
+        }
+        {
+          assertion = cfg.matrix.record.enable || cfg.matrix.record.keepDays == null;
+          message = "programs.herdr.matrix.record.keepDays = ${show cfg.matrix.record.keepDays}: it sets how long the record keeps a line, and programs.herdr.matrix.record.enable is false. Set programs.herdr.matrix.record.enable = true, or remove programs.herdr.matrix.record.keepDays.";
         }
         {
           assertion = cfg.matrix.tokenFile == null || cfg.matrix.environmentFile == null;
@@ -765,6 +840,10 @@ in
               message = "${cwd}: the folder of a confined agent must not hold the home directory. Use a folder inside it, such as ${show "${config.home.homeDirectory}/Workspace/${id}"}.";
             }
             {
+              assertion = !on || ownDir a.cwd == null;
+              message = "${cwd}: the folder of a confined agent must not be in or above ${ownText (ownDir a.cwd)}. Use a folder outside it.";
+            }
+            {
               assertion = !on || !chats s || cfg.matrix.gate.enable;
               message = "${agent}.sandbox.allow.chats.${if s.allow.chats.read then "read" else "send"} = true: the agent's chats go through the chat gate. Set programs.herdr.matrix.gate.enable = true.";
             }
@@ -783,6 +862,18 @@ in
               message = "${agent}.prompts.${lib.strings.escapeNixIdentifier name}: the name of a prompt goes into systemd unit names, so it takes only ${unitChars}. Rename it, such as ${show (rename name)}.";
             })
             (lib.attrNames a.prompts)
+          ++ lib.concatMap
+            (path: [
+              {
+                assertion = !on || !lib.any (part: lib.elem part [ "." ".." ]) (parts path);
+                message = "${agent}.sandbox.allow.readPaths = ${show s.allow.readPaths}: ${show path} holds a `.` or `..` part. Write the path without them.";
+              }
+              {
+                assertion = !on || ownDir path == null;
+                message = "${agent}.sandbox.allow.readPaths = ${show s.allow.readPaths}: ${show path} is in or above ${ownText (ownDir path)}. Remove it, or name a folder outside it.";
+              }
+            ])
+            s.allow.readPaths
           ++ map
             (key: {
               assertion = !on || lib.all (part: !lib.elem part [ "" "." ".." ]) (lib.splitString "/" key);
@@ -867,10 +958,20 @@ in
             HERDR_MATRIX_AGENTS = "${agentsFile}";
           }
           // lib.optionalAttrs cfg.matrix.call.enable {
-            HERDR_MATRIX_CALL_HELPER = lib.getExe cfg.matrix.call.package;
+            # Where the bot puts its files, the calls among them
+            XDG_CACHE_HOME = config.xdg.cacheHome;
+            HERDR_MATRIX_CALL_HELPER = "${callHelper}";
+            HERDR_MATRIX_CALL_SILENCE = toString cfg.matrix.call.silence;
+            HERDR_MATRIX_CALL_UNFINISHED_SILENCE = toString cfg.matrix.call.unfinishedSilence;
           }
           // lib.optionalAttrs (cfg.matrix.call.enable && cfg.matrix.call.serviceUrl != null) {
             HERDR_MATRIX_CALL_SERVICE = cfg.matrix.call.serviceUrl;
+          }
+          // lib.optionalAttrs cfg.matrix.record.enable {
+            HERDR_MATRIX_RECORD = "${config.xdg.stateHome}/herdr-matrix/record";
+          }
+          // lib.optionalAttrs (cfg.matrix.record.enable && cfg.matrix.record.keepDays != null) {
+            HERDR_MATRIX_RECORD_KEEP_DAYS = toString cfg.matrix.record.keepDays;
           });
           Restart = "on-failure";
           RestartSec = 10;
@@ -899,6 +1000,25 @@ in
           RestartMaxDelaySec = "5min";
           # A missing model: each restart would start the failed download again
           RestartPreventExitStatus = 3;
+          # The server takes the agents' text: no network, the file system
+          # read-only, no home but the model files and the socket's
+          # directory, no device but the GPU. A user unit gets these from
+          # its own user namespace.
+          # Made outside the namespace, which binds it
+          ExecStartPre = "+${lib.getExe' pkgs.coreutils "mkdir"} -p -m 0700 %t/herdr-matrix";
+          PrivateUsers = true;
+          PrivateNetwork = true;
+          RestrictAddressFamilies = "AF_UNIX";
+          NoNewPrivileges = true;
+          ProtectSystem = "strict";
+          ProtectHome = "tmpfs";
+          PrivateTmp = true;
+          PrivateDevices = true;
+          # Vulkan; a user manager may not enforce it
+          DeviceAllow = "char-drm rw";
+          BindPaths = [ "%t/herdr-matrix" "-/dev/dri" ];
+          # A missing file is left to the script, which exits 3
+          BindReadOnlyPaths = map (file: "-${modelPath file}") [ cfg.matrix.speak.voice cfg.matrix.speak.model ];
         };
         Install.WantedBy = [ "default.target" ];
       };

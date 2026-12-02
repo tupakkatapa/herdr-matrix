@@ -169,6 +169,17 @@ impl Bot {
             self.say(&not_running(name.as_deref()), To::chat(chat))?;
             return Ok(false);
         };
+        // The record keeps the names of the files, not where they are
+        let names: Vec<PathBuf> = paths
+            .iter()
+            .filter_map(|p| p.file_name())
+            .map(|name| {
+                let name = name.to_string_lossy();
+                PathBuf::from(name.splitn(3, '-').nth(2).unwrap_or(&name))
+            })
+            .collect();
+        let recorded = files_prompt(&captions, &names);
+        let record = self.record_heard("text", &recorded, Some(pane), chat);
         self.deliver(
             a,
             &agents,
@@ -178,6 +189,8 @@ impl Bot {
                 kind: Delivery::File,
                 chat,
                 quote: None,
+                record: record.as_deref(),
+                unshown: None,
             },
         )
     }
@@ -246,6 +259,8 @@ impl Bot {
                         kind,
                         chat: None,
                         quote: None,
+                        record: None,
+                        unshown: None,
                     },
                 )?,
                 None => false,

@@ -139,6 +139,22 @@ in
     assert unit.Service.RestartSteps == 5 && unit.Service.RestartMaxDelaySec == "5min";
     assert unit.Service.RestartPreventExitStatus == 3 && unit.Install.WantedBy == [ "default.target" ];
     assert unit.Service.Environment == [ "GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1" ];
+    # Confined: no network, the file system read-only, no home but the
+    # model files and the socket's directory, no device but the GPU
+    assert removeAttrs unit.Service [ "ExecStart" "Environment" "Restart" "RestartSec" "RestartSteps" "RestartMaxDelaySec" "RestartPreventExitStatus" ] == {
+      ExecStartPre = "+${pkgs.coreutils}/bin/mkdir -p -m 0700 %t/herdr-matrix";
+      PrivateUsers = true;
+      PrivateNetwork = true;
+      RestrictAddressFamilies = "AF_UNIX";
+      NoNewPrivileges = true;
+      ProtectSystem = "strict";
+      ProtectHome = "tmpfs";
+      PrivateTmp = true;
+      PrivateDevices = true;
+      DeviceAllow = "char-drm rw";
+      BindPaths = [ "%t/herdr-matrix" "-/dev/dri" ];
+      BindReadOnlyPaths = [ "-${voice}" "-${model}" ];
+    };
     assert lib.getName default.package == "audio-cpp" && default.threads == 8;
     assert lib.hasSuffix "/4SZHfMpw-p46Ywgs.safetensors" default.voice.url;
     pkgs.runCommand "herdr-matrix-module-speak" { nativeBuildInputs = [ pkgs.jq ]; } ''
@@ -241,15 +257,17 @@ in
       grep -qxF ${lib.escapeShellArg "${vad} https://e.org/silero.bin ${empty}"} ${vadded.systemd.user.services.herdr-matrix-models.Service.ExecStart}
       if grep -qF silero ${plain.systemd.user.services.herdr-matrix-models.Service.ExecStart}; then exit 1; fi
       if grep -qF herdr-matrix-speak ${plain.systemd.user.services.herdr-matrix-models.Service.ExecStart}; then exit 1; fi
+      if grep -qF restart ${plain.systemd.user.services.herdr-matrix-models.Service.ExecStart}; then exit 1; fi
       touch $out
     '';
   # Calls: off, the unit is the same whatever else `call` sets; on, the
-  # helper and the service are in its environment. A call needs the
-  # service and whisper; without a voice, a warning
+  # helper, the service and the silences are in its environment. A call
+  # needs the service and whisper; without a voice, a warning. A silence
+  # is from the helper's 0.7 s to 10 s, the unfinished one no shorter
   module-call =
     let
       model = { url = "https://e.org/ggml.bin"; hash = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="; };
-      withCall = settings: eval { programs.herdr = { enable = true; matrix = matrix // { transcribe.model = model; } // settings; }; };
+      withCall = settings: eval { programs.herdr = { enable = true; matrix = matrix // { transcribe = { inherit model; vad = model; }; } // settings; }; };
       helper = pkgs.writeShellScriptBin "herdr-matrix-call" "";
       url = "https://rtc.example.org/livekit/jwt";
       call = { enable = true; package = helper; serviceUrl = url; };
@@ -261,18 +279,76 @@ in
     pass "herdr-matrix-module-call" {
       off-unit-unchanged = service off == service bare;
       off-no-warnings = off.warnings == [ ];
-      on-helper = lib.elem "\"HERDR_MATRIX_CALL_HELPER=${helper}/bin/herdr-matrix-call\"" (service on).Service.Environment;
+      on-helper = lib.any (v: builtins.match "\"HERDR_MATRIX_CALL_HELPER=/nix/store/[^/]*-herdr-matrix-call\"" v != null) (service on).Service.Environment;
       on-service = lib.elem "\"HERDR_MATRIX_CALL_SERVICE=${url}\"" (service on).Service.Environment;
+      on-silence = lib.elem "\"HERDR_MATRIX_CALL_SILENCE=1.500000\"" (service on).Service.Environment;
+      on-unfinished = lib.elem "\"HERDR_MATRIX_CALL_UNFINISHED_SILENCE=3\"" (service on).Service.Environment;
+      silence-min = !(builtins.tryEval (withCall { call = call // { silence = 0.6; }; }).programs.herdr.matrix.call.silence).success;
+      silence-max = !(builtins.tryEval (withCall { call = call // { unfinishedSilence = 11; }; }).programs.herdr.matrix.call.unfinishedSilence).success;
+      unfinished-not-shorter = fails "programs.herdr.matrix.call.unfinishedSilence = 1: it is shorter than programs.herdr.matrix.call.silence = 2. Set programs.herdr.matrix.call.unfinishedSilence to 2 or more."
+        (withCall { call = call // { silence = 2; unfinishedSilence = 1; }; });
       on-ok = ok on;
       speakless-warns = on.warnings == [ speakless ];
       speaking-no-warnings = (withCall { inherit call; speak.enable = true; }).warnings == [ ];
-      default-helper = lib.elem "\"HERDR_MATRIX_CALL_HELPER=${lib.getExe self'.packages.herdr-matrix-call}\"" (service (withCall { call = { enable = true; serviceUrl = url; }; })).Service.Environment;
+      default-helper = "${(withCall { call = { enable = true; serviceUrl = url; }; }).programs.herdr.matrix.call.package}" == "${self'.packages.herdr-matrix-call}";
       needs-service = fails "programs.herdr.matrix.call.serviceUrl = null: the bot joins a call only through the authorization service of its media server. Set programs.herdr.matrix.call.serviceUrl, or set programs.herdr.matrix.call.enable = false."
         (withCall { call = { enable = true; package = helper; }; });
       needs-whisper = fails "programs.herdr.matrix.transcribe.model = null: the bot hears what you say in a call with whisper. Set programs.herdr.matrix.transcribe.model, or set programs.herdr.matrix.call.enable = false."
         (eval { programs.herdr = { enable = true; matrix = matrix // { inherit call; }; }; });
+      needs-vad = fails "programs.herdr.matrix.transcribe.vad = null: in a call the microphone is open all the time, and without the VAD model noise becomes invented prompts. Set programs.herdr.matrix.transcribe.vad, or set programs.herdr.matrix.call.enable = false."
+        (eval { programs.herdr = { enable = true; matrix = matrix // { transcribe.model = model; inherit call; }; }; });
       needs-safe-service = fails "programs.herdr.matrix.call.serviceUrl = ${builtins.toJSON plain}: the bot sends an OpenID token to it, so the URL must be https://, or http:// to localhost, 127.0.0.1 or [::1]. Use the https:// URL of the service."
         (withCall { call = call // { serviceUrl = plain; }; });
+    };
+  # The helper runs in bubblewrap, which binds the store, what TLS and name
+  # lookups read and the directory of the calls, and nothing else. The bot
+  # puts the calls under the cache home that the wrapper binds
+  module-call-helper =
+    let
+      model = { url = "https://e.org/ggml.bin"; hash = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="; };
+      helper = pkgs.writeShellScriptBin "herdr-matrix-call" "";
+      config = eval {
+        xdg.cacheHome = "/c";
+        programs.herdr = {
+          enable = true;
+          matrix = matrix // {
+            transcribe = { inherit model; vad = model; };
+            call = { enable = true; package = helper; serviceUrl = "https://rtc.example.org/livekit/jwt"; };
+          };
+        };
+      };
+      env = (service config).Service.Environment;
+      wrapper = lib.removeSuffix "\"" (lib.removePrefix "\"HERDR_MATRIX_CALL_HELPER=" (lib.findFirst (lib.hasPrefix "\"HERDR_MATRIX_CALL_HELPER=") "" env));
+      ro = path: "--ro-bind-try ${path} ${path}";
+      expected = pkgs.writeText "herdr-matrix-call-wrapper" ''
+        (umask 077 && ${pkgs.coreutils}/bin/mkdir -p -- /c/herdr-matrix/calls)
+        exec ${pkgs.bubblewrap}/bin/bwrap --unshare-all --share-net --die-with-parent --new-session --clearenv --ro-bind /nix/store /nix/store ${ro "/etc/ssl/certs/ca-certificates.crt"} ${ro "/etc/resolv.conf"} ${ro "/etc/hosts"} ${ro "/etc/nsswitch.conf"} --proc /proc --dev /dev --tmpfs /tmp --bind /c/herdr-matrix/calls /c/herdr-matrix/calls -- ${helper}/bin/herdr-matrix-call "$@"
+      '';
+    in
+    assert lib.elem "\"XDG_CACHE_HOME=/c\"" env;
+    assert lib.hasPrefix "/nix/store/" wrapper;
+    pkgs.runCommand "herdr-matrix-module-call-helper" { } ''
+      tail -n +2 ${wrapper} | grep -v '^$' | diff - ${expected}
+      touch $out
+    '';
+  # The record of the turns: off by default, else its directory
+  # in the state home and its days
+  module-record =
+    let
+      withRecord = record: eval { programs.herdr = { enable = true; matrix = matrix // { inherit record; }; }; };
+      on = withRecord { enable = true; };
+      kept = withRecord { enable = true; keepDays = 30; };
+      env = config: (service config).Service.Environment;
+    in
+    pass "herdr-matrix-module-record" {
+      off-unit-unchanged = service (withRecord { }) == service bare;
+      on-dir = lib.elem "\"HERDR_MATRIX_RECORD=/home/u/.local/state/herdr-matrix/record\"" (env on);
+      on-keeps-all = !(lib.any (lib.hasPrefix "\"HERDR_MATRIX_RECORD_KEEP_DAYS=") (env on));
+      kept-days = lib.elem "\"HERDR_MATRIX_RECORD_KEEP_DAYS=30\"" (env kept);
+      kept-ok = ok kept;
+      days-need-record = fails "programs.herdr.matrix.record.keepDays = 30: it sets how long the record keeps a line, and programs.herdr.matrix.record.enable is false. Set programs.herdr.matrix.record.enable = true, or remove programs.herdr.matrix.record.keepDays."
+        (withRecord { keepDays = 30; });
+      days-positive = !(builtins.tryEval (withRecord { enable = true; keepDays = 0; }).programs.herdr.matrix.record.keepDays).success;
     };
   # Per-agent settings: none, no file and no prompt units; else the
   # file, and a service and timer per prompt that pass its text whole

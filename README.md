@@ -10,8 +10,9 @@ A Matrix chat with the coding agents that [herdr](https://github.com/ogulcanceli
 - **One chat, one agent at a time**: what you write goes to the attached agent. What it says comes back as it works.
 - **Away notices**: after `!away`, every agent that stops or waits on a choice posts in the chat.
 - **Choices**: questions and permission prompts come as numbered lists. Tap a number to answer.
-- **Files and voice**: pictures and files go to the agent. Once you set [`transcribe.model`](docs/REFERENCE.md#voice-model), voice messages are transcribed and count as written. `!transcript on` shows their text. With [`speak.enable`](docs/REFERENCE.md#spoken-answers), `!speak voice` speaks the answer to a voice message, and `!speak on` speaks every answer.
-- **Calls** (experimental): call the bot in a chat, talk to the agent and hear its answer. A permission prompt still needs a tap or a typed answer. See [Calls](docs/REFERENCE.md#calls).
+- **Files and voice**: pictures and files go to the agent. Once you set [`transcribe.model`](docs/REFERENCE.md#voice-model), voice messages are transcribed and count as written. `!transcript on` shows their text, and in a call both what you say and the answer. With [`speak.enable`](docs/REFERENCE.md#spoken-answers), `!speak voice` speaks the answer to a voice message, and `!speak on` speaks every answer.
+- **Calls** (experimental): call the bot in a chat, talk to the agent and hear its answer. While you are in the call, the agent's answer to a typed message or a timer is said too. A permission prompt still needs a tap or a typed answer. See [Set up calls](#set-up-calls).
+- **Record**: [`record.enable`](docs/REFERENCE.md#record-of-the-turns) keeps a local record of the turns.
 - **Replies, threads, edits and deletions**: a reply goes to the agent of its message. A message in a thread gets its answer in that thread. An edit or a deletion of your message reaches the agent that got it.
 - **Files from the agent**: `herdr-matrix send` posts a file in the agent's chat.
 - **Reactions**: in both directions. `herdr-matrix react` is the agent's side.
@@ -152,10 +153,67 @@ What works per kind. `Untested` means that no test and no real run showed it yet
 | `!away [on\|off]` | Every agent posts here when it stops or asks |
 | `!here` | Only answers to your messages come here |
 | `!speak [on\|off\|voice]` | Speak each answer, none, or the answer to a voice message |
-| `!transcript [on\|off]` | Show the text of each voice message, or only of keys and commands |
+| `!transcript [on\|off]` | Show the text of each voice message, and in a call what you say and the answer; or only keys and commands |
 | `!help` | This text |
 
 [Commands](docs/REFERENCE.md#commands) gives the rules of each command.
+
+## Set up calls
+
+Calls are experimental. The bot joins a call that you start in Element X, hears you with whisper, and says the answer with a local voice server. Element X on Android is tested. Other clients are not.
+
+1. **Have the MatrixRTC parts.** Element Call needs the same parts:
+   - A LiveKit server, the media server. Its URL must be `wss://`, or `ws://` on the bot's host.
+   - lk-jwt-service, the authorization service. It must give each participant an identity that starts with the Matrix user id and `:`. A service that hashes the identities makes the bot leave each call at once.
+   - The service in `.well-known/matrix/client` of your server, so that your client finds it:
+
+     ```json
+     "org.matrix.msc4143.rtc_foci": [
+       { "type": "livekit", "livekit_service_url": "https://matrix-rtc.example.org/livekit/jwt" }
+     ]
+     ```
+
+   - Delayed events (MSC4140) on the homeserver are optional. Without them, the bot's membership outlasts a crash of the bot by up to 4 hours.
+   - Outbound network from the bot's host to the media server. The call helper connects to it.
+
+2. **Set the options.** `call.serviceUrl` is the `livekit_service_url` of step 1. It must be `https://`, or `http://` on the bot's host. Evaluation refuses `call.enable` without `call.serviceUrl`, `transcribe.model` and `transcribe.vad`, and warns without `speak.enable`.
+
+   ```nix
+   programs.herdr.matrix = {
+     call = {
+       enable = true;
+       serviceUrl = "https://matrix-rtc.example.org/livekit/jwt";
+       silence = 1.5; # optional: the pause in seconds that does not end your turn
+       unfinishedSilence = 3; # optional: the same, after words with no full stop
+     };
+     transcribe = {
+       model = {
+         url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin";
+         hash = "sha256-G+OpsgY4Z7k35k4ux0gzZKeZF+FX+pjF2UtcH//qmHs=";
+       };
+       vad = {
+         url = "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v6.2.0.bin";
+         hash = "sha256-KqJpt4XutTqCmDogUB3ffB2cSOM6tjpBORrGyff7aYc=";
+       };
+     };
+     speak.enable = true;
+     record = { # optional: a local record of each turn
+       enable = true;
+       keepDays = 30;
+     };
+   };
+   ```
+
+3. **Switch.** The flake builds the call helper and the voice server on your machine. The first build takes a while. Then `herdr-matrix-models` downloads the models: watch it with `journalctl --user -u herdr-matrix-models -f`. `herdr-matrix-speak` starts when its model and voice are there.
+
+4. **Call the bot.** Start a call in the main chat, or in an agent's own chat. The bot does not answer a ring: it joins when your client joins the call. When it works:
+   - The chat shows `Joined the call: I hear you and say each answer.`
+   - The call plays two short blips and says "Hello. You talk to <agent>."
+   - Talk, then pause. A cue of two soft notes plays when the agent gets what you said. The call then says the answer.
+
+   When the bot does not join, the chat says why. When `call.serviceUrl` is not the service of your call, the chat says `Could not join the call: its service <url> is not call.serviceUrl`: set `call.serviceUrl` to that `<url>`. See [Troubleshooting](docs/REFERENCE.md#troubleshooting).
+
+[Calls](docs/REFERENCE.md#calls) gives the rules, and [SECURITY.md](docs/SECURITY.md#calls) the trust model.
 
 ## For the agent
 
@@ -166,7 +224,7 @@ To give it to an agent, see [Agent guide](docs/REFERENCE.md#agent-guide).
 ## More
 
 - [`docs/REFERENCE.md`](docs/REFERENCE.md): the detailed rules of the chat, the settings, the command line, troubleshooting and limitations
-- [`docs/SECURITY.md`](docs/SECURITY.md): who can command the bot, the chat gate and confined agents
+- [`docs/SECURITY.md`](docs/SECURITY.md): who can command the bot, calls, the record of the turns, the chat gate and confined agents
 - [`CHANGELOG.md`](CHANGELOG.md): the changes of each release
 - [`AGENTS.md`](AGENTS.md): the checks, the layout and the conventions, for developers and coding agents
 - [`nix/homeModules/herdr-matrix`](nix/homeModules/herdr-matrix/default.nix): every option

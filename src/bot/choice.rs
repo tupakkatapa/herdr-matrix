@@ -20,7 +20,7 @@ const KEY_TAP_HINT: &str = "Tap a number, or write y, n or esc.";
 const SCREEN_KEYS: &str = "Keys work on this screen: write esc or enter.";
 const SCREEN_NUMBERS: &str = "Keys work on this screen: write esc or enter, or a number.";
 /// What a call hears of a choice that it cannot answer
-const IN_THE_CHAT: &str = "Answer in the chat.";
+const IN_THE_CHAT: &str = "Answer in the chat, or say cancel.";
 /// The numbers of the options as a call hears them
 const NUMBER_WORDS: [&str; NUMBER_KEYS] = [
     "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine",
@@ -81,10 +81,30 @@ impl Shown {
                 }
                 said.join("\n")
             }
-            Self::Choice(c) => format!("{} {IN_THE_CHAT}", c.question),
+            Self::Choice(c) => match asked(&c.above) {
+                Some(what) => format!("{what}. {} {IN_THE_CHAT}", c.question),
+                None => format!("{} {IN_THE_CHAT}", c.question),
+            },
             Self::Nothing => format!("The agent waits on a choice. {IN_THE_CHAT}"),
         }
     }
+}
+
+/// What a choice on the screen is about, from the lines `above` it: the
+/// last of them in plain words, such as the description of a command.
+fn asked(above: &str) -> Option<&str> {
+    above
+        .lines()
+        .map(str::trim)
+        .rev()
+        .find(|line| {
+            line.contains(' ')
+                && line.chars().count() <= 80
+                && line
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || " ,.'-".contains(c))
+        })
+        .map(|line| line.trim_end_matches('.'))
 }
 
 /// The number reactions of a choice message: the pane of its agent, its
@@ -130,10 +150,11 @@ impl Bot {
 
     /// The question an agent waits on, or its screen for any other choice;
     /// a reaction to this message answers it. Remembers what it showed, so
-    /// an answer goes only to that choice.
-    pub(super) fn ask(&mut self, a: &Agent, turn: &Turn, how: Post) -> Result<()> {
+    /// an answer goes only to that choice. What a call hears of it.
+    pub(super) fn ask(&mut self, a: &Agent, turn: &Turn, how: Post) -> Result<String> {
         let shown = self.shown_now(a, turn)?;
-        self.ask_shown(a, &shown, how)
+        self.ask_shown(a, &shown, how)?;
+        Ok(shown.read_out())
     }
 
     /// `ask` for the choice `shown`.
@@ -180,6 +201,15 @@ impl Bot {
             self.call_say(how.chat, &shown.read_out());
         }
         self.show_choice(&a.pane_id, events, shown, how.chat)
+    }
+
+    /// Reads out in the call in the room of `chat` the choice that `a`
+    /// waits on.
+    pub(super) fn read_out(&mut self, a: &Agent, chat: Option<&Chat>) -> Result<()> {
+        let turn = self.turn(a);
+        let shown = self.shown_now(a, &turn)?;
+        self.call_say(chat, &shown.read_out());
+        Ok(())
     }
 
     /// Posts the screen a slash command left, with the keys that answer

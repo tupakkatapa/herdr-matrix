@@ -373,7 +373,7 @@ impl Bot {
         self.forget_retries(pane, &chat.user);
         self.save()?;
         self.log(&format!("{pane} chat ended: {}", why.reason()));
-        self.hang_up(&chat.room, "the chat ended");
+        self.chat_ended(&chat.room);
         if let Err(err) = self.leave_chat(&chat, why) {
             self.log(&format!("error: kill {pane}: {err}"));
         }

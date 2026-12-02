@@ -219,32 +219,46 @@ pub fn transcript(heard: &str) -> String {
 }
 
 /// Characters of a voice message at most, before the line that says the
-/// rest is in the text
+/// rest is in the chat
 pub const SPEECH_MAX: usize = 1500;
-pub const SPEECH_REST: &str = "The rest is in the text.";
+pub const SPEECH_REST: &str = "The rest is in the chat.";
 /// What a voice message says in place of each run of code blocks
 const CODE_LEFT_OUT: &str = "Code left out.";
+
+/// A message as a voice says it, and whether the voice leaves out some of
+/// what the message holds.
+#[derive(Debug, PartialEq)]
+pub struct Speech {
+    pub said: String,
+    /// True when the message holds code, an address or a rest after the cut
+    pub left_out: bool,
+}
 
 /// A message as a voice message says it, a line for each line of prose:
 /// code blocks left out, with a short note in place of each run of them; no
 /// marks of code, emphasis, headings, lists or quotes; links as their label,
-/// bare addresses left out; a colon before a space as a full stop. A long one
+/// bare addresses left out, and a line that points to the chat for them; a
+/// colon before a space as a full stop. A long one
 /// is cut at the end of a sentence or line. Empty when there is nothing to
 /// say.
 #[must_use]
-pub fn speech(text: &str) -> String {
+pub fn speech(text: &str) -> Speech {
     static MARK: LazyLock<Regex> =
         LazyLock::new(|| re(r"(?m)^[ \t]*(?:#{1,6}|[-*+]|\d+[.)]|>)(?:[ \t]+|$)"));
     static URL: LazyLock<Regex> = LazyLock::new(|| re(r"<?https?://[^\s>]+>?"));
     static UNDERSCORE: LazyLock<Regex> = LazyLock::new(|| re(r"(^|\s)_+|_+(\s|[.,;:!?]|$)"));
     let mut lines: Vec<String> = Vec::new();
+    let mut left_out = false;
+    let mut addresses = 0;
     for (i, part) in text.split("```").enumerate() {
         if i % 2 == 1 {
+            left_out = true;
             if lines.last().is_none_or(|line| line != CODE_LEFT_OUT) {
                 lines.push(CODE_LEFT_OUT.into());
             }
             continue;
         }
+        addresses += URL.find_iter(part).count();
         let prose = LINK.replace_all(part, "${1}");
         let prose = URL.replace_all(&prose, "");
         let prose = prose.replace(['`', '*'], "");
@@ -257,12 +271,21 @@ pub fn speech(text: &str) -> String {
             }
         }
     }
+    left_out |= addresses > 0;
     if lines.iter().all(|line| line == CODE_LEFT_OUT) {
-        return String::new();
+        return Speech {
+            said: String::new(),
+            left_out,
+        };
+    }
+    match addresses {
+        0 => {}
+        1 => lines.push("The link is in the chat.".into()),
+        _ => lines.push("The links are in the chat.".into()),
     }
     let said = colons_as_stops(&lines.join("\n"));
     if said.chars().count() <= SPEECH_MAX {
-        return said;
+        return Speech { said, left_out };
     }
     let head: String = said.chars().take(SPEECH_MAX).collect();
     let next = said[head.len()..].chars().next();
@@ -277,7 +300,10 @@ pub fn speech(text: &str) -> String {
     let end = sentence
         .or_else(|| head.rfind(char::is_whitespace))
         .unwrap_or(head.len());
-    format!("{}\n{SPEECH_REST}", head[..end].trim_end())
+    Speech {
+        said: format!("{}\n{SPEECH_REST}", head[..end].trim_end()),
+        left_out: true,
+    }
 }
 
 /// `said` with each colon before whitespace a full stop, and the letter
@@ -636,20 +662,38 @@ mod tests {
     fn speech_leaves_out_code_and_marks() {
         let text = "# Result\n\nThe **fix** is in `src/app.rs`:\n\n```rust\nfn main() {}\n```\n\n```\nmore\n```\n\n- one _thing_\n- two\n1. three\n> quoted\n\nSee [the docs](https://example.org/docs) or https://example.org/raw.";
         assert_eq!(
-            speech(text),
-            "Result\nThe fix is in src/app.rs.\nCode left out.\none thing\ntwo\nthree\nquoted\nSee the docs or"
+            speech(text).said,
+            "Result\nThe fix is in src/app.rs.\nCode left out.\none thing\ntwo\nthree\nquoted\nSee the docs or\nThe links are in the chat."
         );
         assert_eq!(
-            speech("a ```x``` b ```y``` c"),
+            speech("a ```x``` b ```y``` c").said,
             "a\nCode left out.\nb\nCode left out.\nc"
         );
-        assert_eq!(speech("Use snake_case here."), "Use snake_case here.");
+        assert_eq!(speech("Use snake_case here.").said, "Use snake_case here.");
+    }
+
+    #[test]
+    fn speech_that_drops_a_link_says_it_is_in_the_chat() {
+        for (text, said) in [
+            (
+                "See [the docs](https://example.org/docs).",
+                "See the docs.\nThe link is in the chat.",
+            ),
+            (
+                "See <https://example.org/raw>.",
+                "See .\nThe link is in the chat.",
+            ),
+            ("All tests pass.", "All tests pass."),
+        ] {
+            assert_eq!(speech(text).said, said, "{text:?}");
+        }
+        assert_eq!(SPEECH_REST, "The rest is in the chat.");
     }
 
     #[test]
     fn speech_says_a_colon_before_a_space_as_a_full_stop() {
         assert_eq!(
-            speech("My mistake: the bag isn't in.\nNote:\nÄiti: 10:30, a::b, x:y"),
+            speech("My mistake: the bag isn't in.\nNote:\nÄiti: 10:30, a::b, x:y").said,
             "My mistake. The bag isn't in.\nNote.\nÄiti. 10:30, a::b, x:y"
         );
     }
@@ -662,7 +706,7 @@ mod tests {
             "https://example.org\n---",
             "> \n\n***",
         ] {
-            assert_eq!(speech(text), "", "{text:?}");
+            assert_eq!(speech(text).said, "", "{text:?}");
         }
     }
 
@@ -670,15 +714,35 @@ mod tests {
     fn long_speech_ends_at_a_sentence() {
         let sentence = "This sentence has exactly fifty characters in it. ";
         let text = sentence.repeat(40);
-        let said = speech(&text);
+        let said = speech(&text).said;
         let rest = format!("\n{SPEECH_REST}");
         let head = said.strip_suffix(&rest).expect("the rest is pointed to");
         assert!(head.ends_with("in it."), "{head:?}");
         assert!(head.chars().count() <= SPEECH_MAX);
         assert!(head.chars().count() > SPEECH_MAX - sentence.len());
         let words = "word ".repeat(400);
-        let said = speech(&words);
+        let said = speech(&words).said;
         assert!(said.ends_with(&format!("word{rest}")), "{said:?}");
-        assert_eq!(speech(&sentence.repeat(30)), sentence.repeat(30).trim_end());
+        assert_eq!(
+            speech(&sentence.repeat(30)).said,
+            sentence.repeat(30).trim_end()
+        );
+    }
+
+    #[test]
+    fn speech_says_what_it_leaves_out() {
+        let sentence = "This sentence has exactly fifty characters in it. ";
+        for (text, left_out) in [
+            ("All tests pass. The `fix` is **in**.", false),
+            ("Done.\n\n```\nls\n```", true),
+            ("```\nls\n```", true),
+            ("See [the docs](https://example.org/docs).", true),
+            ("See https://example.org/raw.", true),
+            ("See <https://example.org/raw>.", true),
+            (&sentence.repeat(40), true),
+            (&sentence.repeat(30), false),
+        ] {
+            assert_eq!(speech(text).left_out, left_out, "{text:?}");
+        }
     }
 }

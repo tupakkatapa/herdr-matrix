@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use super::Delivery;
+use super::{Delivery, How};
 use crate::bot::{Bot, Here, To};
 use crate::commands::spoken;
 use crate::matrix::{Api as _, Inbound, Media, What};
@@ -15,15 +15,17 @@ use crate::{Result, files};
 const TRANSCRIPT: &str = "\u{1F5E3}\u{FE0F}";
 
 impl Bot {
-    /// What the owner says in a voice message `id`, as typed; None when
-    /// nothing. The message shows read, and the chat typing, while it is
-    /// heard.
+    /// What the owner says in a voice message `id` to the agent in `to`, as
+    /// typed, and its turn in the record; None when nothing. The message
+    /// shows read, and the chat typing, while it is heard. The record keeps
+    /// what was heard.
     pub(super) fn listen(
         &mut self,
         media: &Media,
         id: Option<&str>,
         chat: Option<&Chat>,
-    ) -> Result<Option<String>> {
+        to: Option<&str>,
+    ) -> Result<Option<(String, Option<String>)>> {
         if self.deps.transcribe.is_none() {
             self.say(
                 "Voice messages are not set up: set transcribe.model.",
@@ -39,7 +41,9 @@ impl Bot {
                 self.say(said, To::chat(chat))?;
                 return Ok(None);
             }
-            self.echo(&heard, id, chat, self.state.transcript).map(Some)
+            let record = self.record_heard("voice", &heard, to, chat);
+            let typed = self.echo(&heard, id, chat, self.state.transcript)?;
+            Ok(Some((typed, record)))
         });
         self.show_typing(chat, false);
         typed
@@ -47,18 +51,15 @@ impl Bot {
 
     /// What the owner said, as typed. What was heard shows first as a quiet
     /// reply to the voice message `id`, when `shown` or when it became a key
-    /// or a command, with what it became. A command comes only from a
-    /// spoken one: the `!` and `/` that lead what was heard are dropped.
-    fn echo(
+    /// or a command, with what it became.
+    pub(in crate::bot) fn echo(
         &mut self,
         heard: &str,
         id: Option<&str>,
         chat: Option<&Chat>,
         shown: bool,
     ) -> Result<String> {
-        let bare = heard.trim_start_matches(['!', '/']);
-        let typed = spoken(bare);
-        let became = typed != bare && typed != heard;
+        let (typed, became) = typed(heard);
         if !became && !shown {
             return Ok(typed);
         }
@@ -78,7 +79,8 @@ impl Bot {
 
     /// What the owner said in the call in `chat`, the own chat of the agent
     /// in pane `own_pane` or the main chat: handled as a voice message, in
-    /// the main timeline. A failure is said in the chat.
+    /// the main timeline. A refusal shows what was heard. A failure is said
+    /// in the chat. The record keeps what was heard.
     pub(in crate::bot) fn said_in_call(
         &mut self,
         heard: &str,
@@ -86,8 +88,27 @@ impl Bot {
         own_pane: Option<&str>,
     ) {
         self.hand_over(|held| held.to.own_pane() == own_pane);
-        self.here = Here::Main;
-        let done = self.echo(heard, None, chat, true).and_then(|typed| {
+        let here = std::mem::replace(&mut self.here, Here::Main);
+        let to = own_pane
+            .map(str::to_owned)
+            .or_else(|| self.attached(&self.listed).map(|a| a.pane_id.clone()));
+        let record = self.record_heard("call", heard, to.as_deref(), chat);
+        let (as_typed, became) = typed(heard);
+        let shown = self.state.transcript || became;
+        // A prompt goes before the chat shows it, a key or command after
+        let late = shown && !became;
+        let how = How {
+            kind: Delivery::Call,
+            record: record.as_deref(),
+            unshown: (!shown).then_some(heard),
+        };
+        let unshown = how.unshown;
+        let echoed = if late {
+            Ok(as_typed)
+        } else {
+            self.echo(heard, None, chat, shown)
+        };
+        let done = echoed.and_then(|typed| {
             let ev = Inbound {
                 id: None,
                 ts: self.now(),
@@ -97,23 +118,31 @@ impl Bot {
                 kind: "call".into(),
                 what: What::Text(typed.clone()),
             };
-            self.route(&ev, own_pane, chat, &typed, None, Delivery::Call)
+            self.route(&ev, own_pane, chat, &typed, None, how)?;
+            if late {
+                self.echo(heard, None, chat, true)?;
+            }
+            Ok(())
         });
         if let Err(err) = done {
+            if let Some(heard) = unshown
+                && let Err(err) = self.echo(heard, None, chat, true)
+            {
+                self.log(&format!("error: notice: {err}"));
+            }
             self.failed("deliver what you said", &err, To::chat(chat));
         }
-        self.here = Here::Turn;
+        self.here = here;
     }
 
     /// What a voice message says.
     fn hear(&mut self, media: &Media) -> Result<String> {
         let dir = self.deps.files.clone();
         let path = self.keep(media, &dir)?;
-        let heard = self
-            .deps
-            .transcribe
-            .as_ref()
-            .map_or_else(|| Ok(String::new()), |hear| hear(&path));
+        let heard = self.deps.transcribe.as_ref().map_or_else(
+            || Ok(String::new()),
+            |hear| hear(&path, false).map(|(text, _)| text),
+        );
         if let Err(err) = files::remove(&path) {
             self.log(&format!("error: {}: {err}", path.display()));
         }
@@ -146,6 +175,16 @@ impl Bot {
             self.log(&format!("error: typing: {err}"));
         }
     }
+}
+
+/// What the owner said, as typed, and true when it became a key or a
+/// command. A command comes only from a spoken one: the `!` and `/` that
+/// lead what was heard are dropped.
+pub(in crate::bot) fn typed(heard: &str) -> (String, bool) {
+    let bare = heard.trim_start_matches(['!', '/']);
+    let typed = spoken(bare);
+    let became = typed != bare && typed != heard;
+    (typed, became)
 }
 
 /// Bytes of a part of a transcript as body and HTML.

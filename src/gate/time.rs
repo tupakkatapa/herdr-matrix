@@ -55,7 +55,7 @@ fn days(year: i64, month: i64, day: i64) -> i64 {
 }
 
 /// The date of a count of days since 1970-01-01.
-fn civil(days: i64) -> (i64, i64, i64) {
+pub(crate) fn civil(days: i64) -> (i64, i64, i64) {
     let shifted = days + 719_468;
     let era = shifted.div_euclid(146_097);
     let of_era = shifted - era * 146_097;

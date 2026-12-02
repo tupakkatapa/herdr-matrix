@@ -47,6 +47,7 @@ fn hearing(dir: &Path) -> Hearing {
         gpu: None,
         vad: None,
         mark_unsure: false,
+        work: dir.join("work"),
     }
 }
 
@@ -65,7 +66,7 @@ fn whisper(
     language: &str,
     hint: &str,
 ) -> Result<String, Error> {
-    voice::whisper(hearing, audio, model, language, hint, &|_| {})
+    voice::whisper(hearing, audio, model, language, hint, false, &|_| {}).map(|(text, _)| text)
 }
 
 /// An ffmpeg that writes its last argument.
@@ -92,7 +93,61 @@ fn whisper_cleans_up() {
         whisper(&hearing(dir.path()), &audio, "model", "auto", "").expect("whisper"),
         "Hello, world."
     );
-    assert!(!dir.path().join("a.ogg.wav").exists());
+    assert_eq!(leftovers(dir.path()), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn whisper_hears_an_utterance_of_a_call_whole_without_ffmpeg() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    script(dir.path(), "ffmpeg", "exit 1");
+    script(
+        dir.path(),
+        "whisper-cli",
+        r#"for a; do case "$prev" in -f) test -s "$a" || exit 2;; esac; prev=$a; done; echo " Hello.""#,
+    );
+    let utterance = dir.path().join("1.wav");
+    fs::write(&utterance, "RIFF").expect("write");
+    let (text, runs) = voice::whisper(
+        &hearing(dir.path()),
+        &utterance,
+        "model",
+        "auto",
+        "",
+        true,
+        &|_| {},
+    )
+    .expect("whisper");
+    assert_eq!(text, "Hello.");
+    assert_eq!((runs.convert, runs.cut, runs.whisper.len()), (0, 0, 1));
+    assert!(utterance.exists());
+    assert_eq!(leftovers(dir.path()), [utterance]);
+}
+
+#[test]
+fn recording_larger_than_the_limit_is_not_copied() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    script(dir.path(), "ffmpeg", FFMPEG);
+    script(dir.path(), "whisper-cli", r#"echo " Hello.""#);
+    for whole in [false, true] {
+        let big = dir.path().join("1.wav");
+        fs::File::create(&big)
+            .and_then(|file| file.set_len(voice::AUDIO_MAX + 1))
+            .expect("a big file");
+        let err = voice::whisper(
+            &hearing(dir.path()),
+            &big,
+            "model",
+            "auto",
+            "",
+            whole,
+            &|_| {},
+        )
+        .expect_err("too big");
+        assert!(err.to_string().contains("larger than"), "{err}");
+        assert_eq!(leftovers(dir.path()), [big]);
+    }
 }
 
 #[test]
@@ -151,7 +206,7 @@ fn failed_whisper_cleans_up() {
     let audio = audio(dir.path());
     let err = whisper(&hearing(dir.path()), &audio, "model", "auto", "").expect_err("fails");
     assert_eq!(err.to_string(), "whisper-cli: err");
-    assert!(!dir.path().join("a.ogg.wav").exists());
+    assert_eq!(leftovers(dir.path()), Vec::<PathBuf>::new());
 }
 
 #[test]
@@ -172,7 +227,7 @@ fn failed_ffmpeg_cleans_up_and_hears_nothing() {
     let audio = audio(dir.path());
     let err = whisper(&hearing(dir.path()), &audio, "model", "auto", "").expect_err("fails");
     assert_eq!(err.to_string(), "ffmpeg: bad input");
-    assert!(!dir.path().join("a.ogg.wav").exists());
+    assert_eq!(leftovers(dir.path()), Vec::<PathBuf>::new());
     assert!(!log.exists());
 }
 
@@ -229,6 +284,15 @@ fn wavs(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// The files that hearing left in `dir` and in its work directory.
+fn leftovers(dir: &Path) -> Vec<PathBuf> {
+    let mut left = wavs(dir);
+    if let Ok(work) = fs::read_dir(dir.join("work")) {
+        left.extend(work.map(|e| e.expect("entry").path()));
+    }
+    left
+}
+
 #[test]
 fn pauses_show_as_marks() {
     let _serial = serial();
@@ -255,7 +319,7 @@ fn pauses_show_as_marks() {
     ] {
         assert!(cut.contains(filter), "{filter} in {cut}");
     }
-    assert_eq!(wavs(dir.path()), Vec::<PathBuf>::new());
+    assert_eq!(leftovers(dir.path()), Vec::<PathBuf>::new());
 }
 
 #[test]
@@ -279,7 +343,7 @@ fn silence_at_the_ends_is_cut_without_marks() {
         runs.contains("-af atrim=start=1.300:end=8.200,asetpts=PTS-STARTPTS "),
         "{runs}"
     );
-    assert_eq!(wavs(dir.path()), Vec::<PathBuf>::new());
+    assert_eq!(leftovers(dir.path()), Vec::<PathBuf>::new());
 }
 
 #[test]
@@ -295,7 +359,7 @@ fn recording_without_silence_is_heard_whole() {
         "whole"
     );
     assert_eq!(fs::read_to_string(&runs).expect("runs").lines().count(), 1);
-    assert_eq!(wavs(dir.path()), Vec::<PathBuf>::new());
+    assert_eq!(leftovers(dir.path()), Vec::<PathBuf>::new());
 }
 
 #[test]
@@ -315,7 +379,7 @@ fn failed_whisper_of_a_stretch_cleans_up() {
     let audio = audio(dir.path());
     let err = whisper(&hearing(dir.path()), &audio, "model", "auto", "").expect_err("fails");
     assert_eq!(err.to_string(), "whisper-cli: err");
-    assert_eq!(wavs(dir.path()), Vec::<PathBuf>::new());
+    assert_eq!(leftovers(dir.path()), Vec::<PathBuf>::new());
 }
 
 #[test]
@@ -335,7 +399,46 @@ fn whisper_runs_share_one_timeout() {
     };
     let err = whisper(&hearing, &audio, "model", "auto", "").expect_err("times out");
     assert_eq!(err.to_string(), "whisper-cli timed out");
-    assert_eq!(wavs(dir.path()), Vec::<PathBuf>::new());
+    assert_eq!(leftovers(dir.path()), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn whisper_writes_through_no_link_beside_the_recording() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    pausing_ffmpeg(
+        dir.path(),
+        &dir.path().join("runs"),
+        "lavfi.silence_start=3.0 lavfi.silence_end=4.5",
+    );
+    script(dir.path(), "whisper-cli", "echo heard");
+    let call = dir.path().join("call");
+    fs::create_dir(&call).expect("mkdir");
+    let audio = call.join("1.wav");
+    fs::write(&audio, "").expect("write");
+    let target = dir.path().join("target");
+    fs::write(&target, "kept").expect("write");
+    for name in ["1.wav.wav", "1.wav.0.wav", "1.wav.1.wav"] {
+        std::os::unix::fs::symlink(&target, call.join(name)).expect("link");
+    }
+    let heard = whisper(&hearing(dir.path()), &audio, "model", "auto", "");
+    assert_eq!(fs::read_to_string(&target).expect("read"), "kept");
+    assert_eq!(heard.expect("whisper"), "heard … heard");
+}
+
+#[test]
+fn recording_that_is_a_symlink_is_refused() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    let runs = dir.path().join("runs");
+    pausing_ffmpeg(dir.path(), &runs, "");
+    script(dir.path(), "whisper-cli", "echo heard");
+    let secret = dir.path().join("secret");
+    fs::write(&secret, "").expect("write");
+    let audio = dir.path().join("a.wav");
+    std::os::unix::fs::symlink(&secret, &audio).expect("link");
+    whisper(&hearing(dir.path()), &audio, "model", "auto", "").expect_err("refused");
+    assert!(!runs.exists());
 }
 
 #[test]
@@ -357,7 +460,7 @@ fn ffmpeg_and_whisper_share_one_timeout() {
     };
     let err = whisper(&hearing, &audio(dir.path()), "model", "auto", "").expect_err("times out");
     assert_eq!(err.to_string(), "ffmpeg timed out");
-    assert_eq!(wavs(dir.path()), Vec::<PathBuf>::new());
+    assert_eq!(leftovers(dir.path()), Vec::<PathBuf>::new());
 }
 
 #[test]
@@ -545,7 +648,7 @@ fn unreadable_json_fails() {
     };
     let err = whisper(&hearing, &audio(dir.path()), "model", "auto", "").expect_err("no JSON");
     assert!(err.to_string().starts_with("whisper-cli: "), "{err}");
-    assert_eq!(wavs(dir.path()), Vec::<PathBuf>::new());
+    assert_eq!(leftovers(dir.path()), Vec::<PathBuf>::new());
 }
 
 /// A whisper-cli that names its VAD arguments, or `none`.
@@ -599,12 +702,19 @@ fn failed_vad_run_is_heard_without_vad() {
         };
         let lines = RefCell::new(Vec::new());
         let log = |line: &str| lines.borrow_mut().push(line.to_owned());
-        assert_eq!(
-            voice::whisper(&hearing, &audio(dir.path()), "model", "auto", "", &log)
-                .expect("whisper"),
-            "heard",
-            "{gpu:?}"
-        );
+        let (heard, runs) = voice::whisper(
+            &hearing,
+            &audio(dir.path()),
+            "model",
+            "auto",
+            "",
+            false,
+            &log,
+        )
+        .expect("whisper");
+        assert_eq!(heard, "heard", "{gpu:?}");
+        let failed: Vec<bool> = runs.whisper.iter().map(|(_, failed)| *failed).collect();
+        assert_eq!(failed, [true, false], "{gpu:?}");
         assert_eq!(
             lines.into_inner(),
             ["error: whisper-cli: bad VAD model; heard again without VAD"],
@@ -647,7 +757,12 @@ fn vocabulary_is_read_at_each_voice_message() {
     );
     let file = dir.path().join("vocabulary");
     let (transcriber, lines) = transcriber(dir.path(), Some(file.clone()), None);
-    let hear = || transcriber.hear(&audio(dir.path())).expect("heard");
+    let hear = || {
+        transcriber
+            .hear(&audio(dir.path()), false)
+            .expect("heard")
+            .0
+    };
     fs::write(&file, "zorblat\n").expect("write");
     assert_eq!(hear(), "zorblat");
     fs::write(&file, "# names\nQuindle\nMira Vale\n").expect("write");
@@ -677,7 +792,12 @@ fn missing_vad_model_is_logged_once() {
     script(dir.path(), "whisper-cli", "echo heard");
     let vad = dir.path().join("silero.bin");
     let (transcriber, lines) = transcriber(dir.path(), None, Some(vad.clone()));
-    let hear = || transcriber.hear(&audio(dir.path())).expect("heard");
+    let hear = || {
+        transcriber
+            .hear(&audio(dir.path()), false)
+            .expect("heard")
+            .0
+    };
     assert_eq!(hear(), "heard");
     assert_eq!(hear(), "heard");
     fs::write(&vad, "").expect("write");
@@ -689,20 +809,32 @@ fn missing_vad_model_is_logged_once() {
 }
 
 #[test]
-fn missing_model_is_said_to_be_downloading() {
+fn missing_model_is_said_to_be_downloading_until_it_is_there() {
+    let _serial = serial();
     let dir = TempDir::new();
+    script(dir.path(), "ffmpeg", FFMPEG);
+    script(dir.path(), "whisper-cli", "echo heard");
+    let model = dir.path().join("ggml.bin");
     let transcriber = Transcriber::new(
         hearing(dir.path()),
-        dir.path().join("ggml.bin"),
+        model.clone(),
         "auto".into(),
         None,
         |_| {},
     );
     let err = transcriber
-        .hear(&dir.path().join("a.ogg"))
+        .hear(&audio(dir.path()), false)
         .expect_err("no model yet");
     assert!(matches!(err, Error::Refused(_)), "{err:?}");
     assert!(err.to_string().contains("still downloading"), "{err}");
+    fs::write(&model, "").expect("write");
+    assert_eq!(
+        transcriber
+            .hear(&audio(dir.path()), false)
+            .expect("heard")
+            .0,
+        "heard"
+    );
 }
 
 #[test]
@@ -739,7 +871,7 @@ esac"#,
         whisper(&hearing, &audio, "model", "en", "").expect("whisper"),
         "restart it … restart it now"
     );
-    assert_eq!(wavs(dir.path()), Vec::<PathBuf>::new());
+    assert_eq!(leftovers(dir.path()), Vec::<PathBuf>::new());
 }
 
 /// A 16-bit mono wav of `ms` of silence at 24 kHz, with a `LIST` chunk
@@ -890,9 +1022,12 @@ fn failed_encoding_is_the_error_of_speak() {
 fn failed_ffmpeg_is_the_error_of_whisper() {
     let _serial = serial();
     let dir = TempDir::new();
-    script(dir.path(), "ffmpeg", r#"echo "bad audio" >&2; exit 1"#);
-    // A file that cannot be removed
-    fs::create_dir_all(dir.path().join("a.ogg.wav/x")).expect("mkdir");
+    // Leaves a file that cannot be removed
+    script(
+        dir.path(),
+        "ffmpeg",
+        r#"for a; do out=$a; done; mkdir -p "$out/x"; echo "bad audio" >&2; exit 1"#,
+    );
     let err = whisper(
         &hearing(dir.path()),
         &audio(dir.path()),

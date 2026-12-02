@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::choice::Shown;
+use super::inbound::NO_AGENT_LINE;
 use super::own_chats::Why;
 use super::poll::{Expect, Reached};
 use super::{
@@ -23,7 +24,8 @@ use crate::state::{Away, Chat, Origin, Speaking};
 const FOLDERS_SHOWN: usize = 20;
 
 impl Bot {
-    /// Runs a command where the command table allows it.
+    /// Runs a command where the command table allows it; what a call says
+    /// of it, for one that can be spoken.
     pub(super) fn command(
         &mut self,
         word: &str,
@@ -32,7 +34,7 @@ impl Bot {
         ev: &Inbound,
         own_pane: Option<&str>,
         mine: Option<&Agent>,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         let chat = own_pane.and_then(|c| self.state.own_chats.get(c)).cloned();
         let chat = chat.as_ref();
         let to = To::chat(chat).quiet();
@@ -49,22 +51,22 @@ impl Bot {
                 (None, None) => format!("Unknown command {word}. !help lists the commands."),
             };
             self.say(&said, to)?;
-            return Ok(());
+            return Ok(None);
         };
         if entry.help(place).is_none() {
             self.log(word);
             self.say(&format!("{word} works in the main chat only."), to)?;
-            return Ok(());
+            return Ok(Some("That works in the main chat only.".into()));
         }
         let a = if entry.cmd.acts() {
             if let Some(own_pane) = own_pane.filter(|_| mine.is_none()) {
                 let name = self.chat_agent_name(own_pane);
                 self.say(&not_running(name.as_deref()), to)?;
-                return Ok(());
+                return Ok(Some(NO_AGENT_LINE[1].into()));
             }
             let Some(a) = mine.map_or_else(|| self.target(ev, agents, None), |a| Ok(Some(a)))?
             else {
-                return Ok(());
+                return Ok(Some(self.no_agent_line().into()));
             };
             self.log(&format!("{} {word}", a.pane_id));
             Some(a)
@@ -75,21 +77,32 @@ impl Bot {
         let agent = || a.expect("an acting command has its agent");
         let replied = self.replied(ev);
         let replied = replied.as_deref();
-        match entry.cmd {
+        let said = match entry.cmd {
             Cmd::Agents => {
                 let listing = self.listing(agents);
                 self.numbered = agents.iter().map(|a| a.pane_id.clone()).collect();
                 let modes = self.modes();
                 self.say("Agents:", to.screen(&listing).after(Some(&modes)))?;
+                "The agents are in the chat.".into()
             }
-            Cmd::Attach => self.attach(rest, agents, replied)?,
-            Cmd::New => self.new_agent(rest, agents)?,
-            Cmd::Chat => self.open_chat(rest, agents, replied)?,
-            Cmd::Leave => self.leave(rest, agents, chat, own_pane, replied)?,
+            Cmd::Attach => match self.attach(rest, agents, replied)? {
+                Some(name) => format!("Attached to {name}."),
+                None => "Which agent? The list is in the chat.".into(),
+            },
+            Cmd::New => return self.new_agent(rest, agents).map(|()| None),
+            Cmd::Chat => return self.open_chat(rest, agents, replied).map(|()| None),
+            Cmd::Leave => {
+                return self
+                    .leave(rest, agents, chat, own_pane, replied)
+                    .map(|()| None);
+            }
             Cmd::Last => self.last(agent(), to)?,
-            Cmd::Screen => self.screen(agent(), rest, to)?,
-            Cmd::Stop => self.stop(agent(), to)?,
-            Cmd::Exit => self.exit(agent(), rest, chat, own_pane)?,
+            Cmd::Screen => {
+                self.screen(agent(), rest, to)?;
+                "The screen is in the chat.".into()
+            }
+            Cmd::Stop => self.stop(agent(), to)?.into(),
+            Cmd::Exit => return self.exit(agent(), rest, chat, own_pane).map(|()| None),
             Cmd::Away => match rest.to_lowercase().as_str() {
                 "" | "on" => self.set_away(Away::On, to)?,
                 "off" => self.set_away(Away::Off, to)?,
@@ -99,18 +112,23 @@ impl Bot {
                         "Away is {now}. !away turns it on, !here or !away off turns it off."
                     );
                     self.say(&said, to)?;
+                    return Ok(None);
                 }
             },
             Cmd::Here => self.set_away(Away::Off, to)?,
-            Cmd::Speak => self.set_speaking(rest, to)?,
-            Cmd::Transcript => self.set_transcript(rest, to)?,
-            Cmd::Help => self.help(place, mine, to)?,
-        }
-        Ok(())
+            Cmd::Speak => return self.set_speaking(rest, to).map(|()| None),
+            Cmd::Transcript => return self.set_transcript(rest, to).map(|()| None),
+            Cmd::Help => {
+                self.help(place, mine, to)?;
+                "The commands are in the chat.".into()
+            }
+        };
+        Ok(Some(said))
     }
 
-    /// Turns away on or off; the main chat's name shows it.
-    fn set_away(&mut self, away: Away, to: To) -> Result<()> {
+    /// Turns away on or off; the main chat's name shows it. What a call
+    /// says of it.
+    fn set_away(&mut self, away: Away, to: To) -> Result<String> {
         self.state.away = away;
         self.save()?;
         self.nick();
@@ -121,7 +139,11 @@ impl Bot {
             Away::Off => "Away is off: only answers to what you send from here come here.",
         };
         self.say(said, to)?;
-        Ok(())
+        Ok(match away {
+            Away::On => "Away is on.",
+            Away::Off => "Away is off.",
+        }
+        .into())
     }
 
     /// What is set up of what some commands need.
@@ -197,45 +219,56 @@ impl Bot {
     }
 
     /// Shows the text of each voice message, or only of one that became a
-    /// key or a command; anything but `on` or `off` says which.
+    /// key or a command, and in a call also what the owner says and the
+    /// answer; anything but `on` or `off` says which.
     fn set_transcript(&mut self, rest: &str, to: To) -> Result<()> {
         if self.deps.transcribe.is_none() {
             self.say("Voice messages are not set up: set transcribe.model.", to)?;
             return Ok(());
         }
-        let (transcript, said) = match rest.to_lowercase().as_str() {
+        let calls = self.deps.calls.is_some();
+        let (transcript, said, in_call) = match rest.to_lowercase().as_str() {
             "on" => (
                 true,
                 "Transcripts are on: in every chat, the text of each voice message shows as a reply to it.",
+                " In a call, what you say and the answer show too.",
             ),
             "off" => (
                 false,
                 "Transcripts are off: in every chat, the text of a voice message shows only when it became a key or a command.",
+                " In a call, what you say shows only then too, and of the answer only what the call does not say.",
             ),
             _ => {
                 let now = if self.state.transcript { "on" } else { "off" };
+                let in_call = if calls {
+                    " In a call, !transcript on also shows what you say and the answer."
+                } else {
+                    ""
+                };
                 let said = format!(
                     "Transcripts are {now}. !transcript on shows the text of each voice message, \
-                     !transcript off only of one that became a key or a command."
+                     !transcript off only of one that became a key or a command.{in_call}"
                 );
                 self.say(&said, to)?;
                 return Ok(());
             }
         };
+        let in_call = if calls { in_call } else { "" };
         self.state.transcript = transcript;
         self.save()?;
-        self.say(said, to)?;
+        self.say(&format!("{said}{in_call}"), to)?;
         Ok(())
     }
 
-    fn last(&mut self, a: &Agent, to: To) -> Result<()> {
+    /// Posts the last message of `a`; that message.
+    fn last(&mut self, a: &Agent, to: To) -> Result<String> {
         let turn = self.turn(a);
         let said = turn
             .messages
             .last()
             .map_or("Nothing said yet.", |(_, t)| t.as_str());
         self.say(said, to.pane(&a.pane_id))?;
-        Ok(())
+        Ok(said.to_owned())
     }
 
     fn screen(&mut self, a: &Agent, rest: &str, to: To) -> Result<()> {
@@ -257,31 +290,43 @@ impl Bot {
         Ok(())
     }
 
-    fn stop(&mut self, a: &Agent, to: To) -> Result<()> {
+    /// Interrupts `a`; what a call says of it.
+    fn stop(&mut self, a: &Agent, to: To) -> Result<&'static str> {
         let to = to.pane(&a.pane_id);
         if a.status != Status::Working && !self.on_its_screen(a) {
-            let said = if a.status == Status::Blocked {
-                format!(
-                    "**{}** is not working; it waits on a choice. Answer esc to cancel it.",
-                    a.name
+            let (said, line) = if a.status == Status::Blocked {
+                (
+                    format!(
+                        "**{}** is not working; it waits on a choice. Answer esc to cancel it.",
+                        a.name
+                    ),
+                    "It waits on a choice. Say cancel to cancel it.",
                 )
             } else {
-                format!("**{}** is not working; nothing to stop.", a.name)
+                (
+                    format!("**{}** is not working; nothing to stop.", a.name),
+                    "Nothing to stop.",
+                )
             };
             self.say(&said, to)?;
-            return Ok(());
+            return Ok(line);
         }
         let sent = herdr::send_keys(self.deps.herdr.as_mut(), &a.pane_id, "esc");
         if self.leave_screen(&a.pane_id) {
             self.save()?;
         }
         self.done(&a.pane_id)?;
-        match sent {
-            Ok(()) => self.say(&format!("Interrupted **{}**.", a.name), to)?,
-            Err(crate::Error::Herdr(out)) => self.say(&herdr_failed("stop", &a.name, &out), to)?,
+        Ok(match sent {
+            Ok(()) => {
+                self.say(&format!("Interrupted **{}**.", a.name), to)?;
+                "Stopped."
+            }
+            Err(crate::Error::Herdr(out)) => {
+                self.say(&herdr_failed("stop", &a.name, &out), to)?;
+                "I could not stop it."
+            }
             Err(err) => return Err(err),
-        };
-        Ok(())
+        })
     }
 
     fn help(&mut self, place: Place, a: Option<&Agent>, to: To) -> Result<()> {
@@ -295,9 +340,16 @@ impl Bot {
         Ok(())
     }
 
-    fn attach(&mut self, rest: &str, agents: &[Agent], replied: Option<&str>) -> Result<()> {
+    /// Attaches the agent that `rest` names, or the one `replied` to; its
+    /// name, or none when the chat asks which.
+    fn attach(
+        &mut self,
+        rest: &str,
+        agents: &[Agent],
+        replied: Option<&str>,
+    ) -> Result<Option<String>> {
         let Some(a) = self.pick(rest, agents, "Attach to which", replied)? else {
-            return Ok(());
+            return Ok(None);
         };
         self.attach_to(a)?;
         let turn = self.turn(a);
@@ -325,7 +377,8 @@ impl Bot {
         if let Some(q) = asks {
             self.show_choice(&a.pane_id, events, &Shown::Question(q.clone()), None)?;
         }
-        self.send_kept(a, agents)
+        self.send_kept(a, agents)?;
+        Ok(Some(a.name.clone()))
     }
 
     /// Quits an agent and closes its pane; asks first, and acts only on

@@ -8,6 +8,8 @@ mod inbound;
 mod onboard;
 mod own_chats;
 mod poll;
+mod record;
+mod route;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
@@ -23,11 +25,12 @@ use crate::kind::Turn;
 use crate::kind::{self, Kind, Unread};
 use crate::matrix::{Api as _, As, Matrix};
 use crate::render::{EVENT_MAX, chunks, cut, escape, md, plain, screen_size, size};
-use crate::state::{Away, Chat, State, Store, Thread};
-use crate::voice::Audio;
+use crate::state::{self, Away, Chat, State, Store, Thread};
+use crate::voice::{Audio, Runs};
 use crate::{Error, Result, files};
 
 pub use call::{DEVICE, LEAVE_DELAY, RESTART_EVERY, state_key};
+pub use record::Record;
 
 /// Marks a prompt from the chat, so the agent answers for a phone
 pub const MARK: &str = "[Matrix]";
@@ -69,8 +72,9 @@ const PURGE_EVERY: Duration = Duration::from_hours(1);
 /// pane started with `!new`
 const FOLLOW_UP: Duration = Duration::from_mins(2);
 
-/// What a recording says
-pub type Transcribe = Box<dyn Fn(&Path) -> Result<String>>;
+/// What a recording says, and the runs that heard it; an utterance of a
+/// call is heard whole
+pub type Transcribe = Box<dyn Fn(&Path, bool) -> Result<(String, Runs)>>;
 /// A text spoken, as `Audio` asks, and its length in ms
 pub type Speak = Box<dyn Fn(&str, Audio) -> Result<(Vec<u8>, u64)>>;
 /// What an agent did since the last prompt, read from its own record
@@ -118,8 +122,12 @@ pub struct Deps {
     pub herdr: Box<dyn Herdr>,
     /// Seconds since the epoch
     pub now: Box<dyn Fn() -> f64>,
+    /// Waits as long as it is told
+    pub sleep: Box<dyn Fn(Duration)>,
     pub answer: Answer,
     pub transcribe: Option<Transcribe>,
+    /// True while the transcriber can hear: its model is there
+    pub hear_ready: Box<dyn Fn() -> bool>,
     /// Speaks the last message of a turn that a voice message started
     pub speak: Option<Speak>,
     /// True while the voice can speak
@@ -146,6 +154,8 @@ pub struct Deps {
     pub agents: Vec<AgentSettings>,
     /// Calls the owner starts, which the bot joins; none leaves them alone
     pub calls: Option<crate::helper::Calls>,
+    /// The local record of the turns; none keeps no record
+    pub record: Option<Record>,
 }
 
 impl Default for Deps {
@@ -159,11 +169,13 @@ impl Default for Deps {
                     .duration_since(UNIX_EPOCH)
                     .map_or(0.0, |d| d.as_secs_f64())
             }),
+            sleep: Box::new(std::thread::sleep),
             answer: {
                 let mut records = kind::Records::from_env();
                 Box::new(move |ask| records.read(ask))
             },
             transcribe: None,
+            hear_ready: Box::new(|| true),
             speak: None,
             speak_ready: Box::new(|| true),
             log: Box::new(|line| eprintln!("{line}")),
@@ -178,6 +190,7 @@ impl Default for Deps {
             reactions: None,
             agents: Vec::new(),
             calls: None,
+            record: None,
         }
     }
 }
@@ -470,11 +483,14 @@ pub struct Bot {
     /// there as keys until the agent works or waits, or the owner writes
     /// anything else
     on_screen: BTreeSet<String>,
-    /// True once a spoken answer failed in this run
-    speak_failed: bool,
     /// The choices whose refusal of what the owner said the call heard, by
     /// pane: what the chat showed of each
     voice_refused: HashMap<String, Option<String>>,
+    /// The call and the record turn of each turn that a choice stopped, by
+    /// pane, until the answer to that choice reached the agent
+    choice_turns: HashMap<String, (state::InCall, Option<(String, String)>)>,
+    /// The failures that the chat told once in this run: `speak`, `record`
+    told: BTreeSet<&'static str>,
     /// Reactions of the agents the homeserver failed to take
     failed_reactions: Vec<inbound::Put>,
     /// Replaced reactions of the agents the homeserver failed to redact
@@ -542,7 +558,8 @@ impl Bot {
             answered: HashMap::new(),
             on_screen: BTreeSet::new(),
             voice_refused: HashMap::new(),
-            speak_failed: false,
+            choice_turns: HashMap::new(),
+            told: BTreeSet::new(),
             failed_reactions: Vec::new(),
             failed_redactions: Vec::new(),
             reacted_by_owner: IndexMap::new(),
@@ -793,6 +810,7 @@ impl Bot {
         if self.purged.is_none_or(|at| due(now, at, PURGE_EVERY)) {
             self.purged = Some(now);
             self.purge_files(now);
+            self.prune_record(now);
         }
         Ok(())
     }

@@ -289,6 +289,9 @@ pub struct CallMember {
     /// When it ends, in seconds since the epoch: `expires` after
     /// `created_ts`, else after the event
     pub ends: f64,
+    /// When it was made, in ms since the epoch: `created_ts`, else the
+    /// event's time
+    pub created: f64,
 }
 
 impl CallMember {
@@ -319,6 +322,7 @@ impl CallMember {
             state_key: ev.get("state_key")?.as_str()?.to_owned(),
             content,
             ends: (created + expires) / 1000.0,
+            created,
         })
     }
 

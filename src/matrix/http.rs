@@ -70,7 +70,7 @@ impl Http {
             txn: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_millis()),
-            agent: agent(),
+            agent: agent(REDIRECTS),
         }
     }
 
@@ -137,10 +137,12 @@ fn retry_after(err: &Error) -> Option<Duration> {
     (asked <= RATE_LIMIT_WAIT_MAX).then_some(asked)
 }
 
-/// An HTTP client that leaves error statuses to `checked`.
-fn agent() -> ureq::Agent {
+/// An HTTP client that leaves error statuses to `checked`, and follows
+/// `redirects` redirects at most.
+fn agent(redirects: u32) -> ureq::Agent {
     ureq::Agent::config_builder()
         .http_status_as_error(false)
+        .max_redirects(redirects)
         .tls_config(
             ureq::tls::TlsConfig::builder()
                 .root_certs(ureq::tls::RootCerts::PlatformVerifier)
@@ -149,6 +151,9 @@ fn agent() -> ureq::Agent {
         .build()
         .into()
 }
+
+/// The redirects the client of the homeserver follows, as ureq does
+const REDIRECTS: u32 = 10;
 
 /// A response; an error status is an `Error::Http` with its body.
 fn checked(response: Result<Response<Body>, ureq::Error>) -> Result<Response<Body>> {
@@ -175,11 +180,11 @@ fn json(mut response: Response<Body>) -> Result<Value> {
 }
 
 /// POSTs `body` to a service off the homeserver, without the token; its
-/// answer.
+/// answer. A redirect is not followed: the body holds a token.
 ///
 /// # Errors
-/// When the service cannot be reached, or answers with an error status or
-/// no JSON.
+/// When the service cannot be reached, or answers with a redirect, an
+/// error status or no JSON.
 pub fn post_json(url: &str, body: &Value) -> Result<Value> {
     let request = Request::builder()
         .method("POST")
@@ -187,12 +192,16 @@ pub fn post_json(url: &str, body: &Value) -> Result<Value> {
         .header("Content-Type", "application/json")
         .body(body.to_string())
         .map_err(|err| Error::Setting(err.to_string()))?;
-    let agent = agent();
+    let agent = agent(0);
     let request = agent
         .configure_request(request)
         .timeout_global(Some(DEFAULT_TIMEOUT))
         .build();
     match checked(agent.run(request)) {
+        Ok(response) if response.status().is_redirection() => Err(Error::Tool(format!(
+            "{url} answered {}, a redirect, which the bot does not follow",
+            response.status().as_u16()
+        ))),
         Ok(response) => json(response),
         Err(Error::Http { status, code, .. }) => {
             Err(Error::Tool(format!("{url} answered {status} {code}")))

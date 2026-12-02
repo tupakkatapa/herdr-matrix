@@ -10,6 +10,7 @@ use herdr_matrix::Error;
 use herdr_matrix::bot::To;
 use herdr_matrix::inbox::{Prompt, queue};
 use herdr_matrix::state::{Chat, Speaking};
+use herdr_matrix::voice::Runs;
 use serde_json::{Value, json};
 
 #[test]
@@ -229,7 +230,7 @@ fn voice_message_without_words_is_refused() {
 fn failed_transcription_is_said() {
     let mut t = T::new();
     t.set("wA:p1", "idle");
-    t.bot.deps_mut().transcribe = Some(Box::new(|_| {
+    t.bot.deps_mut().transcribe = Some(Box::new(|_, _| {
         Err(Error::Tool("ffmpeg: invalid data".into()))
     }));
     t.speak("anything");
@@ -272,9 +273,9 @@ fn voice_only_from_the_owner() {
 fn transcript_outlives_a_failed_delete() {
     let mut t = T::new();
     t.set("wA:p1", "idle");
-    t.bot.deps_mut().transcribe = Some(Box::new(|path| {
+    t.bot.deps_mut().transcribe = Some(Box::new(|path, _| {
         std::fs::remove_file(path)?;
-        Ok("hello there".into())
+        Ok(("hello there".into(), Runs::default()))
     }));
     t.speak("unused");
     assert_eq!(
@@ -366,7 +367,10 @@ fn spoken_prompt_gets_its_last_message_spoken() {
             ),
         ],
     );
-    assert_eq!(*said.borrow(), ["All 42 pass. See the log."]);
+    assert_eq!(
+        *said.borrow(),
+        ["All 42 pass. See the log.\nThe link is in the chat."]
+    );
     let msgs = t.new_msgs();
     assert_eq!(
         msgs[msgs.len() - 3..],

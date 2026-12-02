@@ -59,7 +59,19 @@
       owned = nora { enable = true; files."CLAUDE.md" = "/c.md"; } { };
       piOwned = nora { enable = true; files."CLAUDE.md" = "/c.md"; } { kind = "pi"; };
       opencode = nora { enable = true; } { kind = "opencode"; };
+      # The record of the turns, and each folder above it
+      recorded = confined { inherit gate; record.enable = true; } {
+        nora = { cwd = "/w/n o"; sandbox = { enable = true; allow.chats.read = true; }; };
+      };
+      recordDirs = [ "/home/u/.local/state/herdr-matrix/record" "/home/u/.local/state/herdr-matrix" "/home/u/.local/state" "/home/u/.local" "/home/u" "/home" "/" ];
       ocState = "/home/u/.local/state/herdr-matrix/agents/nora/opencode";
+      # The bot's own files: no folder of a confined agent is in or above them
+      cache = "/home/u/.cache/herdr-matrix";
+      state = "/home/u/.local/state/herdr-matrix";
+      where = dir: "${builtins.toJSON dir}, where the bot keeps the audio of calls, its queues and the record";
+      ownCwd = dir: cwd: fails "${at}.cwd = ${builtins.toJSON cwd}: the folder of a confined agent must not be in or above ${where dir}. Use a folder outside it." (inHome cwd);
+      reading = paths: nora { enable = true; allow.readPaths = paths; } { };
+      ownRead = dir: path: fails "${at}.sandbox.allow.readPaths = [ ${builtins.toJSON path} ]: ${builtins.toJSON path} is in or above ${where dir}. Remove it, or name a folder outside it." (reading [ path ]);
       # The kinds of the option are those of the table
       labels = ((lib.evalModules {
         modules = [ self.homeModules.default { _module.check = false; } ];
@@ -67,6 +79,7 @@
       }).options.programs.herdr.matrix.agents.type.getSubOptions [ ]).kind.type.functor.payload.values;
     in
     assert labels == lib.attrNames (lib.importJSON "${self}/src/kind/kinds.json")
+      && ok recorded
       && ok opencode
       && ok (nora { program = [ "opencode" ]; } { kind = "opencode"; })
       && ok full
@@ -99,6 +112,14 @@
       && ok (inHome "/home/u/w")
       && ok (inHome "/home/u/x/")
       && ok (inHome "/home/uw")
+      && lib.all (ownCwd cache) [ "/home/u/.cache/herdr-matrix" "/home/u/.cache/herdr-matrix/" "/home/u/.cache/herdr-matrix/agents/nora" "/home/u/.cache" "/home/u//.cache" ]
+      && lib.all (ownCwd state) [ "/home/u/.local/state/herdr-matrix/x" "/home/u/.local/state" "/home/u/.local" ]
+      && ok (inHome "/home/u/.cache/herdr-matrixx")
+      && ok (inHome "/home/u/.cache/other")
+      && lib.all (ownRead cache) [ "/home/u/.cache/herdr-matrix/calls" "/home" "/" "/home//u/.cache/herdr-matrix" ]
+      && lib.all (ownRead state) [ "/home/u/.local/state" "/home/u/.local/state/herdr-matrix/record/" ]
+      && fails "${at}.sandbox.allow.readPaths = [ \"/home/u/x/../.cache\" ]: \"/home/u/x/../.cache\" holds a `.` or `..` part. Write the path without them." (reading [ "/home/u/x/../.cache" ])
+      && ok (reading [ "/home/u/.cache/x" "/home/u/.local/state/other" "/run/systemd/resolve" ])
       && ok ported
       && unconfined "sandbox.files is set" (nora { files."m" = "/m"; } { })
       && unconfined "sandbox.allow.network and sandbox.allow.ports are set" (nora { allow = { network = false; ports."2000" = "h:1"; }; } { })
@@ -235,6 +256,13 @@
         grep -qF -- "$want" "$inner" || { echo "missing in $inner: $want"; exit 1; }
       done
       test "$(grep -v '^$' "$inner" | tail -n 1)" = 'exec "$@"'
+      recorded=${wrapper recorded}
+      grep -qF -- "--bind ${places.state} ${places.state}" "$recorded"
+      for dir in ${lib.escapeShellArgs recordDirs}; do
+        for flag in --bind --ro-bind --bind-try --ro-bind-try; do
+          if grep -qF -- "$flag $dir " "$recorded"; then echo "bound: $flag $dir"; exit 1; fi
+        done
+      done
       touch $out
     '';
 }

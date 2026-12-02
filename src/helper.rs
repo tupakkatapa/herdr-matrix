@@ -3,12 +3,13 @@
 //! stdin.
 
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::Result;
@@ -18,24 +19,149 @@ const GRACE: Duration = Duration::from_secs(2);
 /// The variables of the bot's environment the helper gets
 const KEPT: [&str; 3] = ["PATH", "HOME", "LANG"];
 
+/// The first line to the helper: the media server, its token, the start
+/// of the owner's identity, `<user id>:`, and the directory of the call's
+/// audio.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Join {
+    pub url: String,
+    pub token: String,
+    pub owner: String,
+    pub dir: PathBuf,
+}
+
+/// A tone the helper plays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    /// The agent works
+    Working,
+    /// The voice cannot say what the bot has to say
+    Failed,
+    /// A line of the bot follows, not of the agent
+    Notice,
+}
+
+/// A line to the helper after the join line.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Command {
+    /// Play this wav of the call's directory
+    Say(PathBuf),
+    /// Play a tone
+    Cue(Tone),
+    /// Stop what it plays, and drop what waits
+    Hush,
+    /// Play at full volume again what it ducked
+    Resume,
+    /// Leave the room and exit
+    Quit,
+}
+
+impl Command {
+    /// The line as the helper reads it.
+    #[must_use]
+    pub fn line(&self) -> Value {
+        match self {
+            Self::Say(path) => json!({"say": path}),
+            Self::Cue(Tone::Working) => json!({"cue": "working"}),
+            Self::Cue(Tone::Failed) => json!({"cue": "failed"}),
+            Self::Cue(Tone::Notice) => json!({"cue": "notice"}),
+            Self::Hush => json!({"hush": true}),
+            Self::Resume => json!({"resume": true}),
+            Self::Quit => json!({"quit": true}),
+        }
+    }
+}
+
+/// A line of the helper. Times are in ms since 1970.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum Event {
+    /// It joined the room: the silence that ends an utterance, and the
+    /// longest utterance, in ms
+    Joined {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_ms: Option<u64>,
+    },
+    /// The participants beside the helper, the owner too, and those of
+    /// them who are not the owner
+    Participants {
+        count: u64,
+        #[serde(default)]
+        strangers: u64,
+    },
+    /// It hears this participant, the owner
+    Participant {
+        identity: String,
+    },
+    /// A sound of the owner rises, which may become speech
+    Rising,
+    /// That sound fizzled out before it became speech
+    Fizzled,
+    /// The owner started to speak
+    Speaking,
+    /// The wav of one utterance, the time of its last sound and of the line
+    Heard {
+        path: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<f64>,
+    },
+    /// The utterance under way is lost: no `heard` line follows
+    Lost,
+    /// The owner spoke over what it played, which it dropped
+    BargeIn,
+    /// It played this wav of a Say line to its end
+    Said {
+        path: PathBuf,
+    },
+    /// It cannot play this wav of a Say line
+    Failed {
+        path: PathBuf,
+    },
+    Error {
+        message: String,
+    },
+    /// The media server lost the helper, which joins again
+    Reconnecting,
+    Reconnected,
+    /// It left the room
+    Left,
+}
+
 /// A running helper.
 pub trait Helper {
     /// The lines it wrote since the last look.
     fn lines(&mut self) -> Vec<String>;
     fn running(&mut self) -> bool;
-    /// Writes `line` to it.
+    /// Writes `command` to it.
     ///
     /// # Errors
     /// When it takes no more input.
-    fn send(&mut self, line: &Value) -> std::io::Result<()>;
+    fn send(&mut self, command: &Command) -> std::io::Result<()>;
     /// Asks it to quit, and kills it after a grace.
     fn stop(&mut self);
 }
 
 /// POSTs JSON to a service off the homeserver; its answer
 pub type Post = Box<dyn Fn(&str, &Value) -> Result<Value>>;
-/// Starts the helper with its first line
-pub type Start = Box<dyn Fn(&Value) -> Result<Box<dyn Helper>>>;
+/// Starts the helper with its join line
+pub type Start = Box<dyn Fn(&Join) -> Result<Box<dyn Helper>>>;
+
+/// The silence that ends an utterance in the helper
+pub const UTTERANCE_END: Duration = Duration::from_millis(700);
+/// The longest utterance of the helper, by default
+pub const UTTERANCE_MAX: Duration = Duration::from_mins(1);
+/// The silence after which what the owner said goes to the agent, by
+/// default
+pub const SILENCE: Duration = Duration::from_millis(1500);
+/// The silence after which what the owner said goes to the agent when it
+/// ends with no full stop, by default
+pub const UNFINISHED_SILENCE: Duration = Duration::from_secs(3);
+/// The longest silence that can be set
+pub const SILENCE_MAX: Duration = Duration::from_secs(10);
 
 /// What the bot needs to join a call.
 pub struct Calls {
@@ -44,6 +170,58 @@ pub struct Calls {
     pub service: String,
     pub post: Post,
     pub start: Start,
+    pub keep: Keep,
+    /// The silence after which what the owner said goes to the agent
+    pub silence: Duration,
+    /// The same after a text that ends with no full stop
+    pub unfinished_silence: Duration,
+}
+
+/// Puts off a delayed leave on a timer of its own, so slow work of the bot
+/// does not end its membership; it stops when dropped.
+pub trait Keepalive {
+    /// The failures to put it off since the last look.
+    fn failures(&mut self) -> Vec<crate::Error>;
+}
+
+/// Starts a keepalive of the delayed leave with this id of the membership
+/// of this user of an own chat; of the bot's for none
+pub type Keep = Box<dyn Fn(&str, Option<&str>) -> Box<dyn Keepalive>>;
+
+/// A thread that runs `restart` every `every` until it is dropped.
+struct Timer {
+    /// Dropped, it ends the thread's wait
+    _stop: Sender<()>,
+    failures: Receiver<crate::Error>,
+}
+
+impl Keepalive for Timer {
+    fn failures(&mut self) -> Vec<crate::Error> {
+        self.failures.try_iter().collect()
+    }
+}
+
+/// Runs `restart` every `every` on a thread of its own, until the
+/// keepalive is dropped.
+pub fn keep_alive(
+    every: Duration,
+    mut restart: impl FnMut() -> Result<()> + Send + 'static,
+) -> Box<dyn Keepalive> {
+    let (stop, stopped) = mpsc::channel::<()>();
+    let (failed, failures) = mpsc::channel();
+    thread::spawn(move || {
+        while let Err(mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(every) {
+            if let Err(err) = restart()
+                && failed.send(err).is_err()
+            {
+                break;
+            }
+        }
+    });
+    Box::new(Timer {
+        _stop: stop,
+        failures,
+    })
 }
 
 /// A helper process.
@@ -60,8 +238,9 @@ pub struct Process {
 ///
 /// # Errors
 /// When the program cannot be started or takes no input.
-pub fn spawn(program: &Path, first: &Value) -> Result<Box<dyn Helper>> {
-    let mut command = Command::new(program);
+pub fn spawn(program: &Path, first: &Join) -> Result<Box<dyn Helper>> {
+    let first = serde_json::to_string(first)?;
+    let mut command = std::process::Command::new(program);
     command.env_clear();
     for name in KEPT {
         if let Some(value) = std::env::var_os(name) {
@@ -116,16 +295,16 @@ impl Helper for Process {
         matches!(self.child.try_wait(), Ok(None))
     }
 
-    fn send(&mut self, line: &Value) -> std::io::Result<()> {
+    fn send(&mut self, command: &Command) -> std::io::Result<()> {
         self.input
             .as_ref()
-            .and_then(|input| input.send(line.to_string()).ok())
+            .and_then(|input| input.send(command.line().to_string()).ok())
             .ok_or_else(|| std::io::ErrorKind::BrokenPipe.into())
     }
 
     fn stop(&mut self) {
         if let Some(input) = self.input.take() {
-            let _ = input.send(json!({"quit": true}).to_string());
+            let _ = input.send(Command::Quit.line().to_string());
         }
         let deadline = Instant::now() + GRACE;
         while Instant::now() < deadline {
@@ -147,28 +326,154 @@ mod tests {
     use super::*;
     use crate::testutil::TempDir;
 
+    /// The fixture of the protocol line `name`, which the helper's tests
+    /// read too.
+    fn fixture(name: &str) -> String {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/helper")
+            .join(format!("{name}.json"));
+        std::fs::read_to_string(path)
+            .expect("a fixture")
+            .trim_end()
+            .to_owned()
+    }
+
     #[test]
     fn helper_gets_its_first_line_then_quit() {
-        let mut helper =
-            spawn(Path::new("cat"), &json!({"url": "wss://x", "token": "t"})).expect("start");
+        let mut helper = spawn(Path::new("cat"), &join()).expect("start");
         assert!(helper.running());
-        helper.send(&json!({"say": "/d/1.wav"})).expect("sent");
+        helper
+            .send(&Command::Say("/d/say-1.wav".into()))
+            .expect("sent");
+        helper.send(&Command::Cue(Tone::Working)).expect("sent");
+        helper.send(&Command::Cue(Tone::Failed)).expect("sent");
+        helper.send(&Command::Cue(Tone::Notice)).expect("sent");
+        helper.send(&Command::Hush).expect("sent");
+        helper.send(&Command::Resume).expect("sent");
         helper.stop();
         assert!(!helper.running());
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut got = Vec::new();
-        while got.len() < 3 && Instant::now() < deadline {
+        while got.len() < 8 && Instant::now() < deadline {
             got.extend(helper.lines());
             thread::sleep(Duration::from_millis(10));
         }
+        let lines = [
+            "join",
+            "say",
+            "cue",
+            "cue_failed",
+            "cue_notice",
+            "hush",
+            "resume",
+            "quit",
+        ];
+        assert_eq!(got, lines.map(fixture));
+    }
+
+    #[test]
+    fn each_line_of_the_helper_is_read() {
+        let events = [
+            (
+                "joined",
+                Event::Joined {
+                    end_ms: Some(700),
+                    max_ms: Some(60_000),
+                },
+            ),
+            (
+                "participants",
+                Event::Participants {
+                    count: 1,
+                    strangers: 0,
+                },
+            ),
+            (
+                "participant",
+                Event::Participant {
+                    identity: "@alice:example.org:PHONE".into(),
+                },
+            ),
+            ("rising", Event::Rising),
+            ("fizzled", Event::Fizzled),
+            ("speaking", Event::Speaking),
+            (
+                "heard",
+                Event::Heard {
+                    path: "/d/1.wav".into(),
+                    end: Some(1_700_000_000_000.0),
+                    at: Some(1_700_000_000_700.0),
+                },
+            ),
+            ("lost", Event::Lost),
+            ("barge_in", Event::BargeIn),
+            (
+                "said",
+                Event::Said {
+                    path: "/d/say-1.wav".into(),
+                },
+            ),
+            (
+                "failed",
+                Event::Failed {
+                    path: "/d/say-1.wav".into(),
+                },
+            ),
+            (
+                "error",
+                Event::Error {
+                    message: "join the room: timed out".into(),
+                },
+            ),
+            ("reconnecting", Event::Reconnecting),
+            ("reconnected", Event::Reconnected),
+            ("left", Event::Left),
+        ];
+        for (name, event) in events {
+            let read: Event = serde_json::from_str(&fixture(name)).expect(name);
+            assert_eq!(read, event, "{name}");
+        }
+    }
+
+    #[test]
+    fn keepalive_restarts_on_its_own_while_the_caller_is_busy_until_dropped() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let runs = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&runs);
+        let mut keepalive = keep_alive(Duration::from_millis(10), move || {
+            if counted.fetch_add(1, Ordering::SeqCst) == 1 {
+                return Err(crate::Error::Tool("down".into()));
+            }
+            Ok(())
+        });
+        thread::sleep(Duration::from_millis(200));
+        assert!(runs.load(Ordering::SeqCst) >= 5, "{runs:?}");
+        let failures = keepalive.failures();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].to_string(), "down");
+        drop(keepalive);
+        thread::sleep(Duration::from_millis(30));
+        let stopped = runs.load(Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(runs.load(Ordering::SeqCst), stopped);
+    }
+
+    #[test]
+    fn utterance_ends_after_the_silence_the_helper_says() {
+        let joined: Value = serde_json::from_str(&fixture("joined")).expect("joined");
         assert_eq!(
-            got,
-            [
-                r#"{"url":"wss://x","token":"t"}"#,
-                r#"{"say":"/d/1.wav"}"#,
-                r#"{"quit":true}"#
-            ]
+            joined["end_ms"].as_u64().map(Duration::from_millis),
+            Some(UTTERANCE_END)
         );
+        assert_eq!(
+            joined["max_ms"].as_u64().map(Duration::from_millis),
+            Some(UTTERANCE_MAX)
+        );
+    }
+
+    fn join() -> Join {
+        serde_json::from_str(&fixture("join")).expect("a join line")
     }
 
     /// A program in `dir` that runs `script` in `sh`.
@@ -181,7 +486,7 @@ mod tests {
 
     /// Starts `program`. A test that forks meanwhile holds the program
     /// open for writing until its exec, and Linux refuses to run it then.
-    fn start(program: &Path, first: &Value) -> Box<dyn Helper> {
+    fn start(program: &Path, first: &Join) -> Box<dyn Helper> {
         for _ in 0..100 {
             match spawn(program, first) {
                 Err(crate::Error::Io(err))
@@ -198,7 +503,7 @@ mod tests {
     #[test]
     fn helper_gets_no_variable_but_the_kept_ones() {
         let dir = TempDir::new();
-        let mut helper = start(&program(&dir, "env\ncat >/dev/null"), &json!({}));
+        let mut helper = start(&program(&dir, "env\ncat >/dev/null"), &join());
         helper.stop();
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut names = Vec::new();
@@ -229,9 +534,9 @@ mod tests {
         let path = program(&dir, "exec sleep 10");
         let (done, took) = mpsc::channel();
         thread::spawn(move || {
-            let mut helper = start(&path, &json!({}));
+            let mut helper = start(&path, &join());
             let started = Instant::now();
-            let line = json!({"say": "x".repeat(4096)});
+            let line = Command::Say("x".repeat(4096).into());
             for _ in 0..64 {
                 let _ = helper.send(&line);
             }

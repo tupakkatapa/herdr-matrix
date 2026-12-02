@@ -56,6 +56,39 @@ impl<'de> Deserialize<'de> for Speaking {
     }
 }
 
+/// The call that says the last message of a turn, besides the chat. The
+/// file holds `true` and `"aloud"`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InCall {
+    #[default]
+    No,
+    /// The owner said the prompt in the call
+    Heard,
+    /// The prompt was typed, or came from the machine, while the bot was in
+    /// a call in the chat of the turn
+    Aloud,
+}
+
+impl Serialize for InCall {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::No => serializer.serialize_bool(false),
+            Self::Heard => serializer.serialize_bool(true),
+            Self::Aloud => serializer.serialize_str("aloud"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for InCall {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(match Value::deserialize(deserializer)? {
+            Value::Bool(true) => Self::Heard,
+            Value::String(said) if said == "aloud" => Self::Aloud,
+            _ => Self::No,
+        })
+    }
+}
+
 fn is_default<T: Default + PartialEq>(value: &T) -> bool {
     *value == T::default()
 }
@@ -109,8 +142,36 @@ pub struct State {
     /// `choices`: a reaction on one only answers an open choice
     #[serde(skip_serializing_if = "IndexSet::is_empty")]
     pub earlier: IndexSet<String>,
+    /// The calls the bot is in, for a start after a crash to end
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub calls: Vec<Call>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+/// A call the bot is in: its room, the user of the own chat in it and the
+/// pane of that chat, none for the main chat, the id of its delayed leave,
+/// and the answers it did not say whole.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Call {
+    pub room: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pane: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delay: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unsaid: Vec<Answer>,
+}
+
+/// An answer of the agent in `pane`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Answer {
+    pub pane: String,
+    pub text: String,
 }
 
 /// The version of the state this bot writes
@@ -152,9 +213,21 @@ pub struct Pending {
     /// The last message is spoken too
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub spoken: bool,
-    /// From a call: the last message is said in it while it goes on
+    /// The call that says the last message while it goes on
+    #[serde(skip_serializing_if = "is_default")]
+    pub call: InCall,
+    /// The turn in the record, and how the owner started it
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub record: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub medium: Option<String>,
+    /// What the owner said in the call that the chat did not show, until
+    /// the chat shows the turn
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub heard: Option<String>,
+    /// True once the call got the last message, whose post failed
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub call: bool,
+    pub called: bool,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -395,6 +468,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn calls_load_and_save_only_while_there_are_some() {
+        let call = serde_json::json!({"room": "!r", "delay": "d1",
+            "unsaid": [{"pane": "wA:p1", "text": "All tests pass."}]});
+        let state: State =
+            serde_json::from_value(serde_json::json!({"calls": [call]})).expect("a state");
+        let want = Call {
+            room: "!r".into(),
+            delay: Some("d1".into()),
+            unsaid: vec![Answer {
+                pane: "wA:p1".into(),
+                text: "All tests pass.".into(),
+            }],
+            ..Call::default()
+        };
+        assert_eq!(state.calls, [want]);
+        assert!(state.extra.is_empty());
+        assert_eq!(
+            serde_json::to_value(&state).expect("JSON")["calls"][0],
+            call
+        );
+        let saved = serde_json::to_value(State::default()).expect("JSON");
+        assert!(saved.get("calls").is_none());
+    }
+
+    #[test]
     fn pending_keeps_unknown_keys_apart() {
         let saved = serde_json::json!({"seen": ["u1"], "worked": true, "said": false, "slash": true,
             "started": false, "polls": 1, "held": null, "at": 2.5, "spawned": true, "later": 7});
@@ -439,8 +537,20 @@ mod tests {
         let saved = serde_json::json!({"seen": [], "worked": false, "said": false, "slash": false,
             "started": false, "spawned": false, "call": true, "polls": 0, "held": null, "at": 1.0});
         let pending: Pending = serde_json::from_value(saved.clone()).expect("a turn");
-        assert!(pending.call && pending.extra.is_empty());
+        assert!(pending.call == InCall::Heard && pending.extra.is_empty());
         assert_eq!(serde_json::to_value(&pending).expect("JSON"), saved);
+        let mut aloud = saved.clone();
+        aloud["call"] = serde_json::json!("aloud");
+        let pending: Pending = serde_json::from_value(aloud.clone()).expect("a turn");
+        assert_eq!(pending.call, InCall::Aloud);
+        assert_eq!(serde_json::to_value(&pending).expect("JSON"), aloud);
+        aloud["call"] = serde_json::json!(false);
+        let pending: Pending = serde_json::from_value(aloud).expect("a turn");
+        assert_eq!(pending.call, InCall::No);
+        assert_eq!(
+            serde_json::to_value(&pending).expect("JSON").get("call"),
+            None
+        );
     }
 
     #[test]

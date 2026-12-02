@@ -1,7 +1,8 @@
 { pkgs, lib, ... }:
 {
-  # A model is kept only with its hash; curl retries each error; only a new
-  # one restarts the bot, and starts the voice server when speech is on
+  # A model is kept only with its hash; curl retries each error; the bot
+  # is never restarted; only a new one starts the voice server when speech
+  # is on
   models-script =
     let
       weights = pkgs.writeText "model.bin" "weights";
@@ -26,12 +27,12 @@
       grep -q -- "--retry 5 --retry-delay 10 --retry-all-errors " curls
       ${fetch { text = "weights"; }}
       test "$(cat models/m.bin)" = weights
-      test "$(cat restarts)" = "--user try-restart --no-block herdr-matrix.service"
-      ${fetch { text = "weights"; }}
-      test "$(wc -l < restarts)" = 1
-      rm -r models restarts
+      test ! -e restarts
+      rm -r models
       ${fetch { text = "weights"; speak = true; }}
-      test "$(cat restarts)" = "$(printf '%s\n' "--user try-restart --no-block herdr-matrix.service" "--user start --no-block herdr-matrix-speak.service")"
+      test "$(cat restarts)" = "--user start --no-block herdr-matrix-speak.service"
+      ${fetch { text = "weights"; speak = true; }}
+      test "$(wc -l < restarts)" = 1
       touch $out
     '';
 }

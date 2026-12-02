@@ -4,6 +4,7 @@ Who can command the bot, what the agents can reach, and what is not enforced. [R
 
 - [Who can command the bot](#who-can-command-the-bot)
 - [Calls](#calls)
+- [Record of the turns](#record-of-the-turns)
 - [Chats for the agents](#chats-for-the-agents)
 - [Confined agents](#confined-agents), [What is not enforced](#what-is-not-enforced)
 
@@ -11,7 +12,9 @@ Who can command the bot, what the agents can reach, and what is not enforced. [R
 
 - Your Matrix login, the `owner`, is the only guard. Whoever holds it has a shell as the bot's user, and so does whoever holds the appservice token. The agents run as that user and can read the token.
 - The bot uses only rooms of yours and its own, joined by invite. When anyone else joins the main chat or is invited, the bot leaves and makes a new one. For an own chat, see [Own chats](REFERENCE.md#own-chats). The bot works only in rooms without encryption: it does not read encrypted rooms or files.
+- `ffmpeg`, `whisper-cli` and `sqlite3` get only `PATH`, `HOME`, `LANG`, `XDG_DATA_DIRS` and the variables that start with `GGML_` or `VK_` from the bot's environment, so no token. The `herdr` command gets all of it.
 - herdr takes prompts as command-line arguments. On a host whose `/proc` lacks `hidepid`, other local users can read them.
+- A prompt can answer a permission prompt through a race in herdr (at ee5bfb5). herdr refuses a prompt to an agent that waits on a choice, but only when it takes the request. It types the text, then sends the Enter key 300 ms later with no check. When a permission dialog opens in those 300 ms, that Enter answers it with the option under the cursor. This holds for each prompt: typed, spoken, or from the machine. A call makes it likelier, because its microphone is open all the time. The fix belongs in herdr.
 
 ## Calls
 
@@ -19,21 +22,49 @@ With `call.enable`, the bot joins calls ([Calls](REFERENCE.md#calls)).
 
 - The bot never starts or rings a call. It joins only a call that your membership started, in the main chat or an own chat. It ignores the memberships of everyone else.
 - The bot sends an OpenID token of its user only to `call.serviceUrl`. Your call names the service, and the bot refuses a call that names another URL. `call.enable` needs `call.serviceUrl`.
-- The helper gets the token of the media server on its stdin ([Helper protocol](REFERENCE.md#helper-protocol)). It gets no Matrix token: its environment holds only `PATH`, `HOME` and `LANG`. It runs as the bot's user, so it can read what that user reads, also the token file.
+- The helper gets the token of the media server on its stdin ([Helper protocol](REFERENCE.md#helper-protocol)). It gets no Matrix token: the bot gives it only `PATH`, `HOME` and `LANG` of its environment.
 - The media of a call is not end-to-end encrypted. It is encrypted to the media server (DTLS-SRTP) and plain on that server, as the messages of the chat are plain on the homeserver.
 - The helper receives only the audio of a participant whose identity starts with your user id and `:`. The authorization service sets that identity from the OpenID token of the user. The helper does not subscribe to the audio of anyone else.
-- The bot speaks only to you. When anyone beside you is in the call, the bot leaves it and says so in the chat. It counts the other participants and does not compare their identities, which the authorization service may hash. A second device of yours counts too.
-- What you say in a call has the standing of a typed prompt. The chat shows each utterance as a notice before the bot acts on it. An utterance gives no consent for an irreversible step.
+- The bot speaks only to you. The helper lets only a participant whose identity starts with your user id and `:` receive its track. While anyone else is in the room, the helper plays nothing, and the bot leaves the call and says so in the chat. A second device of yours counts too.
+- An authorization service that hashes the identities makes every participant a stranger: the helper hears no one, and the bot leaves each call at once.
+- What you say in a call has the standing of a typed prompt. An utterance gives no consent for an irreversible step.
+- After `!transcript on`, the chat shows what you said as a notice before the bot acts on it.
+- After `!transcript off`, the default, the chat shows only a key or a command that your words became, and words that the bot refused. The text of a prompt that reached the agent is then not in the chat. The answer is not in the chat either, unless the call did not say all of it.
+- A choice of the agent and a permission prompt always show in the chat.
 - What you say in a call never approves a permission prompt or another choice on the screen. Only "escape" or "cancel" goes to it, as `esc`. Any other answer needs a tap or a typed answer in the chat.
 - A voice message "yes" does answer a permission prompt, as a typed "yes" would. A call differs because its microphone is open all the time, and speech near you can be heard as "yes".
 - A spoken number or option label answers only a question of the agent that the chat shows, and only while no other tool call of the agent waits.
 - `!new` cannot be spoken, in a call or in a voice message. It starts an agent in a folder, and that agent can run the hooks of the folder without confinement. Speech near you must not start one.
 - The bot drops each `!` and `/` at the start of a transcript. A command comes only from a spoken command word, and a transcript runs no slash command.
+- The answer of an agent can come back through your microphone, and so can text that a confined agent chose. The bot drops an utterance of two words or more that holds only words of what it says, or said up to 1 s before. An echo of one word passes: a key such as "two", or a command word such as "stop", can come from the bot's own voice.
+- While the call plays something of the bot, the bot refuses a spoken "attach". So an answer heard back cannot attach the chat to another agent.
 - The bot never approves anything by itself.
 - The audio of a call is in a private directory of the bot's user (mode `0700`). The bot removes each file after use, and the directory when the call ends. At start, it removes the audio of the calls of an earlier run.
-- The bot reads only a regular file that the helper names in that directory, never a symlink. It writes each answer to a new file, so it never writes through a symlink that the helper left.
-- The helper is not sandboxed.
+- The bot reads only a regular file that the helper names in that directory, never a symlink. It copies the file to a private directory of its own, `$XDG_CACHE_HOME/herdr-matrix/hear`, and `ffmpeg` and `whisper-cli` read and write only that copy and the files beside it. It refuses a file larger than 64 MiB, and copies no more of it. It writes each answer to a new file, so it never writes through a symlink that the helper left.
+- With the module, the helper runs in a bubblewrap sandbox, as your user. It has:
+  - the network of the host;
+  - the directory of the calls, `$XDG_CACHE_HOME/herdr-matrix/calls`, read and write;
+  - the Nix store, `/etc/ssl/certs/ca-certificates.crt`, `/etc/resolv.conf`, `/etc/hosts` and `/etc/nsswitch.conf`, read-only;
+  - an empty `/tmp`, its own `/proc` and `/dev`, and no environment variable.
+
+  It does not see your home, `/run/user`, the token file, the record or the bot's other files. `checks.module-call-helper` holds that the sandbox binds nothing else. Without the module, the helper runs as the program that `HERDR_MATRIX_CALL_HELPER` names, without a sandbox.
+- The voice server, `herdr-matrix-speak`, gets the text of the agents' answers. Its unit gives it its own user namespace, no network and only unix sockets, a read-only file system and an empty `/tmp`. Of your home, it has only the model, the voice and `$XDG_RUNTIME_DIR/herdr-matrix`, where it makes its socket. Of the devices, it has only `/dev/dri`, the GPU. No check runs the server in its unit, so these limits are not tested. A user manager may not enforce the device limit.
 - The helper pins `livekit` 0.7.34 and `webrtc-sys` 0.3.25 to the libwebrtc of nixpkgs. The pin carries known advisories: rustls 0.21 and rustls-webpki 0.101 in the TLS to the media server, rsa and crypto-bigint that the helper does not use, and zip and zstd in the build only. `checks.audit` names each one and why it stays.
+
+## Record of the turns
+
+With `record.enable`, off by default, the bot keeps a local record of each turn through it: what you say or write to an agent, the prompts from the machine, and the answers ([Record of the turns](REFERENCE.md#record-of-the-turns)).
+
+- It holds your words as whisper heard them or as you wrote them, the key or command that they became, the captions and names of your files, the prompts from the machine, and the last message of the agent's answer. Each line names the time, the turn, the medium, the agent and its folder.
+- It holds whatever you write to an agent, also a password or a token that you paste. Treat it as you treat your chat history.
+- In a call, the microphone is open all the time. The record can hold words of people near you.
+- It holds no audio, no content of a file, no command, no edit and no reaction.
+- It is in `$XDG_STATE_HOME/herdr-matrix/record`, `~/.local/state/herdr-matrix/record` by default, one file a month. The directory has mode `0700` and each file mode `0600`. The bot opens a file without following a symlink, and only appends to it.
+- Your user can read it: so can each agent without a sandbox and each program that runs as your user outside a sandbox. The call helper of the module cannot.
+- A confined agent cannot read it: its sandbox binds no folder that holds it. `checks.module-sandbox` holds that. Evaluation refuses a `cwd` or an `allow.readPaths` in or above `$XDG_STATE_HOME/herdr-matrix` or `$XDG_CACHE_HOME/herdr-matrix`. A symlink to them in a folder of the agent is not refused: bubblewrap follows it.
+- The bot never sends the record and never posts it. The journal shows none of its text, only a write that failed.
+- `record.keepDays` sets how long a line stays. Without it, a line stays until you delete it.
+- A write that fails does not stop the turn. The bot logs each failure, and says it once a run as a quiet notice.
 
 ## Chats for the agents
 
