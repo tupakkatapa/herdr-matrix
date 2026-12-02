@@ -935,9 +935,7 @@ impl T {
     }
 
     pub fn prompted(&mut self, text: &str) {
-        self.set("wA:p1", "idle");
-        self.said("wA:p1", &[("u1", "old answer")], None);
-        self.poll();
+        ready(self);
         self.tell(text);
     }
 
@@ -1161,4 +1159,65 @@ impl T {
         self.poll();
         (chat, before)
     }
+}
+
+/// The agent in `wA:p1`, idle after an old answer.
+pub fn ready(t: &mut T) {
+    t.set("wA:p1", "idle");
+    t.said("wA:p1", &[("u1", "old answer")], None);
+    t.poll();
+}
+
+/// The agent in `wA:p1` says `messages` after the old answer, works, and
+/// ends.
+pub fn answers(t: &mut T, messages: &[(&str, &str)]) {
+    let mut all = vec![("u1", "old answer")];
+    all.extend_from_slice(messages);
+    t.set("wA:p1", "working");
+    t.poll();
+    t.said("wA:p1", &all, None);
+    t.set("wA:p1", "idle");
+    t.poll();
+    t.poll();
+}
+
+/// An agent whose answer is posted: the event of that answer.
+pub fn answered(t: &mut T, pane: &str, answer: &str) -> String {
+    t.said(pane, &[("u1", answer)], None);
+    t.working_then("idle", pane);
+    t.matrix.last_id()
+}
+
+/// The content of each message the bot sent.
+pub fn contents(t: &T) -> Vec<Value> {
+    t.matrix
+        .calls()
+        .into_iter()
+        .filter(|c| c.0 == "PUT" && c.1.contains("/send/m.room.message/"))
+        .filter_map(|c| c.2)
+        .collect()
+}
+
+pub fn last_msgtype(t: &T) -> String {
+    t.matrix
+        .sent_key("msgtype", None)
+        .last()
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// The voice messages the bot sent, in one room or in all.
+pub fn voices(t: &T, room: Option<&str>) -> Vec<Value> {
+    t.files_sent(room)
+        .into_iter()
+        .filter(|b| b.get("org.matrix.msc3245.voice").is_some())
+        .collect()
+}
+
+pub fn workspaces_made(t: &T) -> Vec<Vec<String>> {
+    t.herdr
+        .calls()
+        .into_iter()
+        .filter(|c| c[0] == "workspace" && c[1] == "create")
+        .collect()
 }

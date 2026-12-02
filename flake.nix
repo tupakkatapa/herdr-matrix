@@ -769,7 +769,7 @@
               # The guide is in the package, at the path of the read-only option
               module-guide = pkgs.runCommand "herdr-matrix-module-guide" { } ''
                 test ${bare.programs.herdr.matrix.guide} = ${self'.packages.herdr-matrix}/share/herdr-matrix/guide.md
-                cmp ${bare.programs.herdr.matrix.guide} ${./guide.md}
+                cmp ${bare.programs.herdr.matrix.guide} ${./docs/guide.md}
                 touch $out
               '';
               # A model is kept only with its hash, and only a new one restarts the bot

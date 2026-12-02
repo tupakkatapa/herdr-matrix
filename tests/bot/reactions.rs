@@ -1,7 +1,7 @@
 //! Reactions of the agents on the owner's messages, and of the owner on
 //! the agents' messages.
 
-use crate::fakes::{BOT, T, reaction_ev, redaction_ev, text_ev};
+use crate::fakes::{BOT, T, answered, last_msgtype, reaction_ev, redaction_ev, text_ev};
 use herdr_matrix::bot::{AgentSettings, SENT_MAX, Sandbox};
 use herdr_matrix::inbox::{Reaction, queue_reaction};
 use herdr_matrix::state::Reacted;
@@ -679,21 +679,6 @@ fn confined_queue_of_no_single_agent_is_dropped() {
 
 // From the owner
 
-/// An agent whose answer is posted: the event of that answer.
-fn answered(t: &mut T, answer: &str) -> String {
-    t.said("wA:p1", &[("u1", answer)], None);
-    t.working_then("idle", "wA:p1");
-    t.matrix.last_id()
-}
-
-fn last_msgtype(t: &T) -> String {
-    t.matrix
-        .sent_key("msgtype", None)
-        .last()
-        .cloned()
-        .unwrap_or_default()
-}
-
 #[test]
 fn thumbs_up_on_a_choice_that_ended_says_so() {
     let mut t = T::new();
@@ -782,7 +767,7 @@ fn thumbs_up_on_a_choice_answered_by_text_says_so() {
 #[test]
 fn removed_reaction_is_told_to_the_agent() {
     let mut t = T::new();
-    let answer = answered(&mut t, "All tests pass.");
+    let answer = answered(&mut t, "wA:p1", "All tests pass.");
     t.event_in(None, reaction_ev("$r1", &answer, HEART));
     t.event_in(None, redaction_ev("$r1"));
     assert_eq!(
@@ -801,7 +786,7 @@ fn removed_reaction_is_told_to_the_agent() {
 #[test]
 fn removed_reaction_for_an_agent_that_waits_goes_after_the_choice() {
     let mut t = T::new();
-    let answer = answered(&mut t, "All tests pass.");
+    let answer = answered(&mut t, "wA:p1", "All tests pass.");
     t.event_in(None, reaction_ev("$r1", &answer, HEART));
     t.set("wA:p1", "blocked");
     t.event_in(None, redaction_ev("$r1"));
@@ -822,7 +807,7 @@ fn removed_reaction_for_an_agent_that_waits_goes_after_the_choice() {
 #[test]
 fn reaction_removed_while_its_note_waits_sends_no_note() {
     let mut t = T::new();
-    let answer = answered(&mut t, "All tests pass.");
+    let answer = answered(&mut t, "wA:p1", "All tests pass.");
     t.set("wA:p1", "blocked");
     t.event_in(None, reaction_ev("$r1", &answer, HEART));
     let before = t.new_msgs().len();
@@ -852,7 +837,7 @@ fn removed_thumbs_up_does_not_undo_a_pick() {
 #[test]
 fn reaction_for_an_agent_that_is_gone_is_said() {
     let mut t = T::new();
-    let answer = answered(&mut t, "All tests pass.");
+    let answer = answered(&mut t, "wA:p1", "All tests pass.");
     t.herdr.remove("wA:p1");
     t.react(&answer, HEART);
     assert_eq!(
@@ -866,7 +851,7 @@ fn reaction_for_an_agent_that_is_gone_is_said() {
 #[test]
 fn reaction_for_an_agent_that_waits_on_a_choice_goes_after_it() {
     let mut t = T::new();
-    let answer = answered(&mut t, "All tests pass.");
+    let answer = answered(&mut t, "wA:p1", "All tests pass.");
     t.set("wA:p1", "blocked");
     t.event_in(None, reaction_ev("$r1", &answer, HEART));
     assert_eq!(
@@ -894,7 +879,7 @@ fn reaction_for_an_agent_that_waits_on_a_choice_goes_after_it() {
 #[test]
 fn held_reaction_of_an_agent_that_ends_is_said_dropped() {
     let mut t = T::new();
-    let answer = answered(&mut t, "All tests pass.");
+    let answer = answered(&mut t, "wA:p1", "All tests pass.");
     t.set("wA:p1", "blocked");
     t.react(&answer, HEART);
     t.clear_log();
@@ -1033,7 +1018,7 @@ fn thumbs_up_while_the_agent_works_before_a_poll_sends_nothing() {
 #[test]
 fn reaction_on_a_message_of_the_version_before_choices_acts_as_it_did() {
     let mut t = T::new();
-    let answer = answered(&mut t, "All tests pass.");
+    let answer = answered(&mut t, "wA:p1", "All tests pass.");
     let choice = t.permission("wA:p1");
     let mut saved: serde_json::Value =
         serde_json::from_slice(&fs::read(t.state_path()).expect("read")).expect("JSON");
@@ -1069,7 +1054,7 @@ fn reaction_on_a_message_of_the_version_before_choices_acts_as_it_did() {
 #[test]
 fn held_removal_of_a_reaction_that_is_dropped_is_said() {
     let mut t = T::new();
-    let answer = answered(&mut t, "All tests pass.");
+    let answer = answered(&mut t, "wA:p1", "All tests pass.");
     t.event_in(None, reaction_ev("$r1", &answer, HEART));
     t.set("wA:p1", "blocked");
     t.event_in(None, redaction_ev("$r1"));

@@ -1,6 +1,6 @@
 //! The chat: onboarding, away notices, prompts, answers and commands.
 
-use crate::fakes::{BOT, OWNER, T, c, invite, ms, msg, reply_to};
+use crate::fakes::{BOT, OWNER, T, c, invite, ms, msg, reply_to, workspaces_made};
 use herdr_matrix::bot::{AgentSettings, To};
 use herdr_matrix::commands::command;
 use herdr_matrix::matrix::{TYPING_TIMEOUT, quote};
@@ -1923,14 +1923,6 @@ fn autostarting(t: &mut T) -> String {
         ..AgentSettings::default()
     }];
     beta
-}
-
-fn workspaces_made(t: &T) -> Vec<Vec<String>> {
-    t.herdr
-        .calls()
-        .into_iter()
-        .filter(|c| c[0] == "workspace" && c[1] == "create")
-        .collect()
 }
 
 #[test]

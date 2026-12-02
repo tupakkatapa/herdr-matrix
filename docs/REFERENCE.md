@@ -1,6 +1,6 @@
 # herdr-matrix reference
 
-The detailed rules of the bot. [README.md](README.md) explains the model and the set-up. [SECURITY.md](SECURITY.md) holds the trust model, the chat gate and the confined agents.
+The detailed rules of the bot. [README.md](../README.md) explains the model and the set-up. [SECURITY.md](SECURITY.md) holds the trust model, the chat gate and the confined agents.
 
 - [Messages and answers](#messages-and-answers)
 - [Agent guide](#agent-guide)
@@ -83,7 +83,7 @@ home.file.".pi/agent/AGENTS.md".source = pkgs.concatText "AGENTS.md" [ ./AGENTS.
 
 ## Choices
 
-[How it works](README.md#how-it-works) says how a question or a permission prompt comes to the chat.
+[How it works](../README.md#how-it-works) says how a question or a permission prompt comes to the chat.
 
 - A question with several parts, or with options to tick, takes one key at a time (`up`, `down`, `space`, `enter`); `!screen` shows where you are. When the agent still waits 2 s after a key or an answer, the bot shows the choice again.
 - The message that shows a choice mentions you, so your client marks it. No other message of the bot mentions you.

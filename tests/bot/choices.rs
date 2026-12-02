@@ -1,7 +1,9 @@
 //! Choices an agent waits on: questions, permission prompts, keys and
 //! reactions.
 
-use crate::fakes::{BOT, OWNER, PERMISSION, T, c, fruit, push, react, reaction_ev, text_ev};
+use crate::fakes::{
+    BOT, OWNER, PERMISSION, T, c, contents, fruit, last_msgtype, push, react, reaction_ev, text_ev,
+};
 use herdr_matrix::commands::KEY_HINT;
 use serde_json::json;
 
@@ -653,16 +655,6 @@ fn numbers_in_an_own_chat_go_as_its_contact() {
     assert_eq!(t.matrix.redactions(), theirs);
 }
 
-/// The content of each message the bot sent.
-fn contents(t: &T) -> Vec<serde_json::Value> {
-    t.matrix
-        .calls()
-        .into_iter()
-        .filter(|c| c.0 == "PUT" && c.1.contains("/send/m.room.message/"))
-        .filter_map(|c| c.2)
-        .collect()
-}
-
 fn mentioned(t: &T) -> Vec<String> {
     contents(t)
         .into_iter()
@@ -801,14 +793,6 @@ fn question_shown_on_attach_is_a_choice_with_numbers() {
         vec![c(&["agent", "send-keys", "wB:p1", "2"])]
     );
     assert_eq!(redacted(&t), put(&t));
-}
-
-fn last_msgtype(t: &T) -> String {
-    t.matrix
-        .sent_key("msgtype", None)
-        .last()
-        .cloned()
-        .unwrap_or_default()
 }
 
 #[test]

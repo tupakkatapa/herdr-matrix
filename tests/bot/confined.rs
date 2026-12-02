@@ -1,7 +1,7 @@
 //! Confined agents: what they write is read as untrusted, and their files
 //! go where only they read them.
 
-use crate::fakes::{T, c};
+use crate::fakes::{T, c, workspaces_made};
 use herdr_matrix::bot::{AgentSettings, Sandbox};
 use herdr_matrix::inbox::{Upload, queue_upload};
 use serde_json::json;
@@ -341,7 +341,7 @@ fn autostart_starts_a_confined_agent_through_its_command() {
     for _ in 0..3 {
         t.poll();
     }
-    assert_eq!(workspaces_made(&t), 1);
+    assert_eq!(workspaces_made(&t).len(), 1);
     assert!(t.herdr.calls().contains(&c(&[
         "pane",
         "run",
@@ -365,14 +365,6 @@ fn confine_beta(t: &mut T, cwd: &str) {
     }];
 }
 
-fn workspaces_made(t: &T) -> usize {
-    t.herdr
-        .calls()
-        .iter()
-        .filter(|c| c[0] == "workspace" && c[1] == "create")
-        .count()
-}
-
 #[test]
 fn new_refuses_a_folder_inside_a_confined_agents_folder() {
     let mut t = T::new();
@@ -392,7 +384,7 @@ fn new_refuses_a_folder_inside_a_confined_agents_folder() {
             )
         );
     }
-    assert_eq!(workspaces_made(&t), 0);
+    assert_eq!(workspaces_made(&t).len(), 0);
 }
 
 #[test]
@@ -409,7 +401,7 @@ fn new_refuses_a_symlink_into_a_confined_agents_folder() {
         "{}",
         t.last_msg()
     );
-    assert_eq!(workspaces_made(&t), 0);
+    assert_eq!(workspaces_made(&t).len(), 0);
 }
 
 #[test]

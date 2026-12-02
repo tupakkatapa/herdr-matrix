@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use crate::fakes::{BOT, OWNER, PERMISSION, T, c, fruit};
+use crate::fakes::{BOT, OWNER, PERMISSION, T, answers, c, fruit, ready, voices};
 use herdr_matrix::Error;
 use herdr_matrix::bot::{DEVICE, LEAVE_DELAY, RESTART_EVERY, state_key};
 use herdr_matrix::call::{Calls, Helper};
@@ -408,33 +408,13 @@ fn texts(said: &[(String, Audio)]) -> Vec<&str> {
     said.iter().map(|(text, _)| text.as_str()).collect()
 }
 
-/// The voice messages the bot sent.
-fn voice_messages(t: &T) -> usize {
-    t.files_sent(None)
-        .iter()
-        .filter(|b| b.get("org.matrix.msc3245.voice").is_some())
-        .count()
-}
-
 /// The owner calls in the main chat, where the agent in `wA:p1` is idle
 /// after an old answer.
 fn in_call() -> (T, Rc<RefCell<Rtc>>) {
     let (mut t, rtc) = joined_main();
-    t.set("wA:p1", "idle");
-    t.said("wA:p1", &[("u1", "old answer")], None);
-    t.poll();
+    ready(&mut t);
     t.clear_log();
     (t, rtc)
-}
-
-/// The agent says `text` after the old answer, works, and ends.
-fn answers(t: &mut T, text: &str) {
-    t.set("wA:p1", "working");
-    t.poll();
-    t.said("wA:p1", &[("u1", "old answer"), (text, text)], None);
-    t.set("wA:p1", "idle");
-    t.poll();
-    t.poll();
 }
 
 /// The agent waits on `question`, else on the permission prompt.
@@ -577,9 +557,9 @@ fn answer_to_the_call_is_posted_then_said_in_it() {
     let (mut t, rtc) = in_call();
     let said = voice(&mut t);
     heard(&mut t, &rtc, 1, "run the tests");
-    answers(&mut t, "All tests **pass**.");
+    answers(&mut t, &[("All tests **pass**.", "All tests **pass**.")]);
     assert_eq!(t.last_msg(), "All tests pass.");
-    assert_eq!(voice_messages(&t), 0);
+    assert_eq!(voices(&t, None).len(), 0);
     assert_eq!(*said.borrow(), [("All tests pass.".to_owned(), Audio::Wav)]);
     let wav = dir(&rtc).join("say-1.wav");
     assert_eq!(
@@ -613,7 +593,7 @@ fn answer_is_said_a_sentence_at_a_time() {
     let (mut t, rtc) = in_call();
     let said = voice(&mut t);
     heard(&mut t, &rtc, 1, "run the tests");
-    answers(&mut t, SENTENCES);
+    answers(&mut t, &[(SENTENCES, SENTENCES)]);
     assert_eq!(
         texts(&said.borrow()),
         [
@@ -655,7 +635,7 @@ fn barge_in_after_the_first_sentence_drops_the_rest() {
         Ok((b"wav".to_vec(), 1500))
     }));
     heard(&mut t, &rtc, 1, "run the tests");
-    answers(&mut t, SENTENCES);
+    answers(&mut t, &[(SENTENCES, SENTENCES)]);
     assert_eq!(*said.borrow(), 2);
     let wav = dir(&rtc).join("say-1.wav");
     assert_eq!(
@@ -686,7 +666,7 @@ fn failed_sentence_drops_the_rest() {
         Ok((b"wav".to_vec(), 1500))
     }));
     heard(&mut t, &rtc, 1, "run the tests");
-    answers(&mut t, SENTENCES);
+    answers(&mut t, &[(SENTENCES, SENTENCES)]);
     assert_eq!(*said.borrow(), 2);
     assert_eq!(rtc.borrow().sent.len(), 2);
     let error = format!("error: {} call say: the voice server timed out", t.room);
@@ -710,10 +690,10 @@ fn speak_off_still_speaks_in_the_call() {
     let said = voice(&mut t);
     t.tell("!speak off");
     heard(&mut t, &rtc, 1, "run the tests");
-    answers(&mut t, "All tests pass.");
+    answers(&mut t, &[("All tests pass.", "All tests pass.")]);
     assert_eq!(t.last_msg(), "All tests pass.");
     assert_eq!(*said.borrow(), [("All tests pass.".to_owned(), Audio::Wav)]);
-    assert_eq!(voice_messages(&t), 0);
+    assert_eq!(voices(&t, None).len(), 0);
     assert_eq!(rtc.borrow().sent.len(), 2);
 }
 
@@ -724,9 +704,9 @@ fn speak_on_or_voice_says_a_call_turn_in_the_call() {
         let said = voice(&mut t);
         t.tell(&format!("!speak {mode}"));
         heard(&mut t, &rtc, 1, "run the tests");
-        answers(&mut t, "All tests pass.");
+        answers(&mut t, &[("All tests pass.", "All tests pass.")]);
         assert_eq!(said.borrow().len(), 1, "{mode}");
-        assert_eq!(voice_messages(&t), 0, "{mode}");
+        assert_eq!(voices(&t, None).len(), 0, "{mode}");
         assert_eq!(rtc.borrow().sent.len(), 2, "{mode}");
     }
 }
@@ -736,7 +716,7 @@ fn typed_prompt_in_a_call_is_not_said_in_it() {
     let (mut t, rtc) = in_call();
     let said = voice(&mut t);
     t.tell("run the tests");
-    answers(&mut t, "All tests pass.");
+    answers(&mut t, &[("All tests pass.", "All tests pass.")]);
     assert!(said.borrow().is_empty());
     assert!(rtc.borrow().sent.is_empty());
 }
@@ -746,7 +726,7 @@ fn call_without_a_voice_gets_text_and_says_so_once() {
     let (mut t, rtc) = in_call();
     for (n, answer) in [(1, "All tests pass."), (2, "All pass again.")] {
         heard(&mut t, &rtc, n, "run the tests");
-        answers(&mut t, answer);
+        answers(&mut t, &[(answer, answer)]);
         assert_eq!(t.last_msg(), answer);
     }
     assert_eq!(rtc.borrow().sent, vec![json!({"cue": "working"}); 2]);
@@ -763,9 +743,9 @@ fn turn_that_outlives_its_call_follows_speak() {
     let dir = dir(&rtc);
     t.event_in(None, member("PHONE", &json!({})));
     assert!(!dir.exists());
-    answers(&mut t, "All tests pass.");
+    answers(&mut t, &[("All tests pass.", "All tests pass.")]);
     assert_eq!(*said.borrow(), [("All tests pass.".to_owned(), Audio::Ogg)]);
-    assert_eq!(voice_messages(&t), 1);
+    assert_eq!(voices(&t, None).len(), 1);
     assert_eq!(rtc.borrow().sent, [json!({"cue": "working"})]);
 }
 
@@ -841,7 +821,7 @@ fn hang_up_removes_the_files_of_the_call() {
     let (mut t, rtc) = in_call();
     voice(&mut t);
     heard(&mut t, &rtc, 1, "run the tests");
-    answers(&mut t, "All tests pass.");
+    answers(&mut t, &[("All tests pass.", "All tests pass.")]);
     let dir = dir(&rtc);
     assert!(dir.join("say-1.wav").exists());
     t.event_in(None, member("PHONE", &json!({})));

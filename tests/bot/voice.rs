@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use crate::fakes::{OWNER, T, c, fruit, reply_to};
+use crate::fakes::{OWNER, T, answers, c, contents, fruit, ready, reply_to, voices};
 use herdr_matrix::Error;
 use herdr_matrix::bot::To;
 use herdr_matrix::inbox::{Prompt, queue};
@@ -286,11 +286,8 @@ fn spoken_new_with_more_words_is_a_prompt() {
 
 /// The transcripts the bot posted.
 fn transcripts(t: &T) -> Vec<Value> {
-    t.matrix
-        .calls()
+    contents(t)
         .into_iter()
-        .filter(|c| c.0 == "PUT" && c.1.contains("/send/m.room.message/"))
-        .filter_map(|c| c.2)
         .filter(|b| {
             b["body"]
                 .as_str()
@@ -314,33 +311,6 @@ fn speaker(t: &mut T) -> Rc<RefCell<Vec<String>>> {
         Ok((b"ogg".to_vec(), 1500))
     }));
     said
-}
-
-/// The agent in `wA:p1`, idle after an old answer.
-fn ready(t: &mut T) {
-    t.set("wA:p1", "idle");
-    t.said("wA:p1", &[("u1", "old answer")], None);
-    t.poll();
-}
-
-/// The agent says `messages` after the old answer, works, and ends.
-fn answers(t: &mut T, messages: &[(&str, &str)]) {
-    let mut all = vec![("u1", "old answer")];
-    all.extend_from_slice(messages);
-    t.set("wA:p1", "working");
-    t.poll();
-    t.said("wA:p1", &all, None);
-    t.set("wA:p1", "idle");
-    t.poll();
-    t.poll();
-}
-
-/// The voice messages the bot sent, in one room or in all.
-fn voices(t: &T, room: Option<&str>) -> Vec<Value> {
-    t.files_sent(room)
-        .into_iter()
-        .filter(|b| b.get("org.matrix.msc3245.voice").is_some())
-        .collect()
 }
 
 /// A voice message as the bot sends it, of the 3 bytes of the speaker.

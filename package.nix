@@ -11,8 +11,9 @@ rustPlatform.buildRustPackage {
   src = lib.sourceByRegex ./. [
     "^Cargo.toml$"
     "^Cargo.lock$"
-    "^guide.md$"
-    "^REFERENCE.md$"
+    "^docs$"
+    "^docs/guide.md$"
+    "^docs/REFERENCE.md$"
     "^src.*$"
     "^tests.*$"
   ];
@@ -20,7 +21,7 @@ rustPlatform.buildRustPackage {
   cargoLock.lockFile = ./Cargo.lock;
 
   postInstall = ''
-    install -Dm644 guide.md $out/share/herdr-matrix/guide.md
+    install -Dm644 docs/guide.md $out/share/herdr-matrix/guide.md
   '';
 
   meta = {

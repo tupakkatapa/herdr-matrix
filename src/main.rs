@@ -15,7 +15,7 @@ const USAGE: &str = "usage: herdr-matrix                                run the 
        herdr-matrix gate                           answer one request of the gate, on stdin and stdout
        herdr-matrix help                           this text";
 
-const GUIDE: &str = include_str!("../guide.md");
+const GUIDE: &str = include_str!("../docs/guide.md");
 
 /// True for an argument after a command that asks for the usage; alone,
 /// `help` asks too.

@@ -1,6 +1,7 @@
 # herdr-matrix
 
-> Written largely by AI, reviewed and maintained by me
+> [!WARNING]
+> 100% vibecoded. Use at your own risk.
 
 A Matrix chat with the coding agents that [herdr](https://github.com/ogulcancelik/herdr) runs on one machine, for when you are away from the desk.
 
@@ -9,8 +10,8 @@ A Matrix chat with the coding agents that [herdr](https://github.com/ogulcanceli
 - **One chat, one agent at a time**: what you write goes to the attached agent, and what it says comes back as it works
 - **Away notices**: after `!away`, every agent that stops or waits on a choice posts in the chat
 - **Choices**: questions and permission prompts come as numbered lists; tap a number to answer
-- **Files and voice**: pictures and files go to the agent; voice messages are transcribed and count as written, once you set [`transcribe.model`](REFERENCE.md#voice-model), and `!transcript on` shows their text; pauses show as `…`, words that whisper is unsure of as `[word?]`, a [vocabulary file](REFERENCE.md#voice-model) helps with names, and a [VAD model](REFERENCE.md#voice-model) keeps silence and noise from becoming text; with [`speak.enable`](REFERENCE.md#spoken-answers), `!speak voice` makes the answer to a voice message come as a voice message too, and `!speak on` every answer
-- **Calls** (experimental): call the bot in a chat, talk to the agent and hear its answer; a permission prompt still needs a tap or a typed answer; see [Calls](REFERENCE.md#calls)
+- **Files and voice**: pictures and files go to the agent; voice messages are transcribed and count as written, once you set [`transcribe.model`](docs/REFERENCE.md#voice-model), and `!transcript on` shows their text; pauses show as `…`, words that whisper is unsure of as `[word?]`, a [vocabulary file](docs/REFERENCE.md#voice-model) helps with names, and a [VAD model](docs/REFERENCE.md#voice-model) keeps silence and noise from becoming text; with [`speak.enable`](docs/REFERENCE.md#spoken-answers), `!speak voice` makes the answer to a voice message come as a voice message too, and `!speak on` every answer
+- **Calls** (experimental): call the bot in a chat, talk to the agent and hear its answer; a permission prompt still needs a tap or a typed answer; see [Calls](docs/REFERENCE.md#calls)
 - **Replies, threads, edits and deletions**: a reply goes to the agent of its message; a message in a thread gets its answer in that thread; an edit or a deletion of your message reaches the agent that got it
 - **Files from the agent**: `herdr-matrix send` posts a file in the agent's chat
 - **Reactions**: in both directions; `herdr-matrix react` is the agent's side
@@ -18,8 +19,8 @@ A Matrix chat with the coding agents that [herdr](https://github.com/ogulcanceli
 - **Silent turns**: an agent that answers `NOOP` posts nothing, so a routine check can stay quiet
 - **Prompts from the machine**: `herdr-matrix prompt` prompts an agent, for example on a schedule
 - **Settings per agent**: the name, picture, own chat and start of the agent that works in a folder
-- **Chats for the agents**: agents read, search and send in your bridged chats, through a gate that alone holds your token; see [SECURITY.md](SECURITY.md#chats-for-the-agents)
-- **Confined agents**: an agent in a bubblewrap sandbox gets only what you grant; see [SECURITY.md](SECURITY.md#confined-agents)
+- **Chats for the agents**: agents read, search and send in your bridged chats, through a gate that alone holds your token; see [SECURITY.md](docs/SECURITY.md#chats-for-the-agents)
+- **Confined agents**: an agent in a bubblewrap sandbox gets only what you grant; see [SECURITY.md](docs/SECURITY.md#confined-agents)
 - **Agent kinds**: full support for Claude Code and pi; the screen of each other agent that herdr knows
 - **Agent guide**: `herdr-matrix guide` tells an agent how the chat works
 
@@ -28,10 +29,10 @@ A Matrix chat with the coding agents that [herdr](https://github.com/ogulcanceli
 - An agent is a coding agent, Claude Code or pi, that runs in a pane of herdr. The bot runs beside herdr as your user, and talks with one Matrix user only: you, the `owner`.
 - The main chat is attached to one agent at a time. What you write goes to that agent. When only one agent runs, it counts as attached.
 - The name of the main chat shows the agent that `!attach` or `!new` attached, as `herdr → repo`. With no agent attached, it is `herdr` alone, also when only one agent runs. The name follows the agent when herdr renames it, and goes back to `herdr` when the agent ends or `!exit` closes it.
-- An agent with settings in `agents.<id>` gets a chat of its own when the bot starts it. `!chat <name>` gives any other agent a chat of its own, fixed to that agent. See [Own chats](REFERENCE.md#own-chats).
+- An agent with settings in `agents.<id>` gets a chat of its own when the bot starts it. `!chat <name>` gives any other agent a chat of its own, fixed to that agent. See [Own chats](docs/REFERENCE.md#own-chats).
 - A reply to a message of an agent goes to that agent, without switching.
-- `!away` and `!here` switch the notices of all agents; see [Away](REFERENCE.md#away).
-- A question of the agent comes as a numbered list. Tap a number, or write your answer. A permission prompt or another choice on the screen comes as a numbered list too, with the lines above it (the command and its description). See [Choices](REFERENCE.md#choices).
+- `!away` and `!here` switch the notices of all agents; see [Away](docs/REFERENCE.md#away).
+- A question of the agent comes as a numbered list. Tap a number, or write your answer. A permission prompt or another choice on the screen comes as a numbered list too, with the lines above it (the command and its description). See [Choices](docs/REFERENCE.md#choices).
 
 ## Getting Started
 
@@ -112,7 +113,7 @@ A Matrix chat with the coding agents that [herdr](https://github.com/ogulcanceli
    journalctl --user -u herdr-matrix -f
    ```
 
-   When it does not start, see [Troubleshooting](REFERENCE.md#troubleshooting).
+   When it does not start, see [Troubleshooting](docs/REFERENCE.md#troubleshooting).
 
 6. **Accept the invite.** At its first start, the bot invites `owner` to a direct chat. Accept it, then send `!help`.
 
@@ -143,22 +144,22 @@ A Matrix chat with the coding agents that [herdr](https://github.com/ogulcanceli
 - A number that is not in the last list, as in `!attach 2`, answers `No agent 2 in the last list.` and shows the list.
 - `!agents` numbers the agents, marks the attached one with `>` and an agent with its own chat with `(own chat)`.
 - `!screen` shows 20 lines unless you give `n`. `!stop` works while the agent works.
-- `!speak` works once [`speak.enable`](REFERENCE.md#spoken-answers) is set. `!speak` alone says which answers are spoken.
-- `!transcript` works once [`transcribe.model`](REFERENCE.md#voice-model) is set. `!transcript` alone says whether the text shows.
+- `!speak` works once [`speak.enable`](docs/REFERENCE.md#spoken-answers) is set. `!speak` alone says which answers are spoken.
+- `!transcript` works once [`transcribe.model`](docs/REFERENCE.md#voice-model) is set. `!transcript` alone says whether the text shows.
 - Small slips are understood: `!stop.`, `! stop` and `!Stop` all work. For an unknown command, the bot names the nearest one.
-- Other names of the commands work too; see [Also understood](REFERENCE.md#also-understood).
+- Other names of the commands work too; see [Also understood](docs/REFERENCE.md#also-understood).
 
 ## For the agent
 
-[`guide.md`](guide.md) tells an agent how the chat works: what `[Matrix]` means, how to answer and to ask in the chat, the notes of the bot, and the commands `herdr-matrix send`, `react`, `chats` and `guide`.
+[`docs/guide.md`](docs/guide.md) tells an agent how the chat works: what `[Matrix]` means, how to answer and to ask in the chat, the notes of the bot, and the commands `herdr-matrix send`, `react`, `chats` and `guide`.
 `herdr-matrix guide` prints it.
-To give it to an agent, see [Agent guide](REFERENCE.md#agent-guide).
+To give it to an agent, see [Agent guide](docs/REFERENCE.md#agent-guide).
 
 ## More
 
-- [`REFERENCE.md`](REFERENCE.md): the detailed rules of the chat, the settings, the command line, troubleshooting and limitations
-- [`SECURITY.md`](SECURITY.md): who can command the bot, the chat gate and confined agents
-- [`guide.md`](guide.md): the agent guide
+- [`docs/REFERENCE.md`](docs/REFERENCE.md): the detailed rules of the chat, the settings, the command line, troubleshooting and limitations
+- [`docs/SECURITY.md`](docs/SECURITY.md): who can command the bot, the chat gate and confined agents
+- [`docs/guide.md`](docs/guide.md): the agent guide
 - [`CHANGELOG.md`](CHANGELOG.md): the changes of each release
 - [`module.nix`](module.nix): every option
 

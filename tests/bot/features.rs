@@ -1,7 +1,9 @@
 //! Replies with their quote, edits, deletions, reactions, threads and the
 //! kinds of message the bot cannot read.
 
-use crate::fakes::{BOT, T, c, edit_ev, reaction_ev, redaction_ev, reply_to, text_ev};
+use crate::fakes::{
+    BOT, T, answered, c, edit_ev, last_msgtype, reaction_ev, redaction_ev, reply_to, text_ev,
+};
 use herdr_matrix::bot::To;
 use serde_json::{Value, json};
 
@@ -17,13 +19,6 @@ const DROPPED: &str = "Dropped the deleted message; it was not sent.";
 const ANSWERED: &str = "That answer to a choice is sent. The edit does not change it.";
 const HINT: &str = "Reply to this message to answer it";
 
-/// An agent whose answer is posted: the event of that answer.
-fn answered(t: &mut T, pane: &str, answer: &str) -> String {
-    t.said(pane, &[("u1", answer)], None);
-    t.working_then("idle", pane);
-    t.matrix.last_id()
-}
-
 fn fetched(t: &T) -> Vec<(String, Vec<(String, String)>)> {
     t.matrix
         .calls()
@@ -31,14 +26,6 @@ fn fetched(t: &T) -> Vec<(String, Vec<(String, String)>)> {
         .filter(|c| c.0 == "GET" && c.1.contains("/event/"))
         .map(|c| (c.1, c.3))
         .collect()
-}
-
-fn last_msgtype(t: &T) -> String {
-    t.matrix
-        .sent_key("msgtype", None)
-        .last()
-        .cloned()
-        .unwrap_or_default()
 }
 
 fn file_ev(id: &str, name: &str, url: &str) -> Value {

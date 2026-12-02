@@ -2,7 +2,7 @@
 
 use std::fs;
 
-use crate::fakes::{PERMISSION, T, c, edit_ev, text_ev};
+use crate::fakes::{PERMISSION, T, answers, c, edit_ev, ready, text_ev};
 use herdr_matrix::bot::To;
 use herdr_matrix::inbox::{Prompt, queue};
 use herdr_matrix::state::Chat;
@@ -58,9 +58,7 @@ fn relation_by_id(t: &T, room: &str, id: &str) -> Value {
 /// The agent in `wA:p1` speaks in `chat`, and the owner writes `text` in
 /// the thread of that message as `$t`: the first message of the thread.
 fn thread_prompt(t: &mut T, chat: Option<&Chat>, text: &str) -> String {
-    t.set("wA:p1", "idle");
-    t.said("wA:p1", &[("u1", "old answer")], None);
-    t.poll();
+    ready(t);
     let root = t
         .bot
         .say("from A", To::chat(chat).pane("wA:p1"))
@@ -68,18 +66,6 @@ fn thread_prompt(t: &mut T, chat: Option<&Chat>, text: &str) -> String {
         .expect("an id");
     t.event_in(chat, text_ev("$t", text, &in_thread(&root, &root)));
     root
-}
-
-/// The agent says `messages` after the old answer, works, and ends.
-fn answers(t: &mut T, messages: &[(&str, &str)]) {
-    let mut all = vec![("u1", "old answer")];
-    all.extend_from_slice(messages);
-    t.set("wA:p1", "working");
-    t.poll();
-    t.said("wA:p1", &all, None);
-    t.set("wA:p1", "idle");
-    t.poll();
-    t.poll();
 }
 
 #[test]

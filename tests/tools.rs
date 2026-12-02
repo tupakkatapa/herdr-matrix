@@ -1361,8 +1361,8 @@ fn help_is_printed_on_stdout() {
     }
 }
 
-const GUIDE: &str = include_str!("../guide.md");
-const REFERENCE: &str = include_str!("../REFERENCE.md");
+const GUIDE: &str = include_str!("../docs/guide.md");
+const REFERENCE: &str = include_str!("../docs/REFERENCE.md");
 
 #[test]
 fn guide_is_printed_without_settings() {
