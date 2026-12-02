@@ -119,6 +119,9 @@ impl From<Value> for Questions {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Turn {
     pub messages: Vec<(Option<String>, String)>,
+    /// The messages of the turn before the last prompt: a prompt that
+    /// waited for that turn starts at once, before the bot reads its end
+    pub earlier: Vec<(Option<String>, String)>,
     pub question: Option<Questions>,
 }
 

@@ -805,8 +805,21 @@ impl T {
                     .map(|(u, t)| (Some((*u).into()), (*t).into()))
                     .collect(),
                 question: question.map(Into::into),
+                ..Turn::default()
             },
         );
+    }
+
+    /// The messages of the turn before the last prompt of `pane`.
+    pub fn said_earlier(&self, pane: &str, messages: &[(&str, &str)]) {
+        self.answers
+            .borrow_mut()
+            .entry(pane.into())
+            .or_default()
+            .earlier = messages
+            .iter()
+            .map(|(u, t)| (Some((*u).into()), (*t).into()))
+            .collect();
     }
 
     /// The bodies posted since the chat was set up.

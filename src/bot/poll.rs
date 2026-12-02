@@ -13,7 +13,7 @@ use super::{Bot, FOLLOW_UP, HOLD, PENDING_TTL, Post, To, due, silent};
 use crate::Result;
 use crate::herdr::{Agent, Status, Turn};
 use crate::matrix::{Api as _, TYPING_TIMEOUT};
-use crate::state::{Chat, Origin, Pending};
+use crate::state::{Chat, Origin, Pending, Progress};
 
 /// Polls and time a pane is missing before its own chat ends
 const GONE_POLLS: u32 = 3;
@@ -463,7 +463,7 @@ impl Bot {
         let reader = read.is_some();
         let turn = read.unwrap_or_default();
         let mut fresh = false;
-        for (uuid, text) in &turn.messages {
+        for (uuid, text) in turn.earlier.iter().chain(&turn.messages) {
             if !self.waiting(pane).seen.contains(uuid) {
                 fresh = true;
                 self.flush(a, agents, chat)?;
@@ -609,10 +609,18 @@ impl Bot {
 
     /// Waits for the answer to a prompt from `origin`, in the thread of the
     /// event of the owner the bot handles. The prompt reached its agent: a
-    /// failed save is logged, not a failed delivery. True when it saved.
+    /// failed save is logged, not a failed delivery. A message held for a
+    /// turn under way stays held. True when it saved.
     pub(super) fn expect(&mut self, pane: &str, turn: &Turn, origin: Origin) -> bool {
+        let said = turn.earlier.iter().chain(&turn.messages);
+        let held = self.state.pending.get(pane).and_then(|w| w.held.clone());
         let pending = Pending {
-            seen: turn.messages.iter().map(|(u, _)| u.clone()).collect(),
+            seen: said.map(|(u, _)| u.clone()).collect(),
+            progress: Progress {
+                said: held.is_some(),
+                ..Progress::default()
+            },
+            held,
             origin,
             at: self.now(),
             thread: self.here.thread(),

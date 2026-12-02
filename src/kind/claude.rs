@@ -42,6 +42,7 @@ fn flag(entry: &Value, name: &str) -> bool {
 /// The turn a transcript ends with.
 pub(super) fn parse(text: &str) -> Turn {
     let mut messages = Vec::new();
+    let mut earlier = Vec::new();
     let mut asked: IndexMap<Option<String>, Option<Value>> = IndexMap::new();
     for line in text.split('\n') {
         let Ok(entry) = serde_json::from_str::<Value>(line) else {
@@ -70,7 +71,7 @@ pub(super) fn parse(text: &str) -> Turn {
                     && (content.is_some_and(Value::is_string)
                         || blocks.iter().any(|b| kind(b).as_deref() == Some("text")))
                 {
-                    messages.clear();
+                    earlier = std::mem::take(&mut messages);
                     asked.clear();
                 }
             }
@@ -107,6 +108,7 @@ pub(super) fn parse(text: &str) -> Turn {
     }
     Turn {
         messages,
+        earlier,
         question: asked
             .into_values()
             .next_back()
@@ -149,6 +151,7 @@ mod tests {
                 .map(|(u, t)| (Some((*u).to_owned()), (*t).to_owned()))
                 .collect(),
             question: question.map(Questions::from),
+            ..Turn::default()
         }
     }
 
@@ -191,7 +194,10 @@ mod tests {
         let agent = claude("sid");
         assert_eq!(
             turn(&agent, Some(&home)),
-            Some(expect(&[("a2", "Looking."), ("a4", "Done.")], None))
+            Some(Turn {
+                earlier: expect(&[("a1", "old")], None).messages,
+                ..expect(&[("a2", "Looking."), ("a4", "Done.")], None)
+            })
         );
         append(
             &path,
@@ -233,7 +239,7 @@ mod tests {
         ];
         let text = write_lines(&project.join("sid.jsonl"), &lines);
         let agent = claude("sid");
-        let want = Some(expect(&[("a2", "new")], None));
+        let want = Some(expect(&[("a2", "new")], None).messages);
         for tail in [
             text.len() - 20,
             text.len() - 200,
@@ -244,7 +250,8 @@ mod tests {
                     agent.session.as_ref().expect("a session"),
                     Some(&home),
                     tail as u64
-                ),
+                )
+                .map(|turn| turn.messages),
                 want,
                 "tail {tail}"
             );

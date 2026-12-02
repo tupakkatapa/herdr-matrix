@@ -68,6 +68,7 @@ fn sessions(dir: &Path, cwd: &str) -> PathBuf {
 /// assistant message with text is a message of it. pi asks no questions.
 pub(super) fn parse(text: &str) -> Turn {
     let mut messages = Vec::new();
+    let mut earlier = Vec::new();
     for line in text.split('\n') {
         let Ok(entry) = serde_json::from_str::<Value>(line) else {
             continue;
@@ -77,7 +78,7 @@ pub(super) fn parse(text: &str) -> Turn {
         }
         let message = entry.get("message").unwrap_or(&Value::Null);
         match message.get("role").and_then(Value::as_str) {
-            Some("user") => messages.clear(),
+            Some("user") => earlier = std::mem::take(&mut messages),
             Some("assistant") => {
                 let said: Vec<&str> = message
                     .get("content")
@@ -98,6 +99,7 @@ pub(super) fn parse(text: &str) -> Turn {
     }
     Turn {
         messages,
+        earlier,
         question: None,
     }
 }
@@ -121,7 +123,7 @@ mod tests {
                 .iter()
                 .map(|(id, t)| (Some((*id).to_owned()), (*t).to_owned()))
                 .collect(),
-            question: None,
+            ..Turn::default()
         }
     }
 
@@ -159,7 +161,10 @@ mod tests {
         );
         assert_eq!(
             parse(&format!("{TOOL}{HELLO}")),
-            said(&[("76292d00", "Hi there.")])
+            Turn {
+                earlier: parse(TOOL).messages,
+                ..said(&[("76292d00", "Hi there.")])
+            }
         );
         let asked = TOOL.lines().take(4).collect::<Vec<_>>().join("\n");
         assert_eq!(parse(&asked), Turn::default());

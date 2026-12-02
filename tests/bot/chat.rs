@@ -275,6 +275,65 @@ fn answer_comes_back_while_present() {
     );
 }
 
+/// Claude Code starts a prompt that waited as soon as the turn ends: the
+/// transcript shows the last message of that turn before the new prompt.
+#[test]
+fn last_message_before_a_prompt_that_waited_is_posted() {
+    let mut t = T::new();
+    t.prompted("Hello");
+    t.set("wA:p1", "working");
+    t.poll();
+    t.tell("And one more thing");
+    t.said("wA:p1", &[], None);
+    t.said_earlier("wA:p1", &[("u2", "First answer.")]);
+    t.poll();
+    t.said("wA:p1", &[("u3", "Second answer.")], None);
+    t.said_earlier("wA:p1", &[("u2", "First answer.")]);
+    t.set("wA:p1", "idle");
+    t.poll();
+    t.poll();
+    assert_eq!(t.new_msgs(), ["First answer.", "Second answer."]);
+    assert_eq!(
+        t.matrix.sent_key("msgtype", None)[t.start..],
+        ["m.notice", "m.text"]
+    );
+}
+
+#[test]
+fn held_message_outlives_a_new_prompt() {
+    let mut t = T::new();
+    t.prompted("Hello");
+    t.set("wA:p1", "working");
+    t.said("wA:p1", &[("u2", "Looking.")], None);
+    t.poll();
+    assert!(t.new_msgs().is_empty());
+    t.tell("And one more thing");
+    t.said("wA:p1", &[("u3", "Second answer.")], None);
+    t.said_earlier("wA:p1", &[("u2", "Looking.")]);
+    t.set("wA:p1", "idle");
+    t.poll();
+    t.poll();
+    assert_eq!(t.new_msgs(), ["Looking.", "Second answer."]);
+}
+
+#[test]
+fn answer_before_the_prompt_is_not_posted_again() {
+    let mut t = T::new();
+    t.prompted("Hello");
+    t.set("wA:p1", "working");
+    t.said("wA:p1", &[], None);
+    t.said_earlier("wA:p1", &[("u1", "old answer")]);
+    t.poll();
+    t.tell("And one more thing");
+    t.poll();
+    t.said("wA:p1", &[("u2", "Answer.")], None);
+    t.said_earlier("wA:p1", &[("u1", "old answer")]);
+    t.set("wA:p1", "idle");
+    t.poll();
+    t.poll();
+    assert_eq!(t.new_msgs(), ["Answer."]);
+}
+
 /// The timeouts of the bot's own syncs, from call `from` on.
 fn sync_waits(t: &T, from: usize) -> Vec<String> {
     t.matrix.calls()[from..]
