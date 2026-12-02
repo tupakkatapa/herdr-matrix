@@ -2,9 +2,11 @@
 //! the message, and their removal.
 
 use super::{Delivery, OwnerReaction, Then};
+use crate::bot::poll::{Expect, Reached};
 use crate::bot::{Bot, SENT_MAX, To, herdr_failed};
 use crate::commands::{KEY_HINT, KEY_MAX, number, reaction};
-use crate::herdr::{self, Status, Turn};
+use crate::herdr::{self, Status};
+use crate::kind::Turn;
 use crate::state::Origin;
 use crate::{Error, Result};
 
@@ -28,7 +30,7 @@ impl Bot {
         key: &str,
         target: Option<&str>,
         id: Option<&str>,
-        contact: Option<&str>,
+        own_pane: Option<&str>,
     ) -> Result<()> {
         let Some(target) = target else {
             return Ok(());
@@ -47,17 +49,17 @@ impl Bot {
         if self.state.earlier.contains(target) {
             return match reaction(key) {
                 Some(pick) if open && number(key).is_none() => {
-                    self.pick_by_reaction(pick, false, target, id, contact)
+                    self.pick_by_reaction(pick, false, target, id, own_pane)
                 }
                 _ => Ok(()),
             };
         }
         match reaction(key) {
             Some(pick) if open => {
-                self.pick_by_reaction(pick, number(key).is_some(), target, id, contact)
+                self.pick_by_reaction(pick, number(key).is_some(), target, id, own_pane)
             }
             _ if open || self.state.choices.contains(target) => {
-                let chat = contact.and_then(|c| self.state.spawned.get(c)).cloned();
+                let chat = own_pane.and_then(|c| self.state.own_chats.get(c)).cloned();
                 let said = if open {
                     "Only a number or a 👍 answers a choice by reaction."
                 } else {
@@ -66,7 +68,7 @@ impl Bot {
                 self.say(said, To::chat(chat.as_ref()).quiet())?;
                 Ok(())
             }
-            _ => self.react_note(key, target, id, contact),
+            _ => self.react_note(key, target, id, own_pane),
         }
     }
 
@@ -81,7 +83,7 @@ impl Bot {
         tap: bool,
         target: &str,
         id: Option<&str>,
-        contact: Option<&str>,
+        own_pane: Option<&str>,
     ) -> Result<()> {
         let Some(pane) = self
             .state
@@ -92,10 +94,10 @@ impl Bot {
         else {
             return Ok(());
         };
-        if contact.is_some_and(|c| c != pane) {
+        if own_pane.is_some_and(|c| c != pane) {
             return Ok(());
         }
-        let chat = contact.and_then(|c| self.state.spawned.get(c)).cloned();
+        let chat = own_pane.and_then(|c| self.state.own_chats.get(c)).cloned();
         let to = To::chat(chat.as_ref()).pane(&pane);
         let quiet = To::chat(chat.as_ref()).quiet();
         let agents = self.agents()?;
@@ -150,18 +152,18 @@ impl Bot {
                 picked: true,
             },
         );
-        self.expect(
-            &pane,
-            &turn,
-            Origin {
-                slash: screen,
-                spawned: contact.is_some(),
-                ..Origin::default()
-            },
-            false,
-            self.spoken(Delivery::Reaction),
-            false,
-        );
+        let origin = Origin {
+            slash: screen,
+            own: own_pane.is_some(),
+            ..Origin::default()
+        };
+        let what = Expect {
+            reached: Reached::Other,
+            origin,
+            spoken: self.spoken(Delivery::Reaction),
+            ..Expect::default()
+        };
+        self.expect(&pane, &turn, what);
         Ok(())
     }
 
@@ -172,13 +174,13 @@ impl Bot {
         key: &str,
         target: &str,
         id: Option<&str>,
-        contact: Option<&str>,
+        own_pane: Option<&str>,
     ) -> Result<()> {
         let Some(pane) = self
             .state
             .sent
             .get(target)
-            .filter(|p| contact.is_none_or(|c| c == *p))
+            .filter(|p| own_pane.is_none_or(|c| c == *p))
             .cloned()
         else {
             return Ok(());
@@ -191,7 +193,7 @@ impl Bot {
         if key.is_empty() {
             return Ok(());
         }
-        let chat = contact.and_then(|c| self.state.spawned.get(c)).cloned();
+        let chat = own_pane.and_then(|c| self.state.own_chats.get(c)).cloned();
         let name = self.known_name(&pane);
         let agents = self.agents()?;
         if !agents.iter().any(|a| a.pane_id == pane) {
@@ -239,8 +241,8 @@ impl Bot {
 
     /// The owner removed the reaction `reacted`: the agent that got it as a
     /// note is told; a pick it made stays.
-    pub(super) fn unreact(&mut self, reacted: OwnerReaction, contact: Option<&str>) -> Result<()> {
-        let chat = contact.and_then(|c| self.state.spawned.get(c)).cloned();
+    pub(super) fn unreact(&mut self, reacted: OwnerReaction, own_pane: Option<&str>) -> Result<()> {
+        let chat = own_pane.and_then(|c| self.state.own_chats.get(c)).cloned();
         if reacted.picked {
             let said = "The choice is already answered; the removed reaction does not undo it.";
             self.say(said, To::chat(chat.as_ref()).quiet())?;

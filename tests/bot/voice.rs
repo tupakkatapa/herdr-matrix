@@ -76,8 +76,25 @@ fn spoken_chat_and_exit_commands_are_prompts() {
         .map(|c| c[3].clone())
         .collect();
     assert_eq!(prompts, heard);
-    assert!(t.bot.state().spawned.is_empty());
+    assert!(t.bot.state().own_chats.is_empty());
     assert!(!t.herdr.calls().iter().any(|c| c[0] == "pane"));
+}
+
+#[test]
+fn spoken_marks_of_commands_are_dropped() {
+    let mut t = T::new();
+    t.set("wA:p1", "idle");
+    for said in ["!exit now", "/compact", "!/leave repo-wA"] {
+        t.speak(said);
+    }
+    let prompts: Vec<String> = t
+        .herdr
+        .did("prompt")
+        .into_iter()
+        .map(|c| c[3].clone())
+        .collect();
+    assert_eq!(prompts, ["exit now", "compact", "leave repo-wA"]);
+    assert!(t.bot.state().own_chats.is_empty());
 }
 
 #[test]

@@ -60,16 +60,16 @@ in
         && config.users.groups == { }
         && config.environment.systemPackages == [ ];
     in
-    pass "herdr-matrix-gate-module" (
-      empty (nixos [ ])
-      && empty (nixos [
+    pass "herdr-matrix-gate-module" {
+      alone = empty (nixos [ ]);
+      without-gate = empty (nixos [
         homeManager
         {
           home-manager.users.alice.programs.herdr = { enable = true; inherit matrix; };
           home-manager.users.bob = { };
         }
-      ])
-    );
+      ]);
+    };
   # A confined agent with chats gets a socket and service of its own, with
   # its commands and rooms; the user's own units stay as they are
   gate-agents =
@@ -93,26 +93,26 @@ in
       service = config: name: config.systemd.services."herdr-matrix-gate-${name}@";
       env = name: (service confined "alice.${name}").environment;
     in
-    pass "herdr-matrix-gate-agents" (
-      lib.attrNames plain.systemd.sockets == [ "herdr-matrix-gate-alice" ]
-      && lib.attrNames confined.systemd.sockets
-      == [ "herdr-matrix-gate-alice" "herdr-matrix-gate-alice.mia" "herdr-matrix-gate-alice.nora" ]
-      && confined.systemd.sockets.herdr-matrix-gate-alice == plain.systemd.sockets.herdr-matrix-gate-alice
-      && service confined "alice" == service plain "alice"
-      && !((service plain "alice").environment ? HERDR_MATRIX_GATE_COMMANDS)
-      && confined.systemd.sockets."herdr-matrix-gate-alice.nora".socketConfig
+    pass "herdr-matrix-gate-agents" {
+      plain-sockets = lib.attrNames plain.systemd.sockets == [ "herdr-matrix-gate-alice" ];
+      confined-sockets = lib.attrNames confined.systemd.sockets
+      == [ "herdr-matrix-gate-alice" "herdr-matrix-gate-alice.mia" "herdr-matrix-gate-alice.nora" ];
+      user-socket-unchanged = confined.systemd.sockets.herdr-matrix-gate-alice == plain.systemd.sockets.herdr-matrix-gate-alice;
+      user-service-unchanged = service confined "alice" == service plain "alice";
+      user-all-commands = !((service plain "alice").environment ? HERDR_MATRIX_GATE_COMMANDS);
+      agent-socket = confined.systemd.sockets."herdr-matrix-gate-alice.nora".socketConfig
       == plain.systemd.sockets.herdr-matrix-gate-alice.socketConfig // {
         ListenStream = "/run/herdr-matrix-gate/alice.nora/socket";
-      }
-      && (service confined "alice.nora").serviceConfig == (service plain "alice").serviceConfig
-      && env "nora" == (service plain "alice").environment // {
+      };
+      agent-service = (service confined "alice.nora").serviceConfig == (service plain "alice").serviceConfig;
+      reader-rooms = env "nora" == (service plain "alice").environment // {
         HERDR_MATRIX_GATE_COMMANDS = "rooms read search";
         HERDR_MATRIX_GATE_ROOMS = "!a:x !b%%:x";
-      }
-      && env "mia" == (service plain "alice").environment // {
+      };
+      sender = env "mia" == (service plain "alice").environment // {
         HERDR_MATRIX_GATE_COMMANDS = "rooms read search send";
-      }
-    );
+      };
+    };
 }
   // lib.optionalAttrs pkgs.stdenv.isLinux {
   gate = import ./gate-test.nix {

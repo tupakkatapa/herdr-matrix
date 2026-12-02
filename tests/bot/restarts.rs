@@ -57,6 +57,32 @@ fn answer_in_flight_survives_a_restart() {
 }
 
 #[test]
+fn stop_right_after_the_answer_does_not_post_it_again() {
+    let mut t = T::new();
+    t.prompted("Hello");
+    t.set("wA:p1", "working");
+    t.poll();
+    let (state, stopped) = (t.state_path(), t.dir.path().join("stopped.json"));
+    let copy = stopped.clone();
+    t.matrix.0.borrow_mut().on_send = Some(std::rc::Rc::new(move |body: &Value| {
+        if body["body"] == "Answer." {
+            fs::copy(&state, &copy).expect("copy");
+        }
+    }));
+    t.said("wA:p1", &[("u1", "old answer"), ("u2", "Answer.")], None);
+    t.set("wA:p1", "idle");
+    t.poll();
+    t.poll();
+    t.matrix.0.borrow_mut().on_send = None;
+    fs::copy(&stopped, t.state_path()).expect("copy");
+    t.bot = t.make();
+    for _ in 0..3 {
+        t.poll();
+    }
+    assert_eq!(t.new_msgs(), ["Answer."]);
+}
+
+#[test]
 fn reply_routing_survives_a_restart() {
     let mut t = T::new();
     t.set("wA:p1", "idle");
@@ -101,7 +127,7 @@ fn state_file_of_an_older_version_loads() {
     .expect("write");
     t.bot = t.make();
     assert!(t.bot.state().pending.is_empty() && t.bot.state().sent.is_empty());
-    assert!(t.bot.state().spawned.is_empty());
+    assert!(t.bot.state().own_chats.is_empty());
     t.set("wA:p1", "idle");
     t.tell("hi");
     assert_eq!(t.herdr.did("prompt").len(), 1);

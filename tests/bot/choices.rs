@@ -1136,3 +1136,99 @@ fn key_word_without_a_slash_command_is_a_prompt() {
     assert!(t.herdr.did("send-keys").is_empty());
     assert_eq!(t.herdr.raw_prompts(), ["[Matrix] esc"]);
 }
+
+/// `wA:p1` works on a prompt from the chat and says it will ask, with a
+/// permission prompt on its screen.
+fn about_to_ask(t: &mut T) {
+    t.herdr
+        .0
+        .borrow_mut()
+        .screens
+        .insert("wA:p1".into(), PERMISSION.into());
+    t.set("wA:p1", "idle");
+    t.poll();
+    t.tell("pick one");
+    t.set("wA:p1", "working");
+    t.poll();
+    t.said("wA:p1", &[("u1", "Let me ask.")], Some(fruit()));
+}
+
+#[test]
+fn unread_record_while_a_question_waits_posts_nothing_new() {
+    for unread in [1, 2] {
+        let mut t = T::new();
+        about_to_ask(&mut t);
+        t.set("wA:p1", "blocked");
+        t.poll();
+        t.start = t.matrix.sent().len();
+        t.unread.set(unread);
+        t.advance(5.0);
+        for _ in 0..=unread {
+            t.poll();
+        }
+        assert_eq!(t.new_msgs(), Vec::<String>::new(), "unread {unread}");
+    }
+}
+
+#[test]
+fn record_is_read_once_a_poll() {
+    let mut t = T::new();
+    about_to_ask(&mut t);
+    t.set("wA:p1", "blocked");
+    t.poll();
+    let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+    let (count, answers) = (reads.clone(), t.answers.clone());
+    t.bot.deps_mut().answer = Box::new(move |ask| {
+        count.set(count.get() + 1);
+        Ok(answers.borrow().get(&ask.agent.pane_id).cloned())
+    });
+    let colour = json!([{"question": "Pick a colour?", "header": "Colour", "multiSelect": false,
+        "options": [{"label": "Red", "description": "warm"},
+                    {"label": "Blue", "description": "cold"}]}]);
+    t.said("wA:p1", &[("u1", "Let me ask.")], Some(colour));
+    t.advance(5.0);
+    t.poll();
+    assert!(t.last_msg().contains("Pick a colour?"), "{}", t.last_msg());
+    assert_eq!(reads.get(), 1);
+}
+
+#[test]
+fn unread_record_when_a_question_comes_up_waits_for_it() {
+    let mut t = T::new();
+    about_to_ask(&mut t);
+    t.start = t.matrix.sent().len();
+    t.set("wA:p1", "blocked");
+    t.unread.set(1);
+    t.poll();
+    assert!(t.new_msgs().is_empty(), "{:?}", t.new_msgs());
+    t.poll();
+    let asked = t.new_msgs().join("\n");
+    assert!(
+        asked.contains("Pick a fruit?") && !asked.contains("rm -r build"),
+        "{asked}"
+    );
+}
+
+#[test]
+fn unread_record_while_away_reports_the_question_later() {
+    let mut t = T::new();
+    t.herdr
+        .0
+        .borrow_mut()
+        .screens
+        .insert("wA:p1".into(), PERMISSION.into());
+    t.said("wA:p1", &[("u1", "Let me ask.")], Some(fruit()));
+    t.set("wA:p1", "working");
+    t.poll();
+    t.go_away();
+    t.set("wA:p1", "blocked");
+    t.unread.set(1);
+    t.poll();
+    assert!(t.new_msgs().is_empty(), "{:?}", t.new_msgs());
+    t.poll();
+    let asked = t.new_msgs().join("\n");
+    assert!(
+        asked.contains("Pick a fruit?") && !asked.contains("rm -r build"),
+        "{asked}"
+    );
+}

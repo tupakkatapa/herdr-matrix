@@ -10,6 +10,8 @@ pub const KEYS: [&str; 19] = [
 ];
 /// How many of `KEYS` are numbers: `1`-`9`
 pub const NUMBER_KEYS: usize = 9;
+/// Where the keys with a name start in `KEYS`: after the numbers, `y` and `n`
+const NAMED_KEYS: usize = NUMBER_KEYS + 2;
 
 pub const KEY_HINT: &str = "1-9, y, n, enter, esc, tab, space, up, down, left or right";
 
@@ -63,7 +65,7 @@ pub fn help(setup: Setup) -> String {
 
 /// The help of an agent's own chat, after its name.
 #[must_use]
-pub fn contact(name: &str, setup: Setup) -> String {
+pub fn own_help(name: &str, setup: Setup) -> String {
     format!(
         "This chat is {name}'s own: what you write here goes to it alone, and \
          what it says comes back here as it works. Pictures, files and answers \
@@ -126,7 +128,7 @@ pub struct Command {
     pub name: &'static str,
     pub spoken: Option<&'static str>,
     pub main: Option<&'static str>,
-    pub contact: Option<&'static str>,
+    pub own: Option<&'static str>,
 }
 
 impl Command {
@@ -135,7 +137,7 @@ impl Command {
     pub fn help(&self, place: Place) -> Option<&'static str> {
         match place {
             Place::Main => self.main,
-            Place::Own => self.contact,
+            Place::Own => self.own,
         }
     }
 }
@@ -146,7 +148,7 @@ const fn both(cmd: Cmd, name: &'static str, spoken: &'static str, help: &'static
         name,
         spoken: Some(spoken),
         main: Some(help),
-        contact: Some(help),
+        own: Some(help),
     }
 }
 
@@ -156,35 +158,35 @@ pub const COMMANDS: [Command; 14] = [
         name: "agents",
         spoken: Some(""),
         main: Some("!agents - list the agents"),
-        contact: Some("!agents - list the agents"),
+        own: Some("!agents - list the agents"),
     },
     Command {
         cmd: Cmd::Attach,
         name: "attach",
         spoken: Some(r"\S*"),
         main: Some("!attach <name> - talk to that agent"),
-        contact: None,
+        own: None,
     },
     Command {
         cmd: Cmd::New,
         name: "new",
-        spoken: Some(r"\S*"),
+        spoken: None,
         main: Some("!new [folder] - start an agent there, or list folders"),
-        contact: None,
+        own: None,
     },
     Command {
         cmd: Cmd::Chat,
         name: "chat",
         spoken: None,
         main: Some("!chat <name> - give it its own chat"),
-        contact: None,
+        own: None,
     },
     Command {
         cmd: Cmd::Leave,
         name: "leave",
         spoken: None,
         main: Some("!leave <name> - close its own chat; it keeps running"),
-        contact: Some("!leave - close this chat; the agent keeps running"),
+        own: Some("!leave - close this chat; the agent keeps running"),
     },
     both(Cmd::Last, "last", "", "!last - what it said last"),
     both(
@@ -199,7 +201,7 @@ pub const COMMANDS: [Command; 14] = [
         name: "exit",
         spoken: None,
         main: Some("!exit - quit the agent and close its pane (asks first)"),
-        contact: Some("!exit - quit the agent and close its pane (asks first)"),
+        own: Some("!exit - quit the agent and close its pane (asks first)"),
     },
     both(
         Cmd::Away,
@@ -220,7 +222,7 @@ pub const COMMANDS: [Command; 14] = [
         main: Some(
             "!speak [on|off|voice] - speak each answer, none, or the answer to a voice message",
         ),
-        contact: Some(
+        own: Some(
             "!speak [on|off|voice] - speak each answer, none, or the answer to a voice message",
         ),
     },
@@ -231,7 +233,7 @@ pub const COMMANDS: [Command; 14] = [
         main: Some(
             "!transcript [on|off] - show the text of each voice message, or only of keys and commands",
         ),
-        contact: Some(
+        own: Some(
             "!transcript [on|off] - show the text of each voice message, or only of keys and commands",
         ),
     },
@@ -246,15 +248,6 @@ const ALIASES: [(&str, &str); 4] = [
     ("back", "here"),
 ];
 
-/// Names that are no longer commands, and what to use instead.
-const REMOVED: [(&str, &str); 5] = [
-    ("close", "!leave closes this chat, !exit ends the agent."),
-    ("kill", "!exit ends the agent, !leave closes this chat."),
-    ("auto", "!here turns away off."),
-    ("dm", "!chat gives an agent its own chat."),
-    ("spawn", "!chat gives an agent its own chat."),
-];
-
 /// A command by its name or alias.
 #[must_use]
 pub fn command(word: &str) -> Option<&'static Command> {
@@ -265,23 +258,30 @@ pub fn command(word: &str) -> Option<&'static Command> {
     COMMANDS.iter().find(|c| c.name == name)
 }
 
-/// What to use instead of `word`, a name that is no longer a command.
+/// What to use in `place` instead of `word`, a name that is not a command
+/// but reads like one.
 #[must_use]
-pub fn removed(word: &str) -> Option<&'static str> {
-    REMOVED
-        .iter()
-        .find(|(name, _)| *name == word)
-        .map(|(_, instead)| *instead)
+pub fn instead(word: &str, place: Place) -> Option<&'static str> {
+    Some(match (word, place) {
+        ("close" | "kill", Place::Main) => {
+            "!exit ends the agent, !leave <name> closes its own chat."
+        }
+        ("close" | "kill", Place::Own) => "!leave closes this chat, !exit ends the agent.",
+        ("auto", _) => "!here turns away off.",
+        ("dm" | "spawn", Place::Main) => "!chat gives an agent its own chat.",
+        ("dm" | "spawn", Place::Own) => "!chat in the main chat gives an agent its own chat.",
+        _ => return None,
+    })
 }
 
-/// The command that works in `place` and `word` is a slip of: the nearest
-/// within two edits, and at most half its letters.
+/// The command that works in `place`, is set up, and `word` is a slip of:
+/// the nearest within two edits, and at most half its letters.
 #[must_use]
-pub fn suggest(word: &str, place: Place) -> Option<&'static str> {
+pub fn suggest(word: &str, place: Place, setup: Setup) -> Option<&'static str> {
     let most = (word.chars().count() / 2).min(2);
     COMMANDS
         .iter()
-        .filter(|c| c.help(place).is_some())
+        .filter(|c| c.help(place).is_some() && c.cmd.set_up(setup))
         .map(|c| (edits(word, c.name), c.name))
         .filter(|(n, _)| *n <= most)
         .min_by_key(|(n, _)| *n)
@@ -401,7 +401,7 @@ pub fn typed_key(text: &str) -> Option<&'static str> {
 /// True for a key with a name, such as `esc`: not a number, `y` or `n`.
 #[must_use]
 pub fn named(key: &str) -> bool {
-    KEYS[11..].contains(&key)
+    KEYS[NAMED_KEYS..].contains(&key)
 }
 
 /// A transcript as the owner would have typed it: a short utterance that
@@ -469,23 +469,24 @@ mod tests {
             assert!(helps(place, all).contains("\n!speak [on|off|voice] - "));
             assert!(helps(place, all).contains("\n!transcript [on|off] - "));
         }
-        for text in [help(none), contact("a", none)] {
+        for text in [help(none), own_help("a", none)] {
             assert!(!text.contains("voice"), "{text}");
         }
         let voice = " A voice message counts as written. I show its text when it \
                      became a key or a command, or always after !transcript on. \
                      Call this chat to talk to the agent by voice.";
         assert!(help(all).contains(&format!("goes to it too.{voice}\n\n")));
-        assert!(contact("a", all).contains(&format!("main chat.{voice} !leave")));
+        assert!(own_help("a", all).contains(&format!("main chat.{voice} !leave")));
     }
 
     #[test]
-    fn spoken_new_and_attach_take_one_word() {
+    fn spoken_attach_takes_one_word_and_new_is_not_spoken() {
         assert_eq!(spoken("New tests, please."), "New tests, please.");
         assert_eq!(spoken("Attach the parser one."), "Attach the parser one.");
-        assert_eq!(spoken("New beta."), "!new beta");
+        assert_eq!(spoken("New beta."), "New beta.");
         assert_eq!(spoken("Attach repo."), "!attach repo");
-        assert_eq!(spoken("New."), "!new");
+        assert_eq!(spoken("New."), "New.");
+        assert_eq!(spoken("Attach."), "!attach");
         assert_eq!(spoken("Auto."), "Auto.");
         assert_eq!(spoken("Back."), "!back");
         assert_eq!(spoken("Away off."), "!away off");
@@ -583,12 +584,19 @@ mod tests {
 
     #[test]
     fn slip_of_a_command_is_named() {
-        assert_eq!(suggest("atach", Place::Main), Some("attach"));
-        assert_eq!(suggest("stpo", Place::Main), Some("stop"));
-        assert_eq!(suggest("bakc", Place::Main), None);
-        assert_eq!(suggest("x", Place::Main), None);
-        assert_eq!(suggest("banana", Place::Main), None);
-        assert_eq!(suggest("atach", Place::Own), None);
+        let none = Setup::default();
+        assert_eq!(suggest("atach", Place::Main, none), Some("attach"));
+        assert_eq!(suggest("stpo", Place::Main, none), Some("stop"));
+        assert_eq!(suggest("bakc", Place::Main, none), None);
+        assert_eq!(suggest("x", Place::Main, none), None);
+        assert_eq!(suggest("banana", Place::Main, none), None);
+        assert_eq!(suggest("atach", Place::Own, none), None);
+        assert_eq!(suggest("speek", Place::Main, none), None);
+        let speak = Setup {
+            speak: true,
+            ..none
+        };
+        assert_eq!(suggest("speek", Place::Main, speak), Some("speak"));
         assert_eq!(edits("kitten", "sitting"), 3);
     }
 }

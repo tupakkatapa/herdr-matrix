@@ -7,7 +7,6 @@ use std::time::Duration;
 
 use indexmap::IndexMap;
 use regex::Regex;
-use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::json::{key, key_str};
@@ -76,60 +75,6 @@ pub struct Agent {
     pub kind: Kind,
     pub cwd: Option<String>,
     pub session: Option<Session>,
-}
-
-/// An option of a question.
-#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
-#[serde(default)]
-pub struct Opt {
-    pub label: String,
-    pub description: Option<String>,
-}
-
-/// A question of Claude's `AskUserQuestion`, or of OpenCode's question tool, which
-/// names `multiSelect` `multiple`.
-#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct Question {
-    pub question: String,
-    #[serde(alias = "multiple")]
-    pub multi_select: bool,
-    pub options: Vec<Opt>,
-}
-
-/// The questions an agent waits on, and their JSON as the transcript holds
-/// it, which the choice's fingerprint is taken of.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Questions {
-    pub raw: Value,
-    pub list: Vec<Question>,
-}
-
-impl From<Value> for Questions {
-    fn from(raw: Value) -> Self {
-        let one = |v: &Value| serde_json::from_value(v.clone()).unwrap_or_default();
-        let list = match &raw {
-            Value::Array(items) => items.iter().map(one).collect(),
-            other => vec![one(other)],
-        };
-        Self { raw, list }
-    }
-}
-
-/// What an agent did since the last prompt: its messages as (id, text),
-/// and the questions it waits on, if any.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Turn {
-    /// The id of the last prompt's entry; none when the transcript has none
-    pub prompt: Option<String>,
-    pub messages: Vec<(Option<String>, String)>,
-    /// The messages of the turn before the last prompt: a prompt that
-    /// waited for that turn starts at once, before the bot reads its end
-    pub earlier: Vec<(Option<String>, String)>,
-    pub question: Option<Questions>,
-    /// A call of a tool other than a question waits for its result, as on a
-    /// permission prompt
-    pub tool_waits: bool,
 }
 
 /// The herdr CLI: its exit code and standard output.

@@ -967,6 +967,20 @@ fn unreadable_kinds_are_said() {
 }
 
 #[test]
+fn unreadable_hint_offers_voice_only_when_it_is_heard() {
+    let mut t = T::new();
+    t.bot.deps_mut().transcribe = None;
+    t.event_in(
+        None,
+        json!({"type": "m.sticker", "content": {"body": "cat", "url": "mxc://x/s"}}),
+    );
+    assert_eq!(
+        t.last_msg(),
+        "I cannot read a sticker. Send text or a file."
+    );
+}
+
+#[test]
 fn unreadable_event_is_logged_by_its_kind() {
     let mut t = T::new();
     t.set("wA:p1", "idle");

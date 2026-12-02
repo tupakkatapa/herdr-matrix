@@ -79,11 +79,15 @@ let
   echo = pkgs.writeShellScriptBin "herdr-matrix" ''printf '%s\n' "$@"'';
   service = config: config.systemd.user.services.herdr-matrix;
   agentsFile = config: lib.findFirst (lib.hasPrefix "\"HERDR_MATRIX_AGENTS=") null (service config).Service.Environment;
-  pass = name: assertion: assert assertion; pkgs.runCommand name { } "touch $out";
+  # True when each named clause holds, else a failure that names those that do not
+  holds = clauses:
+    let failed = lib.attrNames (lib.filterAttrs (_: clause: !clause) clauses); in
+    failed == [ ] || throw "these clauses do not hold: ${lib.concatStringsSep ", " failed}";
+  pass = name: clauses: assert holds clauses; pkgs.runCommand name { } "touch $out";
   fails = message: config: lib.elem { assertion = false; inherit message; } config.assertions;
   ok = config: lib.all (a: a.assertion) config.assertions;
   args = {
-    inherit self self' inputs pkgs lib herdr home evalWith matrix gate os echo service agentsFile pass fails ok;
+    inherit self self' inputs pkgs lib herdr home evalWith matrix gate os echo service agentsFile holds pass fails ok;
   };
 in
 lib.mergeAttrsList (map (file: import file args) [

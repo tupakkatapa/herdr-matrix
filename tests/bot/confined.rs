@@ -439,8 +439,11 @@ fn new_starts_other_folders_unconfined() {
     }
 }
 
+/// The pane without a session is the confined agent; a pane that reports
+/// a session there may be the confined agent too, which names any session
+/// of the host.
 #[test]
-fn second_pane_in_the_folder_has_its_own_turn() {
+fn pane_in_the_folder_of_a_confined_agent_is_never_read_from_the_host() {
     let mut t = T::new();
     let nora = confine(&mut t);
     transcript(&nora.state.join("projects/-w-a/s.jsonl"), "confined says");
@@ -456,10 +459,10 @@ fn second_pane_in_the_folder_has_its_own_turn() {
         .borrow_mut()
         .kinds
         .insert("wA:p1".into(), "claude".into());
-    t.said("wA:p2", &[("u1", "desk pane says")], None);
+    t.said("wA:p2", &[("u1", "host session says")], None);
     t.tell("!attach wA:p2");
     t.tell("!last");
-    assert_eq!(t.last_msg(), "desk pane says");
+    assert_eq!(t.last_msg(), "Nothing said yet.");
     t.tell("!attach wA:p1");
     t.tell("!last");
     assert_eq!(t.last_msg(), "confined says");

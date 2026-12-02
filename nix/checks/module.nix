@@ -1,4 +1,4 @@
-{ self, self', pkgs, lib, home, evalWith, matrix, gate, os, echo, service, agentsFile, pass, fails, ok, ... }:
+{ self, self', pkgs, lib, home, evalWith, matrix, gate, os, echo, service, agentsFile, holds, pass, fails, ok, ... }:
 let
   eval = evalWith { };
   bare = eval { programs.herdr = { enable = true; inherit matrix; }; };
@@ -16,8 +16,9 @@ let
       };
     };
   };
-  server = pkgs.writeShellScriptBin "audiocpp_server" "";
-  speaks = eval {
+  # Prints its arguments, one per line
+  server = pkgs.writeShellScriptBin "audiocpp_server" ''printf '%s\n' "$@"'';
+  speaking = config: eval (config // {
     programs.herdr = {
       enable = true;
       matrix = matrix // {
@@ -31,7 +32,8 @@ let
         };
       };
     };
-  };
+  });
+  speaks = speaking { };
   agents = eval {
     programs.herdr = {
       enable = true;
@@ -78,43 +80,54 @@ in
       };
       own = withSettings { ownChat = { avatar = "/o.png"; prefix = false; }; };
     in
-    pass "herdr-matrix-module-config" (
-      lib.elem "\"HERDR_MATRIX_HOMESERVER=https://m.example.org/a%%b\\\"c\""
-        (service bare).Service.Environment
-      && lib.elem "\"HERDR_MATRIX_OWN_CHAT_PREFIX=true\"" (service bare).Service.Environment
-      && lib.elem "\"HERDR_MATRIX_WORKSPACE=/home/u/Workspace\"" (service bare).Service.Environment
-      && (service bare).Service.EnvironmentFile == "/run/env"
-      && !((service bare).Service ? LoadCredential)
-      && (service tokened).Service.LoadCredential == "token:/run/tok%%en"
-      && !((service tokened).Service ? EnvironmentFile)
-      && lib.elem "\"HERDR_MATRIX_WORKSPACE=/w/%%x\"" (service tokened).Service.Environment
-      && lib.elem "\"HERDR_MATRIX_OWN_CHAT_AVATAR=/o.png\"" (service own).Service.Environment
-      && lib.elem "\"HERDR_MATRIX_OWN_CHAT_PREFIX=false\"" (service own).Service.Environment
-      && own.warnings == [ ]
-      && (service bare).Unit.Wants == [ ]
-      && !(bare.systemd.user.services ? herdr-matrix-models)
-      && !(lib.hasInfix "whisper" (path bare))
-      && lib.hasInfix "sqlite" (path bare)
-      && (service hears).Unit.Wants == [ "herdr-matrix-models.service" ]
-      && lib.hasInfix "whisper-cpp" (path hears)
-      && lib.hasInfix "ffmpeg" (path hears)
-      && lib.elem "\"HERDR_MATRIX_WHISPER_VOCABULARY=/run/words\"" (service hears).Service.Environment
-      && lib.elem "\"HERDR_MATRIX_WHISPER_GPU=0\"" (service hears).Service.Environment
-      && !(lib.any (lib.hasPrefix "\"HERDR_MATRIX_WHISPER_VOCABULARY=") (service bare).Service.Environment)
-      && agents.home.packages == [ echo ]
-      && !(lib.any (lib.hasInfix "SPEAK") ((service bare).Service.Environment ++ (service hears).Service.Environment))
-      && !(bare.systemd.user.services ? herdr-matrix-speak)
-      && !(hears.systemd.user.services ? herdr-matrix-speak)
-    );
+    pass "herdr-matrix-module-config" {
+      homeserver-escaped = lib.elem "\"HERDR_MATRIX_HOMESERVER=https://m.example.org/a%%b\\\"c\""
+        (service bare).Service.Environment;
+      prefix-default = lib.elem "\"HERDR_MATRIX_OWN_CHAT_PREFIX=true\"" (service bare).Service.Environment;
+      workspace-default = lib.elem "\"HERDR_MATRIX_WORKSPACE=/home/u/Workspace\"" (service bare).Service.Environment;
+      environment-file = (service bare).Service.EnvironmentFile == "/run/env";
+      environment-file-no-credential = !((service bare).Service ? LoadCredential);
+      token-credential = (service tokened).Service.LoadCredential == "token:/run/tok%%en";
+      token-no-environment-file = !((service tokened).Service ? EnvironmentFile);
+      workspace-escaped = lib.elem "\"HERDR_MATRIX_WORKSPACE=/w/%%x\"" (service tokened).Service.Environment;
+      own-avatar = lib.elem "\"HERDR_MATRIX_OWN_CHAT_AVATAR=/o.png\"" (service own).Service.Environment;
+      own-prefix = lib.elem "\"HERDR_MATRIX_OWN_CHAT_PREFIX=false\"" (service own).Service.Environment;
+      own-no-warnings = own.warnings == [ ];
+      bare-wants-nothing = (service bare).Unit.Wants == [ ];
+      bare-no-models = !(bare.systemd.user.services ? herdr-matrix-models);
+      bare-no-whisper = !(lib.hasInfix "whisper" (path bare));
+      bare-sqlite = lib.hasInfix "sqlite" (path bare);
+      hears-wants-models = (service hears).Unit.Wants == [ "herdr-matrix-models.service" ];
+      hears-whisper = lib.hasInfix "whisper-cpp" (path hears);
+      hears-ffmpeg = lib.hasInfix "ffmpeg" (path hears);
+      hears-vocabulary = lib.elem "\"HERDR_MATRIX_WHISPER_VOCABULARY=/run/words\"" (service hears).Service.Environment;
+      hears-gpu = lib.elem "\"HERDR_MATRIX_WHISPER_GPU=0\"" (service hears).Service.Environment;
+      models-retry = removeAttrs hears.systemd.user.services.herdr-matrix-models.Service [ "ExecStart" ] == {
+        Type = "oneshot";
+        Restart = "on-failure";
+        RestartSec = 30;
+        RestartSteps = 5;
+        RestartMaxDelaySec = "30min";
+      };
+      bare-no-vocabulary = !(lib.any (lib.hasPrefix "\"HERDR_MATRIX_WHISPER_VOCABULARY=") (service bare).Service.Environment);
+      command-on-path = agents.home.packages == [ echo ];
+      no-speak-socket = !(lib.any (lib.hasInfix "SPEAK") ((service bare).Service.Environment ++ (service hears).Service.Environment));
+      bare-no-speak = !(bare.systemd.user.services ? herdr-matrix-speak);
+      hears-no-speak = !(hears.systemd.user.services ? herdr-matrix-speak);
+    };
   # Speech: ffmpeg on the PATH, without whisper; the socket of the voice
   # server for the bot; the voice, then the model, downloaded; the server
-  # with its config, on Vulkan, else on the CPU
+  # once both are there, with its config, on Vulkan, on the socket
   module-speak =
     let
       empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-      voice = "/home/u/.config/herdr/models/${empty}-v.safetensors";
-      model = "/home/u/.config/herdr/models/0545ad0c500015477b4fbef004810d8d1ba6aca5ccc7cbcde1dc9c7ba9556b05-phonon-31m-en-q8_0.gguf";
+      voiceName = "${empty}-v.safetensors";
+      modelName = "0545ad0c500015477b4fbef004810d8d1ba6aca5ccc7cbcde1dc9c7ba9556b05-phonon-31m-en-q8_0.gguf";
+      voice = "/home/u/.config/herdr/models/${voiceName}";
+      model = "/home/u/.config/herdr/models/${modelName}";
       unit = speaks.systemd.user.services.herdr-matrix-speak;
+      # With the models in the build directory
+      local = (speaking { xdg.configHome = "c"; }).systemd.user.services.herdr-matrix-speak;
       default = (eval { programs.herdr = { enable = true; matrix = matrix // { speak.enable = true; }; }; }).programs.herdr.matrix.speak;
     in
     assert (service speaks).Unit.Wants == [ "herdr-matrix-models.service" ];
@@ -122,7 +135,9 @@ in
     assert !(lib.hasInfix "audiocpp" (path speaks));
     assert lib.elem "\"HERDR_MATRIX_SPEAK_SOCKET=%t/herdr-matrix/speak.sock\"" (service speaks).Service.Environment;
     assert unit.Unit.After == [ "herdr-matrix-models.service" ] && unit.Unit.Wants == unit.Unit.After;
-    assert unit.Service.Restart == "on-failure" && unit.Install.WantedBy == [ "default.target" ];
+    assert unit.Service.Restart == "always" && unit.Service.RestartSec == 10;
+    assert unit.Service.RestartSteps == 5 && unit.Service.RestartMaxDelaySec == "5min";
+    assert unit.Service.RestartPreventExitStatus == 3 && unit.Install.WantedBy == [ "default.target" ];
     assert unit.Service.Environment == [ "GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1" ];
     assert lib.getName default.package == "audio-cpp" && default.threads == 8;
     assert lib.hasSuffix "/4SZHfMpw-p46Ywgs.safetensors" default.voice.url;
@@ -131,25 +146,75 @@ in
       v=$(grep -nxF ${lib.escapeShellArg "${voice} https://e.org/v.safetensors ${empty}"} "$models" | cut -d: -f1)
       m=$(grep -nxF ${lib.escapeShellArg "${model} ${default.model.url} ${lib.head (lib.splitString "-" (baseNameOf model))}"} "$models" | cut -d: -f1)
       test "$v" -lt "$m"
-      script=${unit.Service.ExecStart}
-      bash -n "$script"
-      for want in \
-        'sock=$XDG_RUNTIME_DIR/herdr-matrix/speak.sock' \
-        ${lib.escapeShellArg "for file in ${voice} ${model}; do"} \
-        '--host "unix:$sock" --no-ui --backend "$1"' \
-        'if ! serve vulkan; then'
-      do
-        grep -qF -- "$want" "$script" || { echo "missing: $want"; exit 1; }
-      done
-      grep -qxF '  serve cpu' "$script"
+      grep -qF -- "start --no-block herdr-matrix-speak.service" "$models"
       mkdir run
-      if XDG_RUNTIME_DIR=$PWD/run "$script" > said; then exit 1; fi
-      test "$(cat said)" = ${lib.escapeShellArg "${voice} is missing; it may still download"}
+      status=0
+      XDG_RUNTIME_DIR=$PWD/run ${unit.Service.ExecStart} > said || status=$?
+      test "$status" = 3
+      test "$(cat said)" = ${lib.escapeShellArg "${voice} is missing; herdr-matrix-models did not download it"}
       test -d run/herdr-matrix
+      mkdir -p c/herdr/models
+      touch c/herdr/models/${voiceName}
+      status=0
+      XDG_RUNTIME_DIR=$PWD/run ${local.Service.ExecStart} > said || status=$?
+      test "$status" = 3
+      test "$(cat said)" = ${lib.escapeShellArg "c/herdr/models/${modelName} is missing; herdr-matrix-models did not download it"}
+      touch c/herdr/models/${modelName}
+      XDG_RUNTIME_DIR=$PWD/run ${local.Service.ExecStart} > argv
+      test "$(sed 2d argv)" = "$(printf '%s\n' --config --host "unix:$PWD/run/herdr-matrix/speak.sock" --no-ui --backend vulkan)"
       jq -e '. == {"threads": 8, "lazy_load": false, "models": [{"id": "phonon", "family": "gradium_phonon",
-        "path": "${model}", "task": "tts", "mode": "offline",
-        "default_request_options": {"voice_embedding_file": "${voice}"}}]}' \
-        "$(grep -o -- '--config [^ ]*' "$script" | cut -d' ' -f2)"
+        "path": "c/herdr/models/${modelName}", "task": "tts", "mode": "offline",
+        "default_request_options": {"voice_embedding_file": "c/herdr/models/${voiceName}"}}]}' \
+        "$(sed -n 2p argv)"
+      touch $out
+    '';
+  # The CPU speaks only when Vulkan fails before its socket is up; a later
+  # end of the server ends the script, and systemd starts it on Vulkan again
+  module-speak-fallback =
+    let
+      empty = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+      server = pkgs.writeShellScriptBin "audiocpp_server" ''
+        echo "$7" >> backends
+        if [ "$7" = vulkan ]; then
+          case $VULKAN in
+            early) exit 1 ;;
+            late) touch "''${4#unix:}"; exit 134 ;;
+          esac
+        fi
+      '';
+      unit = (eval {
+        xdg.configHome = "c";
+        programs.herdr = {
+          enable = true;
+          matrix = matrix // {
+            speak = {
+              enable = true;
+              package = server;
+              voice = { url = "https://e.org/v.safetensors"; hash = empty; };
+              model = { url = "https://e.org/m.gguf"; hash = empty; };
+            };
+          };
+        };
+      }).systemd.user.services.herdr-matrix-speak;
+    in
+    pkgs.runCommand "herdr-matrix-module-speak-fallback" { } ''
+      mkdir -p run c/herdr/models
+      touch c/herdr/models/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855-{v.safetensors,m.gguf}
+      speak() {
+        rm -f backends
+        status=0
+        VULKAN=$1 XDG_RUNTIME_DIR=$PWD/run ${unit.Service.ExecStart} > said || status=$?
+      }
+      speak early
+      test "$status" = 0
+      test "$(echo $(cat backends))" = "vulkan cpu"
+      grep -qxF "the Vulkan backend failed; the CPU speaks" said
+      speak late
+      test "$status" = 134
+      test "$(cat backends)" = vulkan
+      speak ok
+      test "$status" = 0
+      test "$(cat backends)" = vulkan
       touch $out
     '';
   # VAD and unsure marks: by default, the unit is as without them; a
@@ -175,6 +240,7 @@ in
     pkgs.runCommand "herdr-matrix-module-transcribe" { } ''
       grep -qxF ${lib.escapeShellArg "${vad} https://e.org/silero.bin ${empty}"} ${vadded.systemd.user.services.herdr-matrix-models.Service.ExecStart}
       if grep -qF silero ${plain.systemd.user.services.herdr-matrix-models.Service.ExecStart}; then exit 1; fi
+      if grep -qF herdr-matrix-speak ${plain.systemd.user.services.herdr-matrix-models.Service.ExecStart}; then exit 1; fi
       touch $out
     '';
   # Calls: off, the unit is the same whatever else `call` sets; on, the
@@ -192,22 +258,22 @@ in
       off = eval { programs.herdr = { enable = true; matrix = matrix // { call = { package = helper; serviceUrl = url; }; }; }; };
       speakless = "programs.herdr.matrix.speak.enable = false: the bot cannot say the answers in a call; they come as text only. Set programs.herdr.matrix.speak.enable = true.";
     in
-    pass "herdr-matrix-module-call" (
-      service off == service bare
-      && off.warnings == [ ]
-      && lib.elem "\"HERDR_MATRIX_CALL_HELPER=${helper}/bin/herdr-matrix-call\"" (service on).Service.Environment
-      && lib.elem "\"HERDR_MATRIX_CALL_SERVICE=${url}\"" (service on).Service.Environment
-      && ok on
-      && on.warnings == [ speakless ]
-      && (withCall { inherit call; speak.enable = true; }).warnings == [ ]
-      && lib.elem "\"HERDR_MATRIX_CALL_HELPER=${lib.getExe self'.packages.herdr-matrix-call}\"" (service (withCall { call = { enable = true; serviceUrl = url; }; })).Service.Environment
-      && fails "programs.herdr.matrix.call.serviceUrl = null: the bot joins a call only through the authorization service of its media server. Set programs.herdr.matrix.call.serviceUrl, or set programs.herdr.matrix.call.enable = false."
-        (withCall { call = { enable = true; package = helper; }; })
-      && fails "programs.herdr.matrix.transcribe.model = null: the bot hears what you say in a call with whisper. Set programs.herdr.matrix.transcribe.model, or set programs.herdr.matrix.call.enable = false."
-        (eval { programs.herdr = { enable = true; matrix = matrix // { inherit call; }; }; })
-      && fails "programs.herdr.matrix.call.serviceUrl = ${builtins.toJSON plain}: the bot sends an OpenID token to it, so the URL must be https://, or http:// to localhost, 127.0.0.1 or [::1]. Use the https:// URL of the service."
-        (withCall { call = call // { serviceUrl = plain; }; })
-    );
+    pass "herdr-matrix-module-call" {
+      off-unit-unchanged = service off == service bare;
+      off-no-warnings = off.warnings == [ ];
+      on-helper = lib.elem "\"HERDR_MATRIX_CALL_HELPER=${helper}/bin/herdr-matrix-call\"" (service on).Service.Environment;
+      on-service = lib.elem "\"HERDR_MATRIX_CALL_SERVICE=${url}\"" (service on).Service.Environment;
+      on-ok = ok on;
+      speakless-warns = on.warnings == [ speakless ];
+      speaking-no-warnings = (withCall { inherit call; speak.enable = true; }).warnings == [ ];
+      default-helper = lib.elem "\"HERDR_MATRIX_CALL_HELPER=${lib.getExe self'.packages.herdr-matrix-call}\"" (service (withCall { call = { enable = true; serviceUrl = url; }; })).Service.Environment;
+      needs-service = fails "programs.herdr.matrix.call.serviceUrl = null: the bot joins a call only through the authorization service of its media server. Set programs.herdr.matrix.call.serviceUrl, or set programs.herdr.matrix.call.enable = false."
+        (withCall { call = { enable = true; package = helper; }; });
+      needs-whisper = fails "programs.herdr.matrix.transcribe.model = null: the bot hears what you say in a call with whisper. Set programs.herdr.matrix.transcribe.model, or set programs.herdr.matrix.call.enable = false."
+        (eval { programs.herdr = { enable = true; matrix = matrix // { inherit call; }; }; });
+      needs-safe-service = fails "programs.herdr.matrix.call.serviceUrl = ${builtins.toJSON plain}: the bot sends an OpenID token to it, so the URL must be https://, or http:// to localhost, 127.0.0.1 or [::1]. Use the https:// URL of the service."
+        (withCall { call = call // { serviceUrl = plain; }; });
+    };
   # Per-agent settings: none, no file and no prompt units; else the
   # file, and a service and timer per prompt that pass its text whole
   module-agents =
@@ -224,33 +290,36 @@ in
       file = lib.removeSuffix "\"" (lib.removePrefix "\"HERDR_MATRIX_AGENTS=" (agentsFile agents));
       wake = pkgs.writeText "wake" "prompt\n--cwd\n/w/a b\nit's 100% $HOME \"q\"\n";
     in
-    assert agentsFile bare == null
-      && agents.warnings == [ ]
-      && lib.attrNames bare.systemd.user.services == [ "herdr-matrix" ]
-      && bare.systemd.user.timers == { }
-      && lib.attrNames units == [ "herdr-matrix" ] ++ names
-      && lib.attrNames timers == names
-      && units.herdr-matrix-prompt-kate-wake.Unit == {
-      Description = "herdr-matrix prompt kate-wake";
-      After = [ "herdr.service" "herdr-matrix.service" ];
-    }
-      && units.herdr-matrix-prompt-kate-wake.Service.Type == "oneshot"
-      && timers.herdr-matrix-prompt-kate-wake == {
-      Unit.Description = "herdr-matrix prompt kate-wake";
-      Timer.OnCalendar = "hourly";
-      Install.WantedBy = [ "timers.target" ];
-    }
-      && timers.herdr-matrix-prompt-kate-mail.Timer.OnCalendar == "*:0/15";
+    assert holds
+      {
+        bare-no-file = agentsFile bare == null;
+        no-warnings = agents.warnings == [ ];
+        bare-units = lib.attrNames bare.systemd.user.services == [ "herdr-matrix" ];
+        bare-no-timers = bare.systemd.user.timers == { };
+        prompt-units = lib.attrNames units == [ "herdr-matrix" ] ++ names;
+        prompt-timers = lib.attrNames timers == names;
+        prompt-unit = units.herdr-matrix-prompt-kate-wake.Unit == {
+          Description = "herdr-matrix prompt kate-wake";
+          After = [ "herdr.service" "herdr-matrix.service" ];
+        };
+        prompt-oneshot = units.herdr-matrix-prompt-kate-wake.Service.Type == "oneshot";
+        prompt-timer = timers.herdr-matrix-prompt-kate-wake == {
+          Unit.Description = "herdr-matrix prompt kate-wake";
+          Timer.OnCalendar = "hourly";
+          Install.WantedBy = [ "timers.target" ];
+        };
+        prompt-calendar = timers.herdr-matrix-prompt-kate-mail.Timer.OnCalendar == "*:0/15";
+      };
     pkgs.runCommand "herdr-matrix-module-agents" { nativeBuildInputs = [ pkgs.jq ]; } ''
       ${units.herdr-matrix-prompt-kate-wake.Service.ExecStart} > wake
       diff wake ${wake}
       test "$(${units.herdr-matrix-prompt-kate-mail.Service.ExecStart})" = "$(printf '%s\n' prompt --cwd '/w/a b' mail)"
       jq -e '. == [
-        {"cwd": "/w/a b", "name": "Kate", "prefix": false, "avatar": "/k.png", "chat": true},
-        {"cwd": "/w/q", "name": null, "prefix": null, "avatar": null, "chat": true}
+        {"cwd": "/w/a b", "name": "Kate", "prefix": false, "avatar": "/k.png", "chat": true, "kind": "claude"},
+        {"cwd": "/w/q", "name": null, "prefix": null, "avatar": null, "chat": true, "kind": "claude"}
       ]' ${file}
       jq -e '. == [
-        {"cwd": "/w/s", "name": "Sam", "prefix": null, "avatar": null, "chat": false, "autostart": true}
+        {"cwd": "/w/s", "name": "Sam", "prefix": null, "avatar": null, "chat": false, "autostart": true, "kind": "claude"}
       ]' ${lib.removeSuffix "\"" (lib.removePrefix "\"HERDR_MATRIX_AGENTS=" (agentsFile started))}
       touch $out
     '';
@@ -273,32 +342,33 @@ in
       prompted = id: withAgents { ${id} = { cwd = "/w/a"; prompts.wake = { text = "wake"; onCalendar = "hourly"; }; }; };
       shared = withAgents { a.cwd = "/w/x"; b.cwd = "/w/x/"; c.cwd = "/w/x"; d.cwd = "/w/x/y"; };
     in
-    pass "herdr-matrix-module-assertion" (
-      fails "programs.herdr.enable = false: programs.herdr.matrix needs herdr. Set programs.herdr.enable = true."
-        (eval { programs.herdr.matrix = matrix; })
-      && fails "programs.herdr.matrix needs a module that defines programs.herdr.enable and programs.herdr.package." alone
-      && ok bare
-      && lib.all badHomeserver [ "http://m.example.org" "http://localhost.example.org" "http://127.0.0.1.example.org" "http://[::2]" "ftp://localhost" "m.example.org" "" ]
-      && lib.all (url: ok (homeserver url)) [ "https://m.example.org" "http://localhost" "http://localhost:8008/x" "http://127.0.0.1:8008" "http://127.1.2.3" "http://[::1]:8008" "http://[0:0:0:0:0:0:0:1]/" ]
-      && lib.all badOwner [ "alice" "@alice" "alice:example.org" "@:example.org" ]
-      && fails "programs.herdr.matrix.agents.nora.cwd = \"Workspace/nora\": the folder must be an absolute path, as herdr reports it. Use a path such as \"\${config.home.homeDirectory}/Workspace/nora\"."
-        (withAgents { nora.cwd = "Workspace/nora"; })
-      && shared.warnings == [ "programs.herdr.matrix.agents.a.cwd = \"/w/x\": the agents a, b and c work in the same folder, and the bot applies the settings of one agent per folder. Give each agent its own cwd." ]
-      && ok shared
-      && ok (withAgents { a.cwd = "/w/x"; b.cwd = "/w/x/y"; c.cwd = "/w/xy"; })
-      && (withAgents { a.cwd = "/w/x"; b.cwd = "/w/x/y"; c.cwd = "/w/xy"; }).warnings == [ ]
-      && fails "programs.herdr.matrix.tokenFile = null: the bot needs its as_token from tokenFile or environmentFile. Set programs.herdr.matrix.tokenFile."
-        (eval { programs.herdr = { enable = true; matrix = removeAttrs matrix [ "environmentFile" ]; }; })
-      && fails "programs.herdr.matrix.tokenFile = \"/run/tok\": programs.herdr.matrix.environmentFile is set too, and the bot takes its as_token from one file. Remove one of them."
-        (withSettings { tokenFile = "/run/tok"; })
-      && ok (eval { programs.herdr = { enable = true; matrix = removeAttrs matrix [ "environmentFile" ] // { tokenFile = "/run/tok"; }; }; })
-      && fails "programs.herdr.matrix.agents.\"a b\": the attribute name of an agent with prompts goes into systemd unit names, so it takes only letters, digits, `-`, `_`, `.`, `:`, `@` and `\\`. Rename it, such as \"a-b\"."
-        (prompted "a b")
-      && fails "programs.herdr.matrix.agents.a.prompts.\"x/y\": the name of a prompt goes into systemd unit names, so it takes only letters, digits, `-`, `_`, `.`, `:`, `@` and `\\`. Rename it, such as \"x-y\"."
-        (withAgents { a = { cwd = "/w/a"; prompts."x/y" = { text = "t"; onCalendar = "hourly"; }; }; })
-      && lib.all (id: ok (prompted id)) [ "a.b" "a_b-c" "a:b" "a@b" ]
-      && ok (withAgents { "a b".cwd = "/w/a"; })
-    );
+    pass "herdr-matrix-module-assertion" {
+      needs-herdr = fails "programs.herdr.enable = false: programs.herdr.matrix needs herdr. Set programs.herdr.enable = true."
+        (eval { programs.herdr.matrix = matrix; });
+      needs-herdr-module = fails "programs.herdr.matrix needs a module that defines programs.herdr.enable and programs.herdr.package." alone;
+      bare-ok = ok bare;
+      bad-homeservers = lib.all badHomeserver [ "http://m.example.org" "http://localhost.example.org" "http://127.0.0.1.example.org" "http://[::2]" "ftp://localhost" "m.example.org" "" ];
+      userinfo-homeservers = lib.all badHomeserver [ "http://localhost:@evil.example/" "http://localhost@evil.example" "http://127.0.0.1:x@evil.example" "http://[::1]@evil.example" "http://[::1]:@evil.example" "https://user:pw@m.example.org" ];
+      good-homeservers = lib.all (url: ok (homeserver url)) [ "https://m.example.org" "https://m.example.org/a?b@c" "http://localhost" "http://localhost:8008/x" "http://127.0.0.1:8008" "http://127.1.2.3" "http://[::1]:8008" "http://[0:0:0:0:0:0:0:1]/" ];
+      bad-owners = lib.all badOwner [ "alice" "@alice" "alice:example.org" "@:example.org" ];
+      relative-cwd = fails "programs.herdr.matrix.agents.nora.cwd = \"Workspace/nora\": the folder must be an absolute path, as herdr reports it. Use a path such as \"\${config.home.homeDirectory}/Workspace/nora\"."
+        (withAgents { nora.cwd = "Workspace/nora"; });
+      shared-cwd-warns = shared.warnings == [ "programs.herdr.matrix.agents.a.cwd = \"/w/x\": the agents a, b and c work in the same folder, and the bot applies the settings of one agent per folder. Give each agent its own cwd." ];
+      shared-cwd-ok = ok shared;
+      nested-cwd-ok = ok (withAgents { a.cwd = "/w/x"; b.cwd = "/w/x/y"; c.cwd = "/w/xy"; });
+      nested-cwd-no-warnings = (withAgents { a.cwd = "/w/x"; b.cwd = "/w/x/y"; c.cwd = "/w/xy"; }).warnings == [ ];
+      needs-token = fails "programs.herdr.matrix.tokenFile = null: the bot needs its as_token from tokenFile or environmentFile. Set programs.herdr.matrix.tokenFile."
+        (eval { programs.herdr = { enable = true; matrix = removeAttrs matrix [ "environmentFile" ]; }; });
+      one-token = fails "programs.herdr.matrix.tokenFile = \"/run/tok\": programs.herdr.matrix.environmentFile is set too, and the bot takes its as_token from one file. Remove one of them."
+        (withSettings { tokenFile = "/run/tok"; });
+      token-file-ok = ok (eval { programs.herdr = { enable = true; matrix = removeAttrs matrix [ "environmentFile" ] // { tokenFile = "/run/tok"; }; }; });
+      agent-unit-name = fails "programs.herdr.matrix.agents.\"a b\": the attribute name of an agent with prompts goes into systemd unit names, so it takes only letters, digits, `-`, `_`, `.`, `:`, `@` and `\\`. Rename it, such as \"a-b\"."
+        (prompted "a b");
+      prompt-unit-name = fails "programs.herdr.matrix.agents.a.prompts.\"x/y\": the name of a prompt goes into systemd unit names, so it takes only letters, digits, `-`, `_`, `.`, `:`, `@` and `\\`. Rename it, such as \"x-y\"."
+        (withAgents { a = { cwd = "/w/a"; prompts."x/y" = { text = "t"; onCalendar = "hourly"; }; }; });
+      good-unit-names = lib.all (id: ok (prompted id)) [ "a.b" "a_b-c" "a:b" "a@b" ];
+      promptless-any-name = ok (withAgents { "a b".cwd = "/w/a"; });
+    };
   # The guide is in the package, at the path of the read-only option
   module-guide = pkgs.runCommand "herdr-matrix-module-guide" { } ''
     test ${bare.programs.herdr.matrix.guide} = ${self'.packages.herdr-matrix}/share/herdr-matrix/guide.md
@@ -310,13 +380,13 @@ in
     let
       needsOs = fails "programs.herdr.matrix.gate.enable = true: the gate runs as a system service, which only the NixOS module makes; standalone Home Manager cannot run it. Import herdr-matrix.nixosModules.default in the NixOS configuration, and run Home Manager as its NixOS module.";
     in
-    pass "herdr-matrix-module-gate" (
-      needsOs (gated { })
-      && needsOs (gated { osConfig = null; })
-      && needsOs (gated { osConfig = { }; })
-      && ok (gated { osConfig = os; })
-      && (gated { osConfig = os; }).systemd.user == bare.systemd.user
-      && fails "programs.herdr.matrix.enable = false: programs.herdr.matrix.gate.enable needs the chat. Set programs.herdr.matrix.enable = true."
-        (evalWith { osConfig = os; } { programs.herdr.matrix.gate = gate; })
-    );
+    pass "herdr-matrix-module-gate" {
+      standalone = needsOs (gated { });
+      os-null = needsOs (gated { osConfig = null; });
+      os-without-module = needsOs (gated { osConfig = { }; });
+      os-ok = ok (gated { osConfig = os; });
+      user-units-unchanged = (gated { osConfig = os; }).systemd.user == bare.systemd.user;
+      needs-chat = fails "programs.herdr.matrix.enable = false: programs.herdr.matrix.gate.enable needs the chat. Set programs.herdr.matrix.enable = true."
+        (evalWith { osConfig = os; } { programs.herdr.matrix.gate = gate; });
+    };
 }

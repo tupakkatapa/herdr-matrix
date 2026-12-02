@@ -127,8 +127,8 @@
       == "${pkgs.systemd}/lib/systemd/systemd-socket-proxyd --exit-idle-time=5min [::1]:80";
     pkgs.runCommand "herdr-matrix-module-sandbox" { nativeBuildInputs = [ pkgs.jq ]; } ''
       jq -e '. == [
-        {"cwd": "/w/n o", "name": null, "prefix": null, "avatar": null, "chat": true, "sandbox": ${builtins.toJSON places}},
-        {"cwd": "/w/q", "name": null, "prefix": null, "avatar": null, "chat": true}
+        {"cwd": "/w/n o", "name": null, "prefix": null, "avatar": null, "chat": true, "kind": "claude", "sandbox": ${builtins.toJSON places}},
+        {"cwd": "/w/q", "name": null, "prefix": null, "avatar": null, "chat": true, "kind": "claude"}
       ]' ${file full}
       jq -e '.[0].sandbox == ${builtins.toJSON (builtins.removeAttrs places [ "reactions" ])}' ${file mute}
       jq -e '.[0] == {"cwd": "/w/n o", "name": null, "prefix": null, "avatar": null, "chat": true, "kind": "pi",

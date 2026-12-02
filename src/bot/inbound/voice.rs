@@ -1,16 +1,15 @@
 //! Voice messages and what the owner says in a call, heard as text.
 
 use std::fmt::Write as _;
-use std::fs;
 
 use super::Delivery;
-use crate::Result;
 use crate::bot::{Bot, Here, To};
 use crate::commands::spoken;
 use crate::matrix::{Api as _, Inbound, Media, What};
 use crate::render::{cut, escape, transcript};
 use crate::state::Chat;
 use crate::voice::no_words;
+use crate::{Result, files};
 
 /// The lead of the text of a voice message or a call: a speaking head
 const TRANSCRIPT: &str = "\u{1F5E3}\u{FE0F}";
@@ -48,7 +47,8 @@ impl Bot {
 
     /// What the owner said, as typed. What was heard shows first as a quiet
     /// reply to the voice message `id`, when `shown` or when it became a key
-    /// or a command, with what it became.
+    /// or a command, with what it became. A command comes only from a
+    /// spoken one: the `!` and `/` that lead what was heard are dropped.
     fn echo(
         &mut self,
         heard: &str,
@@ -56,8 +56,10 @@ impl Bot {
         chat: Option<&Chat>,
         shown: bool,
     ) -> Result<String> {
-        let typed = spoken(heard);
-        if typed == heard && !shown {
+        let bare = heard.trim_start_matches(['!', '/']);
+        let typed = spoken(bare);
+        let became = typed != bare && typed != heard;
+        if !became && !shown {
             return Ok(typed);
         }
         let parts = cut(heard, transcript_size);
@@ -65,7 +67,7 @@ impl Bot {
         for (i, part) in parts.iter().enumerate() {
             let mut body = format!("{TRANSCRIPT} {part}");
             let mut html = format!("{TRANSCRIPT} {}", transcript(part));
-            if i == last && typed != heard {
+            if i == last && became {
                 let _ = write!(body, " \u{2192} {typed}");
                 let _ = write!(html, " \u{2192} <code>{}</code>", escape(&typed));
             }
@@ -75,15 +77,15 @@ impl Bot {
     }
 
     /// What the owner said in the call in `chat`, the own chat of the agent
-    /// in pane `contact` or the main chat: handled as a voice message, in
+    /// in pane `own_pane` or the main chat: handled as a voice message, in
     /// the main timeline. A failure is said in the chat.
     pub(in crate::bot) fn said_in_call(
         &mut self,
         heard: &str,
         chat: Option<&Chat>,
-        contact: Option<&str>,
+        own_pane: Option<&str>,
     ) {
-        self.hand_over(|held| held.to.contact() == contact);
+        self.hand_over(|held| held.to.own_pane() == own_pane);
         self.here = Here::Main;
         let done = self.echo(heard, None, chat, true).and_then(|typed| {
             let ev = Inbound {
@@ -95,10 +97,10 @@ impl Bot {
                 kind: "call".into(),
                 what: What::Text(typed.clone()),
             };
-            self.route(&ev, contact, chat, &typed, None, Delivery::Call)
+            self.route(&ev, own_pane, chat, &typed, None, Delivery::Call)
         });
         if let Err(err) = done {
-            self.failed("deliver what you said", &err, chat);
+            self.failed("deliver what you said", &err, To::chat(chat));
         }
         self.here = Here::Turn;
     }
@@ -112,20 +114,19 @@ impl Bot {
             .transcribe
             .as_ref()
             .map_or_else(|| Ok(String::new()), |hear| hear(&path));
-        if let Err(err) = fs::remove_file(&path)
-            && err.kind() != std::io::ErrorKind::NotFound
-        {
+        if let Err(err) = files::remove(&path) {
             self.log(&format!("error: {}: {err}", path.display()));
         }
         heard
     }
 
-    /// Shows the bot, or an agent's contact, typing in its chat, or stops
-    /// it; a typing notice of a turn under way stays. A failure is logged.
+    /// Shows the bot, or the user of an agent's own chat, typing in its
+    /// chat, or stops it; a typing notice of a turn under way stays. A
+    /// failure is logged.
     fn show_typing(&mut self, chat: Option<&Chat>, on: bool) {
         let key = chat.and_then(|c| {
             self.state
-                .spawned
+                .own_chats
                 .iter()
                 .find(|(_, x)| x.room == c.room)
                 .map(|(pane, _)| pane.clone())

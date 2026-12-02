@@ -4,15 +4,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::choice::Shown;
-use super::contacts::Why;
+use super::own_chats::Why;
+use super::poll::{Expect, Reached};
 use super::{
     AgentSettings, Bot, FOLLOW_UP, Post, SCREEN_LINES, SCREEN_MAX, Starting, To, due, herdr_failed,
     not_running, same_dir,
 };
 use crate::Result;
-use crate::commands::{Cmd, Place, Setup, command, contact, help, helps, removed, suggest};
+use crate::commands::{Cmd, Place, Setup, command, help, helps, instead, own_help, suggest};
 use crate::files;
-use crate::herdr::{self, Agent, Status, Turn};
+use crate::herdr::{self, Agent, Status};
+use crate::kind::Turn;
 use crate::matrix::Inbound;
 use crate::render::render;
 use crate::state::{Away, Chat, Origin, Speaking};
@@ -28,19 +30,20 @@ impl Bot {
         rest: &str,
         agents: &[Agent],
         ev: &Inbound,
-        contact: Option<&str>,
+        own_pane: Option<&str>,
         mine: Option<&Agent>,
     ) -> Result<()> {
-        let chat = contact.and_then(|c| self.state.spawned.get(c)).cloned();
+        let chat = own_pane.and_then(|c| self.state.own_chats.get(c)).cloned();
         let chat = chat.as_ref();
-        let to = To::chat(chat);
-        let place = if contact.is_some() {
+        let to = To::chat(chat).quiet();
+        let place = if own_pane.is_some() {
             Place::Own
         } else {
             Place::Main
         };
         let Some(entry) = command(&word[1..]) else {
-            let said = match (removed(&word[1..]), suggest(&word[1..], place)) {
+            let near = suggest(&word[1..], place, self.setup());
+            let said = match (instead(&word[1..], place), near) {
                 (Some(use_instead), _) => format!("{word} is not a command: {use_instead}"),
                 (None, Some(near)) => format!("Unknown command {word}. Did you mean !{near}?"),
                 (None, None) => format!("Unknown command {word}. !help lists the commands."),
@@ -54,8 +57,8 @@ impl Bot {
             return Ok(());
         }
         let a = if entry.cmd.acts() {
-            if let Some(contact) = contact.filter(|_| mine.is_none()) {
-                let name = self.chat_agent_name(contact);
+            if let Some(own_pane) = own_pane.filter(|_| mine.is_none()) {
+                let name = self.chat_agent_name(own_pane);
                 self.say(&not_running(name.as_deref()), to)?;
                 return Ok(());
             }
@@ -82,11 +85,11 @@ impl Bot {
             Cmd::Attach => self.attach(rest, agents, replied)?,
             Cmd::New => self.new_agent(rest, agents)?,
             Cmd::Chat => self.open_chat(rest, agents, replied)?,
-            Cmd::Leave => self.leave(rest, agents, chat, contact, replied)?,
+            Cmd::Leave => self.leave(rest, agents, chat, own_pane, replied)?,
             Cmd::Last => self.last(agent(), to)?,
             Cmd::Screen => self.screen(agent(), rest, to)?,
             Cmd::Stop => self.stop(agent(), to)?,
-            Cmd::Exit => self.exit(agent(), rest, chat, contact)?,
+            Cmd::Exit => self.exit(agent(), rest, chat, own_pane)?,
             Cmd::Away => match rest.to_lowercase().as_str() {
                 "" | "on" => self.set_away(Away::On, to)?,
                 "off" => self.set_away(Away::Off, to)?,
@@ -95,7 +98,7 @@ impl Bot {
                     let said = format!(
                         "Away is {now}. !away turns it on, !here or !away off turns it off."
                     );
-                    self.say(&said, to.quiet())?;
+                    self.say(&said, to)?;
                 }
             },
             Cmd::Here => self.set_away(Away::Off, to)?,
@@ -117,7 +120,7 @@ impl Bot {
             }
             Away::Off => "Away is off: only answers to what you send from here come here.",
         };
-        self.say(said, to.quiet())?;
+        self.say(said, to)?;
         Ok(())
     }
 
@@ -179,7 +182,7 @@ impl Bot {
                     "Spoken answers are {now}. !speak on speaks the answer to each message, \
                      !speak voice only to a voice message, !speak off none."
                 );
-                self.say(&said, to.quiet())?;
+                self.say(&said, to)?;
                 return Ok(());
             }
         };
@@ -189,7 +192,7 @@ impl Bot {
         if speaking != Speaking::Off && !(self.deps.speak_ready)() {
             said.push_str("\nThe voice is not ready yet; it may still start or download.");
         }
-        self.say(&said, to.quiet())?;
+        self.say(&said, to)?;
         Ok(())
     }
 
@@ -215,13 +218,13 @@ impl Bot {
                     "Transcripts are {now}. !transcript on shows the text of each voice message, \
                      !transcript off only of one that became a key or a command."
                 );
-                self.say(&said, to.quiet())?;
+                self.say(&said, to)?;
                 return Ok(());
             }
         };
         self.state.transcript = transcript;
         self.save()?;
-        self.say(said, to.quiet())?;
+        self.say(said, to)?;
         Ok(())
     }
 
@@ -274,7 +277,7 @@ impl Bot {
         }
         self.done(&a.pane_id)?;
         match sent {
-            Ok(()) => self.say(&format!("Interrupted **{}**.", a.name), to.quiet())?,
+            Ok(()) => self.say(&format!("Interrupted **{}**.", a.name), to)?,
             Err(crate::Error::Herdr(out)) => self.say(&herdr_failed("stop", &a.name, &out), to)?,
             Err(err) => return Err(err),
         };
@@ -284,7 +287,7 @@ impl Bot {
     fn help(&mut self, place: Place, a: Option<&Agent>, to: To) -> Result<()> {
         let setup = self.setup();
         let text = match place {
-            Place::Own => contact(a.map_or("", |a| a.name.as_str()), setup),
+            Place::Own => own_help(a.map_or("", |a| a.name.as_str()), setup),
             Place::Main => help(setup),
         };
         let said = format!("{}\n\n{}\n\n{text}", helps(place, setup), self.modes());
@@ -332,10 +335,10 @@ impl Bot {
         a: &Agent,
         rest: &str,
         chat: Option<&Chat>,
-        contact: Option<&str>,
+        own_pane: Option<&str>,
     ) -> Result<()> {
         let pane = a.pane_id.as_str();
-        let to = To::chat(chat).pane(pane);
+        let to = To::chat(chat).pane(pane).quiet();
         let now = self.now();
         let confirmed = rest.to_lowercase() == "now"
             && self
@@ -345,7 +348,7 @@ impl Bot {
         if !confirmed {
             self.exit_asked = Some((pane.to_owned(), now));
             let said = format!("Send !exit now to quit **{}** and close its pane.", a.name);
-            self.say(&said, to.quiet())?;
+            self.say(&said, to)?;
             return Ok(());
         }
         match herdr::close_pane(self.deps.herdr.as_mut(), pane) {
@@ -362,9 +365,10 @@ impl Bot {
             self.nick();
         }
         self.save()?;
-        self.say(&format!("Closed **{}**.", a.name), To::chat(chat).quiet())?;
-        if let Some(contact) = contact {
-            self.end_chat(contact, Why::Asked)?;
+        let said = format!("Quit **{}** and closed its pane.", a.name);
+        self.say(&said, To::chat(chat).quiet())?;
+        if let Some(own_pane) = own_pane {
+            self.end_chat(own_pane, Why::Asked)?;
         }
         Ok(())
     }
@@ -394,25 +398,23 @@ impl Bot {
             listed.join("\n")
         };
         self.folders = shown.into_iter().take(FOLDERS_SHOWN).collect();
-        self.say(head, To::default().screen(&listed))?;
+        self.say(head, To::default().quiet().screen(&listed))?;
         Ok(())
     }
 
     fn new_agent(&mut self, query: &str, agents: &[Agent]) -> Result<()> {
         let query = Some(query).filter(|q| !q.is_empty());
         let mut dirs = files::folders(&self.deps.workspace, query);
-        // A number picks from the last list, unless a folder has it as its name
+        // A number picks from the last list, unless a folder has it as its
+        // name; a number not in the list matches names as other text does
         let number = query
             .filter(|q| q.bytes().all(|b| b.is_ascii_digit()))
             .filter(|q| !dirs.iter().any(|d| d.rsplit('/').next() == Some(q)));
-        if let Some(q) = number {
-            dirs = q
-                .parse::<usize>()
-                .ok()
-                .and_then(|n| self.folders.get(n.wrapping_sub(1)))
-                .cloned()
-                .into_iter()
-                .collect();
+        let listed = number
+            .and_then(|q| q.parse::<usize>().ok())
+            .and_then(|n| self.folders.get(n.wrapping_sub(1)));
+        if let Some(dir) = listed {
+            dirs = vec![dir.clone()];
         }
         let (head, shown) = match (query, dirs.len()) {
             (Some(_), 1) => (None, Vec::new()),
@@ -467,7 +469,7 @@ impl Bot {
                 let said = format!(
                     "**{path}** is inside the folder of the confined agent **{id}**; start it with !new {its}."
                 );
-                self.say(&said, To::default())?;
+                self.say(&said, To::default().quiet())?;
                 return Ok(());
             }
         };
@@ -477,17 +479,16 @@ impl Bot {
         self.attached_name = Some((pane.clone(), label.clone()));
         self.save()?;
         self.nick();
-        self.expect(
-            &pane,
-            &Turn::default(),
-            Origin {
-                started: true,
-                ..Origin::default()
-            },
-            false,
-            false,
-            false,
-        );
+        let origin = Origin {
+            started: true,
+            ..Origin::default()
+        };
+        let what = Expect {
+            reached: Reached::Other,
+            origin,
+            ..Expect::default()
+        };
+        self.expect(&pane, &Turn::default(), what);
         let home = std::env::var("HOME").unwrap_or_default();
         let said = format!(
             "Started {kind} as **{label}** in {}; this chat is attached to it.",
@@ -606,11 +607,11 @@ mod tests {
     #[test]
     fn home_is_shown_as_a_tilde() {
         assert_eq!(
-            tilde("/home/kari/Workspace/a", "/home/kari"),
+            tilde("/home/alice/Workspace/a", "/home/alice"),
             "~/Workspace/a"
         );
-        assert_eq!(tilde("/home/kari", "/home/kari"), "~");
-        assert_eq!(tilde("/home/karin/a", "/home/kari"), "/home/karin/a");
+        assert_eq!(tilde("/home/alice", "/home/alice"), "~");
+        assert_eq!(tilde("/home/alicex/a", "/home/alice"), "/home/alicex/a");
         assert_eq!(tilde("/w/a", ""), "/w/a");
     }
 }

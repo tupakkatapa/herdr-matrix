@@ -49,6 +49,20 @@ impl Error {
         value.get("errcode")?.as_str().map(str::to_owned)
     }
 
+    /// True for a failure that may pass: no answer, a 5xx answer, or a rate
+    /// limit that outlasted the transport's wait.
+    #[must_use]
+    pub fn transient(&self) -> bool {
+        matches!(
+            self,
+            Self::Transport(_)
+                | Self::Http {
+                    status: 429 | 500..,
+                    ..
+                }
+        )
+    }
+
     /// What the owner can do about it, where there is something.
     #[must_use]
     pub fn hint(&self) -> Option<&'static str> {

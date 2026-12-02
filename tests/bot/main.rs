@@ -4,7 +4,6 @@ mod calls;
 mod chat;
 mod choices;
 mod confined;
-mod contacts;
 mod fakes;
 mod features;
 mod files;
@@ -12,6 +11,7 @@ mod gaps;
 mod kinds;
 mod limits;
 mod local;
+mod own_chats;
 mod reactions;
 mod restarts;
 #[path = "../../src/testutil.rs"]

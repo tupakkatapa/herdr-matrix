@@ -4,7 +4,7 @@
 use std::fs;
 use std::io::Cursor;
 
-use super::contacts::Why;
+use super::own_chats::Why;
 use super::{Bot, RETRY_MAX, To};
 use crate::Result;
 use crate::commands::{Place, helps};
@@ -18,7 +18,7 @@ impl Bot {
     /// When Matrix or herdr fails.
     pub fn onboard(&mut self) -> Result<()> {
         if self.state.owner.as_deref() != Some(self.deps.owner.as_str()) {
-            let panes: Vec<String> = self.state.spawned.keys().cloned().collect();
+            let panes: Vec<String> = self.state.own_chats.keys().cloned().collect();
             for pane in panes {
                 self.end_chat(&pane, Why::Owner)?;
             }
@@ -64,7 +64,7 @@ impl Bot {
             helps(Place::Main, self.setup())
         );
         if self.attached(&agents).is_none() && !agents.is_empty() {
-            return self.ask_which(&text, &agents);
+            return self.ask_which(&text, &agents, To::default());
         }
         self.say(&text, To::default())?;
         Ok(())

@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use crate::herdr::Question;
+use crate::kind::Question;
 
 /// Bytes. A long text goes out in parts of about `CHUNK` bytes of body and
 /// HTML together, each at most `EVENT_MAX`; an event may hold 65536 in all

@@ -11,7 +11,7 @@ use crate::fakes::{
 };
 use herdr_matrix::Error;
 use herdr_matrix::bot::{DEVICE, LEAVE_DELAY, RESTART_EVERY, state_key};
-use herdr_matrix::call::{Calls, Helper};
+use herdr_matrix::helper::{Calls, Helper};
 use herdr_matrix::matrix::{CALL_EXPIRES, CALL_MEMBER, quote};
 use herdr_matrix::voice::Audio;
 use serde_json::{Value, json};
@@ -30,6 +30,8 @@ struct Rtc {
     stopped: usize,
     /// True for a helper that takes no input
     deaf: bool,
+    /// True for a helper that says at once that it played each file
+    plays: bool,
 }
 
 struct FakeHelper(Rc<RefCell<Rtc>>);
@@ -52,6 +54,10 @@ impl Helper for FakeHelper {
             ));
         }
         rtc.sent.push(line.clone());
+        if let Some(wav) = line.get("say").filter(|_| rtc.plays) {
+            rtc.lines
+                .push(json!({"event": "said", "path": wav}).to_string());
+        }
         Ok(())
     }
 
@@ -62,12 +68,12 @@ impl Helper for FakeHelper {
     }
 }
 
-/// Calls on, with the service `service` set.
-fn calls_on(t: &mut T, service: Option<&str>) -> Rc<RefCell<Rtc>> {
+/// Calls on, with the service `service`.
+fn calls_on(t: &mut T, service: &str) -> Rc<RefCell<Rtc>> {
     let rtc: Rc<RefCell<Rtc>> = Rc::default();
     let (posts, starts) = (rtc.clone(), rtc.clone());
     t.bot.deps_mut().calls = Some(Calls {
-        service: service.map(str::to_owned),
+        service: service.to_owned(),
         post: Box::new(move |url, body| {
             posts
                 .borrow_mut()
@@ -138,7 +144,7 @@ fn delayed(t: &T) -> Vec<String> {
 /// The owner calls in the main chat, and the bot joins.
 fn joined_main() -> (T, Rc<RefCell<Rtc>>) {
     let mut t = T::new();
-    let rtc = calls_on(&mut t, Some(SERVICE));
+    let rtc = calls_on(&mut t, SERVICE);
     t.event_in(None, member("PHONE", &element()));
     assert_eq!(rtc.borrow().started.len(), 1);
     assert_eq!(
@@ -162,7 +168,7 @@ fn call_is_left_alone_while_calls_are_off() {
 #[test]
 fn owner_call_in_the_main_chat_is_joined() {
     let mut t = T::new();
-    let rtc = calls_on(&mut t, Some(SERVICE));
+    let rtc = calls_on(&mut t, SERVICE);
     t.sync();
     let from = t.matrix.calls().len();
     t.event_in(None, member("PHONE", &element()));
@@ -219,7 +225,7 @@ fn owner_call_in_an_own_chat_is_joined_as_its_user() {
     let mut t = T::new();
     t.set("wA:p1", "idle");
     let chat = t.spawn("wA:p1", "repo-wA");
-    let rtc = calls_on(&mut t, Some(SERVICE));
+    let rtc = calls_on(&mut t, SERVICE);
     t.clear_log();
     t.event_in(Some(&chat), member("PHONE", &element()));
     let user = [("user_id", chat.user.as_str())];
@@ -243,32 +249,25 @@ fn owner_call_in_an_own_chat_is_joined_as_its_user() {
 
 #[test]
 fn call_of_another_service_is_refused_once() {
-    for (service, why) in [
-        (None, "no call service is set: set call.serviceUrl"),
-        (
-            Some("https://other.example.org/jwt"),
-            "its service https://rtc.example.org/livekit/jwt is not call.serviceUrl",
-        ),
-    ] {
-        let mut t = T::new();
-        let rtc = calls_on(&mut t, service);
-        t.sync();
-        let from = t.matrix.calls().len();
-        t.event_in(None, member("PHONE", &element()));
-        let mut renewed = element();
-        renewed["created_ts"] = json!(t.ts());
-        t.event_in(None, member("PHONE", &renewed));
-        assert_eq!(requests(&t, from).len(), 1, "{why}");
-        assert!(rtc.borrow().posts.is_empty() && rtc.borrow().started.is_empty());
-        assert_eq!(t.new_msgs(), [format!("Could not join the call: {why}")]);
-        assert_eq!(t.log_lines(), [format!("error: {why}")]);
-    }
+    let mut t = T::new();
+    let rtc = calls_on(&mut t, "https://other.example.org/jwt");
+    t.sync();
+    let from = t.matrix.calls().len();
+    t.event_in(None, member("PHONE", &element()));
+    let mut renewed = element();
+    renewed["created_ts"] = json!(t.ts());
+    t.event_in(None, member("PHONE", &renewed));
+    let why = "its service https://rtc.example.org/livekit/jwt is not call.serviceUrl";
+    assert_eq!(requests(&t, from).len(), 1);
+    assert!(rtc.borrow().posts.is_empty() && rtc.borrow().started.is_empty());
+    assert_eq!(t.new_msgs(), [format!("Could not join the call: {why}")]);
+    assert_eq!(t.log_lines(), [format!("error: {why}")]);
 }
 
 #[test]
 fn calls_of_others_and_of_the_bot_are_ignored() {
     let mut t = T::new();
-    let rtc = calls_on(&mut t, Some(SERVICE));
+    let rtc = calls_on(&mut t, SERVICE);
     t.sync();
     let from = t.matrix.calls().len();
     for sender in ["@x:evil", "@x:evil", BOT] {
@@ -347,8 +346,11 @@ fn helper_that_leaves_or_exits_ends_the_call() {
             "{:?}",
             t.log_lines()
         );
-        assert_eq!(t.new_msgs(), [format!("Left the call: {why}.")]);
-        assert_eq!(last_msgtype(&t), "m.notice");
+        assert_eq!(
+            t.new_msgs(),
+            ["I left the call: my audio connection ended. Hang up and call again."]
+        );
+        assert_eq!(last_msgtype(&t), "m.text");
     }
 }
 
@@ -370,7 +372,86 @@ fn anyone_in_the_call_beside_the_owner_ends_it() {
         t.log_lines()
             .contains(&format!("{} call left: {why}", t.room))
     );
-    assert_eq!(t.new_msgs(), [format!("Left the call: {why}.")]);
+    assert_eq!(
+        t.new_msgs(),
+        [
+            "I left the call: another participant joined (a second device of yours counts). \
+             Hang up and call again."
+        ]
+    );
+    let mut renewed = element();
+    renewed["created_ts"] = json!(t.ts());
+    t.event_in(None, member("PHONE", &renewed));
+    t.sync();
+    assert_eq!(rtc.borrow().started.len(), 1);
+    t.event_in(None, member("PHONE", &json!({})));
+    t.event_in(None, member("PHONE", &element()));
+    assert_eq!(rtc.borrow().started.len(), 2);
+}
+
+#[test]
+fn bot_says_why_it_leaves_in_the_call_before_it_quits() {
+    let (mut t, rtc) = joined_main();
+    let said = voice(&mut t);
+    rtc.borrow_mut().plays = true;
+    let line = json!({"event": "participants", "count": 2}).to_string();
+    rtc.borrow_mut().lines.push(line);
+    t.sync();
+    assert_eq!(
+        texts(&said.borrow()),
+        [
+            "I left the call. Another participant joined (a second device of yours counts). \
+          Hang up and call again."
+        ]
+    );
+    let wav = dir(&rtc).join("say-1.wav");
+    assert_eq!(rtc.borrow().sent, [json!({"say": wav})]);
+    assert_eq!(rtc.borrow().stopped, 1);
+}
+
+#[test]
+fn heard_in_a_batch_with_someone_else_is_not_acted_on() {
+    let (mut t, rtc) = in_call();
+    let wav = dir(&rtc).join("1.wav");
+    fs::write(&wav, b"RIFF").expect("write");
+    *t.transcript.borrow_mut() = "run the tests".into();
+    let lines = [
+        json!({"event": "heard", "path": wav, "ms": 1200}).to_string(),
+        json!({"event": "participants", "count": 2}).to_string(),
+    ];
+    rtc.borrow_mut().lines.extend(lines);
+    t.sync();
+    assert!(t.heard.borrow().is_empty() && t.prompts().is_empty());
+    assert_eq!(rtc.borrow().stopped, 1);
+}
+
+#[test]
+fn bot_alone_in_the_call_for_2_minutes_leaves_it() {
+    let (mut t, rtc) = joined_main();
+    let count = |rtc: &Rc<RefCell<Rtc>>, n: u32| {
+        let line = json!({"event": "participants", "count": n}).to_string();
+        rtc.borrow_mut().lines.push(line);
+    };
+    count(&rtc, 0);
+    t.sync();
+    t.advance(100.0);
+    count(&rtc, 1);
+    t.sync();
+    t.advance(100.0);
+    count(&rtc, 0);
+    t.sync();
+    t.advance(119.0);
+    t.sync();
+    assert_eq!(rtc.borrow().stopped, 0);
+    t.advance(1.0);
+    t.sync();
+    assert_eq!(rtc.borrow().stopped, 1);
+    let left = format!("{} call left: no one else is in the call", t.room);
+    assert!(t.log_lines().contains(&left), "{:?}", t.log_lines());
+    assert_eq!(
+        t.new_msgs(),
+        ["I left the call: you were not in it for 2 minutes. Call again to talk."]
+    );
 }
 
 #[test]
@@ -381,17 +462,17 @@ fn bot_that_leaves_for_the_owner_or_the_chat_says_nothing() {
     let mut chat = T::new();
     chat.set("wA:p1", "idle");
     let own = chat.spawn("wA:p1", "repo-wA");
-    calls_on(&mut chat, Some(SERVICE));
+    calls_on(&mut chat, SERVICE);
     chat.event_in(Some(&own), member("PHONE", &element()));
     chat.tell_in(&own, "!leave");
     assert!(t.new_msgs().is_empty());
     let sent = chat.matrix.sent();
-    assert!(!sent.iter().any(|m| m.starts_with("Left the call")));
+    assert!(!sent.iter().any(|m| m.starts_with("I left the call")));
 }
 
 /// Calls on, with a service that cannot be reached `failures` times.
 fn flaky_service(t: &mut T, failures: usize) -> Rc<RefCell<Rtc>> {
-    let rtc = calls_on(t, Some(SERVICE));
+    let rtc = calls_on(t, SERVICE);
     let left = Rc::new(RefCell::new(failures));
     let posts = Rc::clone(&rtc);
     t.bot.deps_mut().calls.as_mut().expect("calls").post = Box::new(move |url, body| {
@@ -422,8 +503,23 @@ fn join_that_fails_for_a_passing_reason_is_tried_again_later() {
     assert_eq!(rtc.borrow().started.len(), 1);
     assert_eq!(
         t.new_msgs(),
-        ["Joined the call: I hear you; answers come as text only."]
+        [
+            format!(
+                "Could not join the call yet: cannot reach {SERVICE}/sfu/get: timed out. \
+                 I try again while you are in the call."
+            ),
+            "Joined the call: I hear you; answers come as text only.".to_owned()
+        ]
     );
+    let notices = t.matrix.calls();
+    let first = notices.iter().find_map(|c| {
+        c.2.as_ref().filter(|b| {
+            b["body"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("Could not"))
+        })
+    });
+    assert_eq!(first.expect("the notice")["msgtype"], "m.text");
     let error = format!(
         "error: {} call: cannot reach {SERVICE}/sfu/get: timed out",
         t.room
@@ -514,7 +610,7 @@ fn helper_lines_after_the_call_ended_are_not_read() {
 fn homeserver_without_delayed_events_is_joined_all_the_same() {
     let mut t = T::new();
     t.matrix.0.borrow_mut().no_delays = true;
-    let rtc = calls_on(&mut t, Some(SERVICE));
+    let rtc = calls_on(&mut t, SERVICE);
     t.event_in(None, member("PHONE", &element()));
     assert_eq!(rtc.borrow().started.len(), 1);
     let path = path(&t.room, BOT);
@@ -659,7 +755,10 @@ fn lost_membership_that_cannot_be_put_back_ends_the_call() {
     assert_eq!(rtc.borrow().stopped, 1);
     let left = format!("{} call left: the membership was lost", t.room);
     assert!(t.log_lines().contains(&left), "{:?}", t.log_lines());
-    assert_eq!(t.new_msgs(), ["Left the call: the membership was lost."]);
+    assert_eq!(
+        t.new_msgs(),
+        ["I left the call: the homeserver ended my membership of it. Hang up and call again."]
+    );
 }
 
 #[test]
@@ -671,25 +770,35 @@ fn leave_is_put_off_while_the_homeserver_does_not_sync() {
     assert_eq!(restarts(&t.matrix), 1);
 }
 
+/// The memberships of the bot in `room` that the homeserver keeps: like
+/// Synapse, it keeps no state event whose content equals the one before.
+fn kept(t: &T, room: &str) -> Vec<Value> {
+    let path = path(room, BOT);
+    let mut kept: Vec<Value> = Vec::new();
+    for (method, at, body, query) in t.matrix.calls() {
+        if let Some(body) = body.filter(|_| method == "PUT" && at == path && query.is_empty())
+            && kept.last() != Some(&body)
+        {
+            kept.push(body);
+        }
+    }
+    kept
+}
+
 #[test]
 fn membership_is_renewed_before_it_expires() {
     let (mut t, _) = joined_main();
-    let path = path(&t.room, BOT);
-    let puts = |t: &T| t.matrix.has("PUT", &path, Some(bots(BOT)), &[]);
-    let count = |t: &T| {
-        t.matrix
-            .calls()
-            .iter()
-            .filter(|c| c.1 == path && c.2 == Some(bots(BOT)))
-            .count()
-    };
-    assert!(puts(&t));
-    t.advance(CALL_EXPIRES.as_secs_f64() * 0.85);
+    let (room, joined) = (t.room.clone(), t.ts());
+    assert_eq!(kept(&t, &room), [bots(BOT)]);
+    t.advance(12_000.0);
     t.sync();
-    assert_eq!(count(&t), 1);
-    t.advance(CALL_EXPIRES.as_secs_f64() * 0.06);
+    assert_eq!(kept(&t, &room).len(), 1);
+    t.advance(1_000.0);
     t.sync();
-    assert_eq!(count(&t), 2);
+    let mut renewed = bots(BOT);
+    renewed["created_ts"] = json!(joined);
+    renewed["expires"] = json!(13_000_000 + CALL_EXPIRES.as_millis());
+    assert_eq!(kept(&t, &room), [bots(BOT), renewed]);
 }
 
 /// A state event of `sender` in a call, now.
@@ -703,7 +812,7 @@ fn stated(t: &T, sender: &str, key: &str, content: &Value) -> Value {
 fn restart(t: &mut T, room: &str, state: Vec<Value>) -> Rc<RefCell<Rtc>> {
     t.matrix.0.borrow_mut().state.insert(room.to_owned(), state);
     t.bot = t.make();
-    calls_on(t, Some(SERVICE))
+    calls_on(t, SERVICE)
 }
 
 /// The requests for the state of `room` from `from` on, with their query.
@@ -782,6 +891,30 @@ fn restart_clears_the_bots_membership_of_a_call_that_ended() {
             "{room} call: the bot's membership of an earlier run ended"
         )]
     );
+}
+
+/// The delayed leave of an earlier run ends the membership that the bot
+/// put after a fast restart.
+#[test]
+fn own_membership_that_ends_while_in_the_call_is_put_back() {
+    let (mut t, rtc) = joined_main();
+    let (room, key) = (t.room.clone(), state_key(BOT, DEVICE));
+    let from = t.matrix.calls().len();
+    t.clear_log();
+    let ended = stated(&t, BOT, &key, &json!({}));
+    t.event_in(None, ended);
+    let path = path(&room, BOT);
+    assert_eq!(requests(&t, from), [("PUT".to_owned(), path.clone())]);
+    assert!(t.matrix.has("PUT", &path, Some(bots(BOT)), &[]));
+    assert_eq!(rtc.borrow().stopped, 0);
+    assert_eq!(
+        t.log_lines(),
+        [format!("{room} call: the membership was lost; put back")]
+    );
+    let from = t.matrix.calls().len();
+    let put = stated(&t, BOT, &key, &bots(BOT));
+    t.event_in(None, put);
+    assert_eq!(requests(&t, from), []);
 }
 
 #[test]
@@ -907,7 +1040,7 @@ fn heard_owner_in_an_own_chat_prompts_its_agent() {
     t.set("wA:p1", "idle");
     t.set("wB:p1", "idle");
     let chat = t.spawn("wA:p1", "repo-wA");
-    let rtc = calls_on(&mut t, Some(SERVICE));
+    let rtc = calls_on(&mut t, SERVICE);
     t.event_in(Some(&chat), member("PHONE", &element()));
     heard(&mut t, &rtc, 1, "Agents.");
     let said = t.in_chat(&chat);
@@ -1050,11 +1183,9 @@ fn answer_to_the_call_is_posted_then_said_in_it() {
     assert_eq!(fs::read(&wav).expect("the wav"), b"wav");
     t.clear_log();
     let line = json!({"event": "said", "path": wav}).to_string();
-    rtc.borrow_mut().lines.extend([
-        line,
-        r#"{"event":"idle"}"#.into(),
-        r#"{"event":"barge_in"}"#.into(),
-    ]);
+    rtc.borrow_mut()
+        .lines
+        .extend([line, r#"{"event":"barge_in"}"#.into()]);
     t.sync();
     assert!(!wav.exists());
     assert_eq!(
@@ -1101,37 +1232,31 @@ fn answer_is_said_a_sentence_at_a_time() {
 }
 
 #[test]
-fn barge_in_after_the_first_sentence_drops_the_rest() {
-    let (mut t, rtc) = in_call();
-    let said = Rc::new(RefCell::new(0));
-    let (count, lines) = (Rc::clone(&said), Rc::clone(&rtc));
-    t.bot.deps_mut().speak = Some(Box::new(move |_, _| {
-        *count.borrow_mut() += 1;
-        // The owner speaks while the bot makes the first sentence, over
-        // something else, and while it makes the second, over the first
-        if *count.borrow() <= 2 {
-            let line = r#"{"event":"barge_in"}"#.to_owned();
-            lines.borrow_mut().lines.push(line);
-        }
-        Ok((b"wav".to_vec(), 1500))
-    }));
-    heard(&mut t, &rtc, 1, "run the tests");
-    answers(&mut t, &[(SENTENCES, SENTENCES)]);
-    assert_eq!(*said.borrow(), 2);
-    let wav = dir(&rtc).join("say-1.wav");
-    assert_eq!(
-        rtc.borrow().sent,
-        [json!({"cue": "working"}), json!({"say": wav})]
-    );
-    t.clear_log();
-    t.sync();
-    assert_eq!(
-        t.log_lines(),
-        [
-            format!("{} call barge-in", t.room),
-            format!("{} call barge-in", t.room)
-        ]
-    );
+fn barge_in_drops_the_sentences_not_yet_sent() {
+    // The owner speaks while the bot makes the first sentence, or the
+    // second
+    for at in [1, 2] {
+        let (mut t, rtc) = in_call();
+        let said = Rc::new(RefCell::new(0));
+        let (count, lines) = (Rc::clone(&said), Rc::clone(&rtc));
+        t.bot.deps_mut().speak = Some(Box::new(move |_, _| {
+            *count.borrow_mut() += 1;
+            if *count.borrow() == at {
+                let line = r#"{"event":"barge_in"}"#.to_owned();
+                lines.borrow_mut().lines.push(line);
+            }
+            Ok((b"wav".to_vec(), 1500))
+        }));
+        heard(&mut t, &rtc, 1, "run the tests");
+        answers(&mut t, &[(SENTENCES, SENTENCES)]);
+        assert_eq!(*said.borrow(), at, "{at}");
+        let mut sent = vec![json!({"cue": "working"})];
+        sent.extend((1..at).map(|n| json!({"say": dir(&rtc).join(format!("say-{n}.wav"))})));
+        assert_eq!(rtc.borrow().sent, sent, "{at}");
+        t.clear_log();
+        t.sync();
+        assert_eq!(t.log_lines(), [format!("{} call barge-in", t.room)]);
+    }
 }
 
 #[test]
@@ -1415,7 +1540,7 @@ fn heard_prompt_is_marked_spoken_even_while_speak_is_off() {
 #[test]
 fn help_tells_how_to_call() {
     let mut t = T::new();
-    calls_on(&mut t, Some(SERVICE));
+    calls_on(&mut t, SERVICE);
     t.tell("!help");
     assert!(
         t.last_msg()
@@ -1431,7 +1556,7 @@ fn join_says_what_works_in_the_call() {
     assert_eq!(last_msgtype(&t), "m.notice");
     let mut t = T::new();
     voice(&mut t);
-    calls_on(&mut t, Some(SERVICE));
+    calls_on(&mut t, SERVICE);
     t.event_in(None, member("PHONE", &element()));
     assert_eq!(
         t.last_msg(),

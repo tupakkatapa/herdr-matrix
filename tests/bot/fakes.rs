@@ -8,14 +8,15 @@ use std::time::Duration;
 
 use crate::testutil::TempDir;
 use herdr_matrix::bot::{Bot, Deps, MARK, To};
-use herdr_matrix::herdr::{Herdr, Turn};
+use herdr_matrix::herdr::Herdr;
+use herdr_matrix::kind::Turn;
 use herdr_matrix::matrix::{Matrix, Source, quote};
 use herdr_matrix::state::{Away, Store};
 use herdr_matrix::{Error, Result};
 use indexmap::IndexMap;
 use serde_json::{Value, json};
 
-pub const OWNER: &str = "@kari:example.org";
+pub const OWNER: &str = "@alice:example.org";
 pub const BOT: &str = "@herdr:example.org";
 
 pub fn fruit() -> Value {
@@ -53,6 +54,7 @@ pub fn c(words: &[&str]) -> Vec<String> {
 }
 
 pub type Hook = Box<dyn Fn(&[&str])>;
+pub type SendHook = Rc<dyn Fn(&Value)>;
 
 #[derive(Default)]
 pub struct HerdrState {
@@ -247,6 +249,8 @@ pub struct MatrixState {
     /// True for a homeserver without delayed events, which sends a delayed
     /// event at once
     pub no_delays: bool,
+    /// Runs with the content of each message the homeserver stores
+    pub on_send: Option<SendHook>,
 }
 
 impl MatrixState {
@@ -338,6 +342,9 @@ impl MatrixState {
         if path.contains("/send/") {
             let id = self.keep_sent(path, user, body);
             self.answered.insert(path.into(), json!({"event_id": id}));
+            if let Some(hook) = &self.on_send {
+                hook(body.unwrap_or(&Value::Null));
+            }
             if self.lose_reply > 0 {
                 self.lose_reply -= 1;
                 return Err(Error::Transport("reply lost".into()));
@@ -728,6 +735,8 @@ pub struct T {
     pub matrix: FakeMatrix,
     pub clock: Rc<Cell<f64>>,
     pub answers: Rc<RefCell<HashMap<String, Turn>>>,
+    /// Reads of the agents' records left that read nothing
+    pub unread: Rc<Cell<u32>>,
     pub heard: Rc<RefCell<Vec<Vec<u8>>>>,
     pub transcript: Rc<RefCell<String>>,
     pub lines: Rc<RefCell<Vec<String>>>,
@@ -753,6 +762,7 @@ impl T {
             matrix,
             clock: Rc::new(Cell::new(1000.0)),
             answers: Rc::default(),
+            unread: Rc::default(),
             heard: Rc::default(),
             transcript: Rc::default(),
             lines: Rc::default(),
@@ -772,8 +782,12 @@ impl T {
     }
 
     pub fn make(&self) -> Bot {
-        let (herdr, clock, answers) =
-            (self.herdr.clone(), self.clock.clone(), self.answers.clone());
+        let (herdr, clock, answers, unread) = (
+            self.herdr.clone(),
+            self.clock.clone(),
+            self.answers.clone(),
+            self.unread.clone(),
+        );
         let (heard, transcript, lines) = (
             self.heard.clone(),
             self.transcript.clone(),
@@ -784,6 +798,8 @@ impl T {
         let state = store
             .load(&move |line| log.borrow_mut().push(line.to_owned()))
             .expect("a state");
+        let mut records =
+            herdr_matrix::kind::Records::new(Box::new(|_| None), self.dir.path().join("home"));
         Bot::new(
             Box::new(self.matrix.clone()),
             store,
@@ -792,7 +808,16 @@ impl T {
                 owner: OWNER.into(),
                 herdr: Box::new(herdr),
                 now: Box::new(move || clock.get()),
-                answer: Box::new(move |a| Ok(answers.borrow().get(&a.pane_id).cloned())),
+                answer: Box::new(move |ask| {
+                    if unread.get() > 0 {
+                        unread.set(unread.get() - 1);
+                        return Err(herdr_matrix::kind::Unread);
+                    }
+                    if ask.confined.is_some() {
+                        return records.read(ask);
+                    }
+                    Ok(answers.borrow().get(&ask.agent.pane_id).cloned())
+                }),
                 transcribe: Some(Box::new(move |path| {
                     heard.borrow_mut().push(std::fs::read(path)?);
                     Ok(transcript.borrow().clone())
@@ -804,8 +829,8 @@ impl T {
                 workspace: self.dir.path().join("ws"),
                 name: None,
                 avatar: None,
-                spawn_avatar: None,
-                spawn_prefix: true,
+                own_chat_avatar: None,
+                own_chat_prefix: true,
                 inbox: Some(self.inbox()),
                 uploads: Some(self.uploads()),
                 reactions: Some(self.reactions()),
@@ -928,14 +953,14 @@ impl T {
     }
 
     /// Away on, as `!away` turns it on.
-    pub fn go_afk(&mut self) {
+    pub fn go_away(&mut self) {
         self.bot.state_mut().away = Away::On;
     }
 
     pub fn working_then(&mut self, status: &str, pane: &str) {
         self.set(pane, "working");
         self.poll();
-        self.go_afk();
+        self.go_away();
         self.set(pane, status);
         self.poll();
     }
@@ -1053,11 +1078,11 @@ impl T {
         self.lines.borrow_mut().clear();
     }
 
-    // Agent contacts
+    // Own chats
 
     pub fn spawn(&mut self, pane: &str, name: &str) -> herdr_matrix::state::Chat {
         self.tell(&format!("!chat {name}"));
-        self.bot.state().spawned[pane].clone()
+        self.bot.state().own_chats[pane].clone()
     }
 
     pub fn tell_in_full(
@@ -1100,7 +1125,7 @@ impl T {
     pub fn picture(&mut self, data: &[u8]) -> std::path::PathBuf {
         let pic = self.dir.path().join("contact.png");
         std::fs::write(&pic, data).expect("write");
-        self.bot.deps_mut().spawn_avatar = Some(pic.clone());
+        self.bot.deps_mut().own_chat_avatar = Some(pic.clone());
         pic
     }
 

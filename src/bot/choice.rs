@@ -5,11 +5,11 @@ use std::fmt::Write as _;
 
 use serde_json::{Value, json};
 
-use super::inbound::transient;
 use super::{Bot, CHOICE_LINES, Post, RETRY_MAX, SENT_MAX, To};
 use crate::Result;
 use crate::commands::{KEY_HINT, NUMBER_KEYS, keycap};
-use crate::herdr::{Agent, Choice, Questions, Status, Turn, choice, pointed_choice};
+use crate::herdr::{Agent, Choice, Status, choice, pointed_choice};
+use crate::kind::{Questions, Turn};
 use crate::matrix::{Api as _, As};
 use crate::render::render;
 use crate::state::{Asked, Chat, fingerprint};
@@ -140,7 +140,7 @@ impl Bot {
     fn ask_shown(&mut self, a: &Agent, shown: &Shown, how: Post) -> Result<()> {
         let owner = self.deps.owner.clone();
         let how = how.mention(&owner);
-        let mine = self.own_voice(a, how.agents, how.chat);
+        let mine = self.speaks_unnamed(a, how.agents, how.chat);
         let note = if mine { "" } else { "asks:" };
         let events = match shown {
             Shown::Question(q) => {
@@ -280,22 +280,23 @@ impl Bot {
         let mut failed = Ok(());
         while let Some(key) = numbers.todo.first().cloned() {
             let label = format!("react {event} {key}");
-            let txn = self.txn(&label);
             let by = numbers.user.as_deref().map_or(As::Bot, As::User);
-            match self.matrix.react(&numbers.room, by, &txn, event, &key) {
+            let room = &numbers.room;
+            match self.send_once(&label, |bot, txn| {
+                bot.matrix.react(room, by, txn, event, &key)
+            }) {
                 Ok(id) => numbers.put.push(id),
                 Err(err) => {
-                    if !numbers.failed || !transient(&err) {
+                    if !numbers.failed || !err.transient() {
                         self.log(&format!("error: {} react: {err}", numbers.pane));
                     }
-                    if transient(&err) {
+                    if err.transient() {
                         numbers.failed = true;
                         failed = Err(err);
                         break;
                     }
                 }
             }
-            self.txns.shift_remove(&label);
             numbers.todo.remove(0);
         }
         self.numbers.insert(event.to_owned(), numbers);

@@ -3,7 +3,6 @@
 
 use std::collections::HashSet;
 use std::fmt;
-use std::fs;
 use std::io::{Read as _, Seek as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -11,8 +10,9 @@ use std::time::Duration;
 use indexmap::IndexMap;
 use serde_json::json;
 
-use super::helpers::{plain_words, transient};
+use super::helpers::plain_words;
 use super::{Put, Unput};
+use crate::bot::poll::Expect;
 use crate::bot::{Bot, POLL_EVERY, RETRY_MAX, SENT_MAX, STALE, Sandbox, To, due, same_dir};
 use crate::commands::emoji;
 use crate::files;
@@ -45,6 +45,7 @@ impl Bot {
     /// When a queue directory cannot be read, or herdr cannot list the
     /// agents.
     pub fn local(&mut self) -> Result<()> {
+        self.begin();
         self.put_numbers_again();
         let now = self.now();
         let take_prompts = self.waiting_prompts.is_empty()
@@ -95,9 +96,7 @@ impl Bot {
                     Err(err) => self.log(&format!("error: {}: {err}", data.display())),
                 }
             }
-            if let Err(err) = fs::remove_file(data)
-                && err.kind() != std::io::ErrorKind::NotFound
-            {
+            if let Err(err) = files::remove(data) {
                 self.log(&format!("error: {}: {err}", data.display()));
             }
         }
@@ -175,7 +174,7 @@ impl Bot {
         let pane = upload.pane.as_str();
         let dropped = |why: &str| format!("upload for \"{pane}\" dropped: {why}");
         let failed = self.failed_uploads.shift_remove(data);
-        let chat = self.state.spawned.get(pane).cloned();
+        let chat = self.state.own_chats.get(pane).cloned();
         let said = |err: &dyn fmt::Display| format!("Could not send {}: {err}", upload.name);
         if self.now() - upload.at > STALE.as_secs_f64() {
             let minutes = STALE.as_secs_f64() / 60.0;
@@ -200,9 +199,7 @@ impl Bot {
             Err(err) => {
                 self.log(&format!("error: {pane} upload: {err}"));
                 let tries = failed.map_or(0, |(_, tries, _)| tries) + 1;
-                if matches!(err, Error::Transport(_) | Error::Http { status: 500.., .. })
-                    && tries < UPLOAD_TRIES
-                {
+                if err.transient() && tries < UPLOAD_TRIES {
                     let failed = (err.to_string(), tries, self.now());
                     self.failed_uploads.insert(data.to_owned(), failed);
                     return true;
@@ -246,9 +243,8 @@ impl Bot {
         let content = json!({"msgtype": kind.msgtype,
             "body": upload.caption.as_deref().unwrap_or(&upload.name),
             "filename": upload.name, "url": url, "info": info});
-        let sent = self.send(&content, To::chat(chat).pane(&upload.pane), &url);
-        self.txns.shift_remove(&url);
-        sent?;
+        let to = To::chat(chat).pane(&upload.pane);
+        self.send_once(&url, |bot, txn| bot.send(&content, to, txn))?;
         Ok(len)
     }
 
@@ -345,7 +341,7 @@ impl Bot {
     /// message. The error when the homeserver failed to take it; it is kept
     /// for the next try.
     fn local_reaction(&mut self, put: Put) -> Result<()> {
-        let chat = self.state.spawned.get(&put.pane).cloned();
+        let chat = self.state.own_chats.get(&put.pane).cloned();
         let room = self.state.delivered_rooms.get(&put.target).cloned();
         let by = match (&room, chat.as_ref()) {
             (Some(room), _) if self.state.control.as_ref() == Some(room) => Some(As::Bot),
@@ -363,10 +359,10 @@ impl Bot {
         let Err(err) = self.put_reaction(&put, &room, by) else {
             return Ok(());
         };
-        if !put.again || !transient(&err) {
+        if !put.again || !err.transient() {
             self.log(&format!("error: {} react: {err}", put.pane));
         }
-        if !transient(&err) {
+        if !err.transient() {
             return Ok(());
         }
         self.failed_reactions.push(Put { again: true, ..put });
@@ -384,19 +380,16 @@ impl Bot {
                 continue;
             }
             let by = unput.user.as_deref().map_or(As::Bot, As::User);
-            let txn = self.txn(&label);
-            match self.matrix.redact(&unput.room, by, &txn, &unput.event) {
-                Err(err) if transient(&err) => {
+            let redacted = self.send_once(&label, |bot, txn| {
+                bot.matrix.redact(&unput.room, by, txn, &unput.event)
+            });
+            match redacted {
+                Err(err) if err.transient() => {
                     self.failed_redactions.push(unput);
                     done = done.and(Err(err));
                 }
-                Err(err) => {
-                    self.txns.shift_remove(&label);
-                    self.log(&format!("error: {} react: {err}", unput.pane));
-                }
-                Ok(()) => {
-                    self.txns.shift_remove(&label);
-                }
+                Err(err) => self.log(&format!("error: {} react: {err}", unput.pane)),
+                Ok(()) => {}
             }
         }
         done
@@ -494,12 +487,12 @@ impl Bot {
                 return Ok(());
             };
             let label = format!("redact {}", old.event);
-            let txn = self.txn(&label);
-            let redacted = self.matrix.redact(room, by, &txn, &old.event);
-            if redacted.as_ref().is_err_and(transient) {
+            let redacted = self.send_once(&label, |bot, txn| {
+                bot.matrix.redact(room, by, txn, &old.event)
+            });
+            if redacted.as_ref().is_err_and(Error::transient) {
                 return redacted;
             }
-            self.txns.shift_remove(&label);
             self.state.reactions.shift_remove(&put.target);
             self.save()?;
             redacted?;
@@ -510,17 +503,9 @@ impl Bot {
             return Ok(());
         }
         let label = format!("react {} {key}", put.target);
-        let txn = self.txn(&label);
-        let event = match self.matrix.react(room, by, &txn, &put.target, key) {
-            Ok(event) => event,
-            Err(err) => {
-                if !transient(&err) {
-                    self.txns.shift_remove(&label);
-                }
-                return Err(err);
-            }
-        };
-        self.txns.shift_remove(&label);
+        let event = self.send_once(&label, |bot, txn| {
+            bot.matrix.react(room, by, txn, &put.target, key)
+        })?;
         let reacted = Reacted {
             key: key.clone(),
             event,
@@ -552,14 +537,12 @@ impl Bot {
         event: String,
     ) {
         let label = format!("redact {event}");
-        let txn = self.txn(&label);
-        let Err(err) = self.matrix.redact(room, by, &txn, &event) else {
-            self.txns.shift_remove(&label);
+        let redacted = self.send_once(&label, |bot, txn| bot.matrix.redact(room, by, txn, &event));
+        let Err(err) = redacted else {
             return;
         };
         self.log(&format!("error: {pane} react: {err}"));
-        if !transient(&err) {
-            self.txns.shift_remove(&label);
+        if !err.transient() {
             return;
         }
         let user = match by {
@@ -645,23 +628,18 @@ impl Bot {
         taken.push((pane.to_owned(), prompt.text.clone()));
         self.log(&format!("{pane} local {}", prompt.text.chars().count()));
         self.end_choice(pane);
-        let spawned = self.state.spawned.contains_key(pane);
-        let saved = self.expect(
-            pane,
-            &turn,
-            Origin {
-                slash: prompt.text.starts_with('/'),
-                spawned,
-                ..Origin::default()
-            },
-            true,
-            false,
-            false,
-        );
-        self.waiting(pane).local = true;
-        if saved && let Err(err) = self.save() {
-            self.log(&format!("error: prompts: {err}"));
-        }
+        let own = self.state.own_chats.contains_key(pane);
+        let origin = Origin {
+            slash: prompt.text.starts_with('/'),
+            own,
+            ..Origin::default()
+        };
+        let what = Expect {
+            origin,
+            local: true,
+            ..Expect::default()
+        };
+        self.expect(pane, &turn, what);
     }
 
     /// Puts a prompt from the machine back in the queue; one that cannot

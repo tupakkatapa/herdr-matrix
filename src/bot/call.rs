@@ -5,12 +5,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 use super::{Bot, To, due};
-use crate::call::Helper;
+use crate::helper::Helper;
 use crate::matrix::{Api as _, As, CALL_EXPIRES, CallMember, Sync, unrecognized};
 use crate::render::speech;
 use crate::state::{Chat, sha256_hex};
@@ -27,10 +27,53 @@ pub const RESTART_EVERY: Duration = Duration::from_secs(10);
 /// How long the bot's membership lasts before the bot puts it again, which
 /// renews it: about 90 % of its `expires`
 const RENEW_AFTER: Duration = Duration::from_secs(CALL_EXPIRES.as_secs() * 9 / 10);
-/// Why the bot leaves a call when it cannot put back its membership
-const LOST: &str = "the membership was lost";
 /// The longest wait before the bot tries again to join a call
 const JOIN_MAX: Duration = Duration::from_mins(1);
+/// How long the bot stays in a call where no one else is
+const ALONE_MAX: Duration = Duration::from_mins(2);
+/// How long past its length the bot waits for its last line in a call
+const LAST_LINE_MARGIN: Duration = Duration::from_secs(1);
+
+/// Why the bot leaves a call: as the journal says it, and as the chat
+/// says it after "I left the call: "; none when the owner need not know.
+#[derive(Clone, Copy)]
+struct Why {
+    log: &'static str,
+    said: Option<&'static str>,
+}
+
+const AUDIO_ENDED: &str = "my audio connection ended. Hang up and call again.";
+/// The bot cannot put back its membership
+const LOST: Why = Why {
+    log: "the membership was lost",
+    said: Some("the homeserver ended my membership of it. Hang up and call again."),
+};
+const CROWDED: Why = Why {
+    log: "someone else is in the call",
+    said: Some(
+        "another participant joined (a second device of yours counts). Hang up and call again.",
+    ),
+};
+const ALONE: Why = Why {
+    log: "no one else is in the call",
+    said: Some("you were not in it for 2 minutes. Call again to talk."),
+};
+const HELPER_LEFT: Why = Why {
+    log: "the helper left",
+    said: Some(AUDIO_ENDED),
+};
+const HELPER_EXITED: Why = Why {
+    log: "the helper exited",
+    said: Some(AUDIO_ENDED),
+};
+const CHAT_ENDED: Why = Why {
+    log: "the chat ended",
+    said: None,
+};
+const OWNER_EXPIRED: Why = Why {
+    log: "the owner's membership expired",
+    said: None,
+};
 
 /// The state key of the membership of `user`'s `device` in the call of a
 /// room, as matrix-js-sdk makes it for the application `m.call`.
@@ -54,8 +97,9 @@ struct Joined {
     /// The delayed leave, and when it was last put off
     delay: Option<String>,
     restarted: f64,
-    /// The bot's membership, and when it was last put
+    /// The bot's membership, when it was first put, and when last
     membership: Value,
+    since: f64,
     renewed: f64,
     helper: Box<dyn Helper>,
     /// Where the helper writes what it hears, and the bot what it says
@@ -67,6 +111,8 @@ struct Joined {
     unread: Vec<String>,
     /// How many files the bot wrote to be said
     written: u64,
+    /// Since when no one else is in the call, as the helper last said
+    alone: Option<f64>,
     /// What the journal said once for this call
     logged: BTreeSet<&'static str>,
 }
@@ -96,8 +142,8 @@ struct Waiting {
 pub(super) struct Rtc {
     /// By room
     joined: BTreeMap<String, Joined>,
-    /// The owner's memberships the bot failed to join, by room and state
-    /// key, until they end
+    /// The owner's memberships the bot failed to join or left, by room and
+    /// state key, until they end
     refused: BTreeSet<(String, String)>,
     /// The calls the bot is to join, by room, once a passing failure
     /// passed
@@ -116,6 +162,11 @@ pub(super) struct Rtc {
 /// the room.
 fn place(pane: Option<&str>, room: &str) -> String {
     pane.unwrap_or(room).to_owned()
+}
+
+/// The step that joins a call, as `retry` calls it.
+fn join_label(pane: Option<&str>, room: &str) -> String {
+    format!("{} call", place(pane, room))
 }
 
 /// The fewest characters of a piece of speech that the voice makes alone
@@ -157,14 +208,10 @@ fn calls_off() -> Error {
     Error::Setting("calls are off: set call.enable".into())
 }
 
-/// True for a failure that may pass: the homeserver cannot be reached or
-/// fails, or the call service fails in any way.
+/// True for a failure that may pass: a transient one, or the call service
+/// failing in any way.
 fn passing(err: &Error) -> bool {
-    match err {
-        Error::Transport(_) | Error::Tool(_) => true,
-        Error::Http { status, .. } => *status >= 500 || *status == 429,
-        _ => false,
-    }
+    err.transient() || matches!(err, Error::Tool(_))
 }
 
 /// True for a failure that says the homeserver has no such delayed event:
@@ -174,24 +221,20 @@ fn lost(err: &Error) -> bool {
         || err.errcode().as_deref() == Some("M_NOT_FOUND")
 }
 
-/// Removes `file`; a failure is the error, a file already gone none.
-fn remove(file: &Path) -> std::io::Result<()> {
-    match fs::remove_file(file) {
-        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err),
-        _ => Ok(()),
-    }
-}
-
 impl Bot {
+    /// True while the bot is in a call.
+    #[must_use]
+    pub fn in_call(&self) -> bool {
+        !self.rtc.joined.is_empty()
+    }
+
     /// Removes the files of the calls of an earlier run, once a run.
     pub(super) fn start_calls(&mut self) {
         if std::mem::replace(&mut self.rtc.started, true) {
             return;
         }
         let dir = self.deps.files.join("calls");
-        if let Err(err) = fs::remove_dir_all(&dir)
-            && err.kind() != std::io::ErrorKind::NotFound
-        {
+        if let Err(err) = files::remove_dir(&dir) {
             self.log(&format!("error: {}: {err}", dir.display()));
         }
     }
@@ -206,7 +249,7 @@ impl Bot {
             return Ok(());
         }
         let chat = match pane {
-            Some(pane) => match self.state.spawned.get(pane) {
+            Some(pane) => match self.state.own_chats.get(pane) {
                 Some(chat) => Some(chat.clone()),
                 None => return Ok(()),
             },
@@ -234,6 +277,12 @@ impl Bot {
             .iter()
             .any(|m| m.sender == me && m.state_key == key && m.active(now));
         members.extend(resp.call_members(&room));
+        let mine = members
+            .iter()
+            .rfind(|m| m.sender == me && m.state_key == key);
+        if mine.is_some_and(|m| !m.active(now)) && self.rtc.joined.contains_key(&room) {
+            self.put_back(&room, false);
+        }
         for member in members {
             if member.sender == me {
                 continue;
@@ -278,7 +327,7 @@ impl Bot {
             }
             if ours {
                 let why = if member.content.is_some() {
-                    "the owner's membership expired"
+                    OWNER_EXPIRED.log
                 } else {
                     "the owner left"
                 };
@@ -309,18 +358,22 @@ impl Bot {
         self.try_join(room);
     }
 
+    /// The own chat of the agent in `pane`; none for the main chat, and
+    /// for a pane without one.
+    fn call_chat(&self, pane: Option<&str>) -> Option<Chat> {
+        pane.and_then(|p| self.state.own_chats.get(p)).cloned()
+    }
+
     /// Joins the call in `room` that waits, unless it failed lately: after
-    /// a passing failure it waits as `retry` waits, `JOIN_MAX` at most;
-    /// another failure refuses the owner's membership.
+    /// a passing failure it waits as `retry` waits, `JOIN_MAX` at most, and
+    /// the first says so in the chat; another failure refuses the owner's
+    /// membership.
     fn try_join(&mut self, room: &str) {
         let Some(Waiting { pane, me, member }) = self.rtc.waiting.get(room).cloned() else {
             return;
         };
-        let label = format!("{} call", place(pane.as_deref(), room));
-        let chat = pane
-            .as_ref()
-            .and_then(|p| self.state.spawned.get(p))
-            .cloned();
+        let label = join_label(pane.as_deref(), room);
+        let chat = self.call_chat(pane.as_deref());
         if !member.active(self.now()) || pane.is_some() && chat.is_none() {
             self.stop_waiting(room);
             return;
@@ -329,17 +382,24 @@ impl Bot {
             return;
         }
         match self.join_call(room, chat.as_ref(), pane.as_deref(), &me, &member) {
-            // `retry` keeps the failure, logs it and sets the wait
+            // `record` keeps the failure, logs it and sets the wait
             Err(err) if passing(&err) => {
-                self.retry(&label, JOIN_MAX, |_| Err(err));
+                let said = format!(
+                    "Could not join the call yet: {err}. I try again while you are in the call."
+                );
+                let first = !self.retries.contains_key(&label);
+                self.record(&label, self.now(), Err(err));
+                if first {
+                    self.notice(&said, To::chat(chat.as_ref()));
+                }
                 return;
             }
             Err(err) => {
                 self.rtc.refused.insert((room.to_owned(), member.state_key));
-                self.failed("join the call", &err, chat.as_ref());
+                self.failed("join the call", &err, To::chat(chat.as_ref()));
             }
             Ok(()) => {
-                self.retry(&label, JOIN_MAX, |_| Ok(()));
+                self.record(&label, self.now(), Ok(()));
             }
         }
         self.stop_waiting(room);
@@ -350,7 +410,7 @@ impl Bot {
     fn stop_waiting(&mut self, room: &str) {
         if let Some(w) = self.rtc.waiting.remove(room) {
             self.retries
-                .shift_remove(&format!("{} call", place(w.pane.as_deref(), room)));
+                .shift_remove(&join_label(w.pane.as_deref(), room));
         }
     }
 
@@ -365,12 +425,7 @@ impl Bot {
             .and_then(|focus| focus["livekit_service_url"].as_str())
             .map(|url| url.trim_end_matches('/'))
             .ok_or_else(|| Error::Refused("the call names no LiveKit service".into()))?;
-        let set = self
-            .deps
-            .calls
-            .as_ref()
-            .and_then(|c| c.service.as_deref())
-            .ok_or_else(|| Error::Setting("no call service is set: set call.serviceUrl".into()))?;
+        let set = &self.deps.calls.as_ref().ok_or_else(calls_off)?.service;
         if named != set.trim_end_matches('/') {
             return Err(Error::Refused(format!(
                 "its service {named} is not call.serviceUrl"
@@ -441,12 +496,14 @@ impl Bot {
                 delay,
                 restarted: now,
                 membership: mine,
+                since: now,
                 renewed: now,
                 helper,
                 dir,
                 saying: Vec::new(),
                 unread: Vec::new(),
                 written: 0,
+                alone: None,
                 logged: BTreeSet::new(),
             },
         );
@@ -504,9 +561,7 @@ impl Bot {
         let key = state_key(&joined.me, DEVICE);
         self.end_membership(room, joined.by(), &key, joined.delay.as_deref());
         let at = place(joined.pane.as_deref(), room);
-        if let Err(err) = fs::remove_dir_all(&joined.dir)
-            && err.kind() != std::io::ErrorKind::NotFound
-        {
+        if let Err(err) = files::remove_dir(&joined.dir) {
             self.log(&format!(
                 "error: {at} call: {}: {err}",
                 joined.dir.display()
@@ -515,21 +570,66 @@ impl Bot {
         self.log(&format!("{at} call left: {why}"));
     }
 
-    /// Leaves the call in `room` as `hang_up` does, and says why in its
-    /// chat.
-    fn leave_call(&mut self, room: &str, why: &str) {
+    /// Leaves the call in `room` as `hang_up` does. When the owner is to
+    /// know why, the bot says it in the call, then in its chat, and does
+    /// not join the owner's membership again: a new call is joined.
+    fn leave_call(&mut self, room: &str, why: Why) {
         let Some(joined) = self.rtc.joined.get(room) else {
             return;
         };
-        let pane = joined.pane.clone();
-        let chat = pane
-            .as_ref()
-            .and_then(|p| self.state.spawned.get(p))
-            .cloned();
-        self.hang_up(room, why);
+        let Some(told) = why.said else {
+            self.hang_up(room, why.log);
+            return;
+        };
+        let (pane, owner_key) = (joined.pane.clone(), joined.owner_key.clone());
+        let chat = self.call_chat(pane.as_deref());
+        let said = format!("I left the call: {told}");
+        self.say_last(room, &said);
+        self.rtc.refused.insert((room.to_owned(), owner_key));
+        self.hang_up(room, why.log);
         if pane.is_none() || chat.is_some() {
-            let said = format!("Left the call: {why}.");
-            self.notice(&said, To::chat(chat.as_ref()).quiet());
+            self.notice(&said, To::chat(chat.as_ref()));
+        }
+    }
+
+    /// Says `text` in the call in `room` while its helper runs and the bot
+    /// has a voice, and waits until the helper said it, or its length and
+    /// `LAST_LINE_MARGIN` passed: the tick waits for a few seconds. A
+    /// failure is logged.
+    fn say_last(&mut self, room: &str, text: &str) {
+        let running = self
+            .rtc
+            .joined
+            .get_mut(room)
+            .is_some_and(|j| j.helper.running());
+        let Some(speak) = self.deps.speak.as_ref().filter(|_| running) else {
+            return;
+        };
+        let spoken = speak(&speech(text), Audio::Wav);
+        let (file, ms) = match spoken.and_then(|(wav, ms)| Ok((self.write_say(room, &wav)?, ms))) {
+            Ok(written) => written,
+            Err(err) => {
+                let at = self.call_at(room);
+                self.log(&format!("error: {at} call say: {err}"));
+                return;
+            }
+        };
+        if !self.tell_helper(room, &json!({"say": file})) {
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_millis(ms) + LAST_LINE_MARGIN;
+        let Some(joined) = self.rtc.joined.get_mut(room) else {
+            return;
+        };
+        while Instant::now() < deadline && joined.helper.running() {
+            let said = joined.helper.lines().iter().any(|line| {
+                serde_json::from_str::<Value>(line)
+                    .is_ok_and(|e| e["event"] == "said" && e["path"] == json!(file))
+            });
+            if said {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 
@@ -544,12 +644,10 @@ impl Bot {
         }
         let rooms: Vec<String> = self.rtc.joined.keys().cloned().collect();
         for room in rooms {
-            let leave = self.helper_lines(&room);
             let now = self.now();
-            match self.call_over(&room, now, leave) {
-                Some((why, true)) => self.leave_call(&room, why),
-                Some((why, false)) => self.hang_up(&room, why),
-                None => {}
+            let leave = self.helper_lines(&room, now);
+            if let Some(why) = self.call_over(&room, now, leave) {
+                self.leave_call(&room, why);
             }
             if !self
                 .rtc
@@ -565,11 +663,25 @@ impl Bot {
             };
             let at = place(joined.pane.as_deref(), &room);
             if due(now, joined.renewed, RENEW_AFTER)
-                && let Err(err) = self.put_membership(&room, false)
+                && let Err(err) = self.renew(&room, now)
             {
                 self.log(&format!("error: {at} call: {err}"));
             }
         }
+    }
+
+    /// Renews the bot's membership of the call in `room` at `now`, as
+    /// matrix-js-sdk does: the same `created_ts`, and an `expires` that
+    /// ends it `CALL_EXPIRES` from now. The homeserver drops a state event
+    /// that is the same as the one before, which renews nothing.
+    fn renew(&mut self, room: &str, now: f64) -> Result<()> {
+        let Some(joined) = self.rtc.joined.get_mut(room) else {
+            return Ok(());
+        };
+        let span = |secs: f64| Duration::try_from_secs_f64(secs).unwrap_or_default();
+        joined.membership["created_ts"] = json!(span(joined.since).as_millis());
+        joined.membership["expires"] = json!((span(now - joined.since) + CALL_EXPIRES).as_millis());
+        self.put_membership(room, false)
     }
 
     /// Puts off the delayed leave of the call in `room`. When the
@@ -592,8 +704,19 @@ impl Bot {
             self.log(&format!("error: {at} call: {err}"));
             return;
         }
-        match self.put_membership(room, true) {
-            Ok(()) => self.log(&format!("{at} call: {LOST}; put back")),
+        self.put_back(room, true);
+    }
+
+    /// Puts back the bot's membership of the call in `room`, which ended;
+    /// with a new delayed leave when the bot's was sent. A failure leaves
+    /// the call.
+    fn put_back(&mut self, room: &str, sent: bool) {
+        let Some(joined) = self.rtc.joined.get(room) else {
+            return;
+        };
+        let at = place(joined.pane.as_deref(), room);
+        match self.put_membership(room, sent) {
+            Ok(()) => self.log(&format!("{at} call: {}; put back", LOST.log)),
             Err(err) => {
                 self.log(&format!("error: {at} call: {err}"));
                 self.leave_call(room, LOST);
@@ -625,30 +748,40 @@ impl Bot {
     }
 
     /// Acts on the lines the helper of the call in `room` wrote since the
-    /// last look: what it heard and said; the others are logged. Why the
-    /// bot is to leave: the helper left, or someone beside the owner is in
-    /// the call.
-    fn helper_lines(&mut self, room: &str) -> Option<&'static str> {
+    /// last look, at `now`: what it heard and said, and who else is in the
+    /// call; the others are logged. Why the bot is to leave: the helper
+    /// left, or someone beside the owner is in the call, and then what it
+    /// heard is dropped.
+    fn helper_lines(&mut self, room: &str, now: f64) -> Option<Why> {
         let joined = self.rtc.joined.get_mut(room)?;
         let mut lines = std::mem::take(&mut joined.unread);
         lines.extend(joined.helper.lines());
         let at = place(joined.pane.as_deref(), room);
-        let mut leave = None;
-        for line in lines {
-            let event: Value = serde_json::from_str(&line).unwrap_or_default();
+        let events: Vec<Value> = lines
+            .iter()
+            .map(|line| serde_json::from_str(line).unwrap_or_default())
+            .collect();
+        let mut counts = events
+            .iter()
+            .filter(|e| e["event"] == "participants")
+            .filter_map(|e| e["count"].as_u64());
+        // The owner is the one participant the bot expects
+        let crowded = counts.clone().any(|n| n > 1);
+        if let Some(n) = counts.next_back() {
+            joined.alone = (n == 0).then(|| joined.alone.unwrap_or(now));
+        }
+        let mut leave = crowded.then_some(CROWDED);
+        for (line, event) in lines.iter().zip(&events) {
             let path = event["path"].as_str().unwrap_or_default();
             match event["event"].as_str() {
+                Some("heard") if crowded => {}
                 Some("heard") => self.heard(room, Path::new(path)),
                 Some("said") => self.said(room, Path::new(path)),
-                Some("idle") => {}
                 Some("barge_in") => self.barged_in(room),
-                // The owner is the one participant the bot expects
-                Some("participants") if event["count"].as_u64().is_some_and(|n| n > 1) => {
-                    leave = Some("someone else is in the call");
-                }
+                Some("participants") if event["count"].as_u64().is_some_and(|n| n > 1) => {}
                 other => {
                     if other == Some("left") {
-                        leave = Some("the helper left");
+                        leave = leave.or(Some(HELPER_LEFT));
                     }
                     self.log(&format!("{at} call helper: {line}"));
                 }
@@ -680,7 +813,7 @@ impl Bot {
         }
         self.put_off(room);
         let heard = self.deps.transcribe.as_ref().map(|hear| hear(path));
-        if let Err(err) = remove(path) {
+        if let Err(err) = files::remove(path) {
             self.log(&format!("error: {}: {err}", path.display()));
         }
         let Some(heard) = heard else {
@@ -689,13 +822,13 @@ impl Bot {
         };
         let chat = pane
             .as_ref()
-            .and_then(|p| self.state.spawned.get(p))
+            .and_then(|p| self.state.own_chats.get(p))
             .cloned();
         if pane.is_some() && chat.is_none() {
             return;
         }
         match heard {
-            Err(err) => self.failed("hear what you said", &err, chat.as_ref()),
+            Err(err) => self.failed("hear what you said", &err, To::chat(chat.as_ref())),
             Ok(text) if no_words(&text) => {}
             Ok(text) => {
                 self.log(&format!("{at} call heard {}", text.chars().count()));
@@ -715,7 +848,7 @@ impl Bot {
         };
         let (file, chars) = joined.saying.remove(i);
         let at = place(joined.pane.as_deref(), room);
-        if let Err(err) = remove(&file) {
+        if let Err(err) = files::remove(&file) {
             self.log(&format!("error: {}: {err}", file.display()));
         }
         self.log(&format!("{at} call said {chars}"));
@@ -730,7 +863,7 @@ impl Bot {
         let hushed = std::mem::take(&mut joined.saying);
         let at = place(joined.pane.as_deref(), room);
         for (file, _) in hushed {
-            if let Err(err) = remove(&file) {
+            if let Err(err) = files::remove(&file) {
                 self.log(&format!("error: {}: {err}", file.display()));
             }
         }
@@ -783,9 +916,9 @@ impl Bot {
     /// Says `text` in the call in the room of `chat`, as a spoken answer
     /// says it, whatever `!speak` says; true when the bot is in a call
     /// there. Each sentence goes to the helper as soon as it is spoken, so
-    /// the first plays while the next are made; a barge-in after the first
-    /// drops the rest. Without a voice it says nothing, which the journal
-    /// says once a call. A failure is logged, and drops the rest.
+    /// the first plays while the next are made; a barge-in drops the
+    /// sentences not yet sent. Without a voice it says nothing, which the
+    /// journal says once a call. A failure is logged, and drops the rest.
     pub(super) fn call_say(&mut self, chat: Option<&Chat>, text: &str) -> bool {
         let Some(room) = self.call_room(chat) else {
             return false;
@@ -798,42 +931,56 @@ impl Bot {
             self.call_once(&room, "no voice; answers come as text only");
             return true;
         }
-        for (i, sentence) in sentences(&said).into_iter().enumerate() {
+        for sentence in sentences(&said) {
             self.put_off(&room);
             let Some(speak) = self.deps.speak.as_ref() else {
                 break;
             };
             let spoken = speak(&sentence, Audio::Wav);
-            if self.helper_unread(&room) && i > 0 {
+            if self.helper_unread(&room) {
                 break;
             }
-            let Some(joined) = self.rtc.joined.get_mut(&room) else {
-                break;
+            let file = match spoken.and_then(|(wav, _)| self.write_say(&room, &wav)) {
+                Ok(file) => file,
+                Err(err) => {
+                    let at = self.call_at(&room);
+                    self.log(&format!("error: {at} call say: {err}"));
+                    self.speak_failed(&err, To::chat(chat));
+                    break;
+                }
             };
-            joined.written += 1;
-            let file = joined.dir.join(format!("say-{}.wav", joined.written));
-            // A new file: the helper can write in the directory, and a
-            // symlink it left there may point anywhere
-            let written = spoken.and_then(|(wav, _)| {
-                let mut out = fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&file)?;
-                Ok(out.write_all(&wav)?)
-            });
-            if let Err(err) = written {
-                let at = place(joined.pane.as_deref(), &room);
-                self.log(&format!("error: {at} call say: {err}"));
-                self.speak_failed(&err, To::chat(chat));
-                break;
-            }
             let say = json!({"say": file});
-            joined.saying.push((file, sentence.chars().count()));
+            if let Some(joined) = self.rtc.joined.get_mut(&room) {
+                joined.saying.push((file, sentence.chars().count()));
+            }
             if !self.tell_helper(&room, &say) {
                 break;
             }
         }
         true
+    }
+
+    /// Where the call in `room` is, as the journal names it.
+    fn call_at(&self, room: &str) -> String {
+        let pane = self.rtc.joined.get(room).and_then(|j| j.pane.as_deref());
+        place(pane, room)
+    }
+
+    /// Writes `wav` to a new file in the directory of the call in `room`,
+    /// for its helper to say; the file.
+    fn write_say(&mut self, room: &str, wav: &[u8]) -> Result<PathBuf> {
+        let ended = || Error::Refused("the call ended".into());
+        let joined = self.rtc.joined.get_mut(room).ok_or_else(ended)?;
+        joined.written += 1;
+        let file = joined.dir.join(format!("say-{}.wav", joined.written));
+        // A new file: the helper can write in the directory, and a symlink
+        // it left there may point anywhere
+        let mut out = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&file)?;
+        out.write_all(wav)?;
+        Ok(file)
     }
 
     /// Keeps the lines the helper of the call in `room` wrote since the last
@@ -851,29 +998,29 @@ impl Bot {
     }
 
     /// Why the call in `room` is over at `now`, `leave` being why the
-    /// helper's lines say to leave it, and true when the owner is to be
-    /// told; none while it goes on.
-    fn call_over(
-        &mut self,
-        room: &str,
-        now: f64,
-        leave: Option<&'static str>,
-    ) -> Option<(&'static str, bool)> {
+    /// helper's lines say to leave it; none while it goes on.
+    fn call_over(&mut self, room: &str, now: f64, leave: Option<Why>) -> Option<Why> {
         let joined = self.rtc.joined.get_mut(room)?;
         let running = joined.helper.running();
-        let (pane, ends) = (joined.pane.clone(), joined.owner_ends);
+        let (pane, ends, alone) = (joined.pane.clone(), joined.owner_ends, joined.alone);
         let chat = match &pane {
             None => self.state.control.as_deref() == Some(room),
-            Some(pane) => self.state.spawned.get(pane).is_some_and(|c| c.room == room),
+            Some(pane) => self
+                .state
+                .own_chats
+                .get(pane)
+                .is_some_and(|c| c.room == room),
         };
         if !chat {
-            Some(("the chat ended", false))
-        } else if let Some(why) = leave {
-            Some((why, true))
+            Some(CHAT_ENDED)
+        } else if leave.is_some() {
+            leave
         } else if !running {
-            Some(("the helper exited", true))
+            Some(HELPER_EXITED)
         } else if now >= ends {
-            Some(("the owner's membership expired", false))
+            Some(OWNER_EXPIRED)
+        } else if alone.is_some_and(|since| due(now, since, ALONE_MAX)) {
+            Some(ALONE)
         } else {
             None
         }

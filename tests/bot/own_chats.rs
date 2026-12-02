@@ -1,4 +1,4 @@
-//! Agents with a chat of their own, as contacts.
+//! Agents with a chat of their own, each its own user.
 
 use std::fs;
 use std::path::PathBuf;
@@ -81,8 +81,11 @@ fn spawn_is_idempotent() {
     t.matrix.0.borrow_mut().users.insert("herdr_repo-wa".into());
     let chat = t.spawn("wA:p1", "repo-wA");
     t.tell("!chat repo-wA");
-    assert_eq!(t.bot.state().spawned.keys().collect::<Vec<_>>(), ["wA:p1"]);
-    assert_eq!(t.bot.state().spawned["wA:p1"].room, chat.room);
+    assert_eq!(
+        t.bot.state().own_chats.keys().collect::<Vec<_>>(),
+        ["wA:p1"]
+    );
+    assert_eq!(t.bot.state().own_chats["wA:p1"].room, chat.room);
     assert_eq!(
         t.matrix
             .calls()
@@ -106,7 +109,7 @@ fn chat_needs_an_agent() {
             .expect("one")
             .starts_with("No agent matches \"nothing\". Open a chat with which one?")
     );
-    assert!(t.bot.state().spawned.is_empty());
+    assert!(t.bot.state().own_chats.is_empty());
 }
 
 #[test]
@@ -439,7 +442,10 @@ fn contact_chat_commands() {
         );
     }
     assert_eq!(t.bot.state().attached.as_deref(), Some("wB:p1"));
-    assert_eq!(t.bot.state().spawned.keys().collect::<Vec<_>>(), ["wA:p1"]);
+    assert_eq!(
+        t.bot.state().own_chats.keys().collect::<Vec<_>>(),
+        ["wA:p1"]
+    );
     assert!(t.herdr.did("prompt").is_empty());
     assert_eq!(t.main().len(), 2);
 }
@@ -458,10 +464,60 @@ fn exit_in_a_contact_chat_ends_it() {
     let said = t.in_chat(&chat);
     assert_eq!(
         said[said.len() - 2..],
-        ["Closed repo-wA.", "Bye. You can leave this room."]
+        [
+            "Quit repo-wA and closed its pane.",
+            "Bye. You can leave this room."
+        ]
     );
+    let types = t.in_chat_key(&chat, "msgtype");
+    assert_eq!(types[types.len() - 2..], ["m.notice", "m.notice"]);
     assert_eq!(t.bot.state().attached.as_deref(), Some("wB:p1"));
-    assert!(t.bot.state().spawned.is_empty());
+    assert!(t.bot.state().own_chats.is_empty());
+}
+
+#[test]
+fn command_answers_in_a_contact_chat_are_quiet() {
+    let mut t = T::new();
+    t.set("wA:p1", "idle");
+    let chat = t.spawn("wA:p1", "repo-wA");
+    for (word, said) in [
+        ("!new", "!new works in the main chat only."),
+        (
+            "!leave repo-wA",
+            "!leave <name> works in the main chat only",
+        ),
+        ("!kill", "!kill is not a command"),
+        ("!agents", "Agents:"),
+        ("!help", "!agents - list the agents"),
+        ("!screen", "repo-wA screen"),
+        ("!leave", "Bye. You can leave this room."),
+    ] {
+        t.tell_in(&chat, word);
+        let last = t.in_chat(&chat).last().cloned().unwrap_or_default();
+        assert!(last.starts_with(said), "{word}: {last}");
+        let types = t.in_chat_key(&chat, "msgtype");
+        assert_eq!(types.last().map(String::as_str), Some("m.notice"), "{word}");
+    }
+}
+
+#[test]
+fn chat_opened_by_a_command_says_so_quietly() {
+    let mut t = T::new();
+    t.set("wA:p1", "idle");
+    t.spawn("wA:p1", "repo-wA");
+    assert!(
+        t.main()
+            .last()
+            .expect("one")
+            .starts_with("repo-wA has its own chat now")
+    );
+    assert_eq!(
+        t.matrix
+            .sent_key("msgtype", Some(&t.room))
+            .last()
+            .map(String::as_str),
+        Some("m.notice")
+    );
 }
 
 #[test]
@@ -507,7 +563,7 @@ fn leave_in_its_chat_ends_the_contact() {
         Some(json!({})),
         &[("user_id", &chat.user)]
     ));
-    assert!(t.bot.state().spawned.is_empty());
+    assert!(t.bot.state().own_chats.is_empty());
     assert!(!t.herdr.calls().iter().any(|c| c[0] == "pane"));
     t.tell_in(&chat, "hello");
     assert!(t.herdr.did("prompt").is_empty());
@@ -523,7 +579,7 @@ fn leave_from_the_main_chat() {
         t.in_chat(&chat).last().expect("one"),
         "Bye. You can leave this room."
     );
-    assert!(t.bot.state().spawned.is_empty());
+    assert!(t.bot.state().own_chats.is_empty());
     assert!(t.main().last().expect("one").contains("repo-wA"));
     t.tell("!leave repo-wA");
     assert!(t.main().last().expect("one").contains("has no chat"));
@@ -549,7 +605,7 @@ fn contact_of_an_ended_agent_says_so_and_leaves() {
         Some(json!({})),
         &[("user_id", &chat.user)]
     ));
-    assert!(t.bot.state().spawned.is_empty());
+    assert!(t.bot.state().own_chats.is_empty());
 }
 
 #[test]
@@ -620,7 +676,7 @@ fn failing_chat_does_not_stop_the_others() {
     t.set("wA:p1", "working");
     t.set("wB:p1", "working");
     t.poll();
-    t.go_afk();
+    t.go_away();
     t.set("wA:p1", "idle");
     t.set("wB:p1", "idle");
     let room = herdr_matrix::matrix::quote(&chat.room);
@@ -646,7 +702,7 @@ fn contact_outlives_a_short_gap_in_the_agent_list() {
     t.set("wA:p1", "idle");
     t.poll();
     assert_eq!(t.in_chat(&chat).len(), said);
-    assert!(t.bot.state().spawned.contains_key("wA:p1"));
+    assert!(t.bot.state().own_chats.contains_key("wA:p1"));
 }
 
 #[test]
@@ -662,7 +718,7 @@ fn contact_survives_a_start_before_its_agent_is_back() {
     }
     t.set("wA:p1", "idle");
     t.poll();
-    assert!(t.bot.state().spawned.contains_key("wA:p1"));
+    assert!(t.bot.state().own_chats.contains_key("wA:p1"));
     assert!(
         !t.in_chat(&chat)
             .contains(&"Bye. You can leave this room.".to_owned())
@@ -683,7 +739,7 @@ fn message_while_the_agent_is_missing_is_not_sent() {
             .expect("one")
             .contains("nothing was sent")
     );
-    assert!(t.bot.state().spawned.contains_key("wA:p1"));
+    assert!(t.bot.state().own_chats.contains_key("wA:p1"));
 }
 
 #[test]
@@ -706,7 +762,7 @@ fn batch_stops_when_its_chat_ends() {
         .or_default()
         .push(batch);
     t.sync();
-    assert!(t.bot.state().spawned.is_empty());
+    assert!(t.bot.state().own_chats.is_empty());
     assert!(t.herdr.did("prompt").is_empty());
 }
 
@@ -715,12 +771,12 @@ fn turn_whose_chat_ended_is_dropped() {
     let mut t = T::new();
     t.contact_turn();
     assert!(t.bot.state().pending.contains_key("wA:p1"));
-    t.bot.state_mut().spawned.clear();
+    t.bot.state_mut().own_chats.clear();
     t.poll();
     assert!(t.bot.state().pending.is_empty());
 }
 
-/// The display names set for a contact, in order.
+/// The display names set for the user of an own chat, in order.
 fn names(t: &T, user: &str) -> Vec<String> {
     t.matrix
         .as_user(user)
@@ -768,7 +824,7 @@ fn contact_follows_a_rename() {
         names(&t, &chat.user),
         ["Claude · repo-wA", "Claude · mail", "Claude · mail"]
     );
-    let now = &t.bot.state().spawned["wA:p1"];
+    let now = &t.bot.state().own_chats["wA:p1"];
     assert_eq!(
         (now.user.as_str(), now.room.as_str(), now.name.as_deref()),
         (
@@ -794,7 +850,7 @@ fn contact_name_without_prefix() {
     t.set("wB:p1", "idle");
     t.bot.deps_mut().name = Some("Claude".into());
     let a = t.spawn("wA:p1", "repo-wA");
-    t.bot.deps_mut().spawn_prefix = false;
+    t.bot.deps_mut().own_chat_prefix = false;
     let b = t.spawn("wB:p1", "repo-wB");
     assert_eq!(names(&t, &b.user), ["repo-wB"]);
     t.poll();
@@ -804,7 +860,7 @@ fn contact_name_without_prefix() {
     assert_eq!(names(&t, &b.user), ["repo-wB"]);
 }
 
-/// The `/avatar_url` calls of a contact.
+/// The `/avatar_url` calls of the user of an own chat.
 fn pictures(t: &T, user: &str) -> usize {
     t.matrix
         .as_user(user)
@@ -870,7 +926,7 @@ fn configured_prefix_without_the_global_one() {
     let mut t = T::new();
     t.set("wA:p1", "idle");
     t.bot.deps_mut().name = Some("Claude".into());
-    t.bot.deps_mut().spawn_prefix = false;
+    t.bot.deps_mut().own_chat_prefix = false;
     configure(&mut t, None, Some(true), b"kate");
     let a = t.spawn("wA:p1", "repo-wA");
     assert_eq!(names(&t, &a.user), ["Claude · repo-wA"]);
@@ -920,7 +976,7 @@ fn contact_is_brought_in_line_with_new_settings() {
         t.matrix.0.borrow().uploads,
         vec![b"blue".to_vec(), b"kate".to_vec()]
     );
-    let now = &t.bot.state().spawned["wA:p1"];
+    let now = &t.bot.state().own_chats["wA:p1"];
     assert_eq!(
         (now.user.as_str(), now.room.as_str(), now.name.as_deref()),
         (a.user.as_str(), a.room.as_str(), Some("Claude · Kate"))
@@ -938,7 +994,7 @@ fn contact_from_an_older_state_gets_its_picture_once() {
     t.poll();
     t.bot
         .state_mut()
-        .spawned
+        .own_chats
         .get_mut("wA:p1")
         .expect("a chat")
         .avatar = None;
@@ -947,7 +1003,7 @@ fn contact_from_an_older_state_gets_its_picture_once() {
     assert_eq!(pictures(&t, &a.user), 2);
     assert_eq!(t.matrix.0.borrow().uploads, vec![b"blue".to_vec()]);
     assert_eq!(
-        t.bot.state().spawned["wA:p1"].avatar,
+        t.bot.state().own_chats["wA:p1"].avatar,
         Some(sha256_hex(b"blue"))
     );
 }
@@ -993,7 +1049,7 @@ fn owner_change_ends_the_chats_of_the_old_owner() {
     t.bot.deps_mut().owner = "@new:example.org".into();
     t.bot.onboard().expect("onboard");
     let state = t.bot.state();
-    assert!(state.spawned.is_empty(), "{:?}", state.spawned);
+    assert!(state.own_chats.is_empty(), "{:?}", state.own_chats);
     assert!(state.pending.is_empty() && state.asked.is_empty() && state.sent.is_empty());
     assert!(state.left.is_empty());
     assert_eq!(
@@ -1023,7 +1079,7 @@ fn leave_works_while_the_agent_is_missing() {
             .contains("nothing was sent")
     );
     t.tell_in(&chat, "!leave");
-    assert!(t.bot.state().spawned.is_empty(), "{:?}", t.in_chat(&chat));
+    assert!(t.bot.state().own_chats.is_empty(), "{:?}", t.in_chat(&chat));
 }
 
 #[test]
@@ -1081,7 +1137,7 @@ fn contact_of_a_configured_agent_outlives_its_pane() {
     assert_eq!(chat.agent.as_deref(), Some("/w/a"));
     t.poll();
     t.gone("wA:p1");
-    assert!(t.bot.state().spawned.contains_key("wA:p1"));
+    assert!(t.bot.state().own_chats.contains_key("wA:p1"));
     assert!(
         !t.in_chat(&chat)
             .contains(&"Bye. You can leave this room.".to_owned())
@@ -1094,17 +1150,17 @@ fn contact_of_a_configured_agent_from_an_older_state_outlives_its_pane() {
     configured(&mut t);
     t.set("wA:p1", "idle");
     let chat = t.spawn("wA:p1", "repo-wA");
-    t.bot.state_mut().spawned["wA:p1"].agent = None;
+    t.bot.state_mut().own_chats["wA:p1"].agent = None;
     t.bot.save().expect("save");
     t.bot = t.make();
     configured(&mut t);
     t.poll();
     assert_eq!(
-        t.make().state().spawned["wA:p1"].agent.as_deref(),
+        t.make().state().own_chats["wA:p1"].agent.as_deref(),
         Some("/w/a")
     );
     t.gone("wA:p1");
-    assert!(t.bot.state().spawned.contains_key("wA:p1"));
+    assert!(t.bot.state().own_chats.contains_key("wA:p1"));
     assert!(
         !t.in_chat(&chat)
             .contains(&"Bye. You can leave this room.".to_owned())
@@ -1151,9 +1207,9 @@ fn contact_of_a_configured_agent_moves_to_its_new_pane() {
     t.tell("!new beta");
     t.set("wN:p1", "idle");
     t.poll();
-    let spawned = &t.bot.state().spawned;
-    assert_eq!(spawned.keys().collect::<Vec<_>>(), ["wN:p1"]);
-    assert_eq!(spawned["wN:p1"].room, chat.room);
+    let own_chats = &t.bot.state().own_chats;
+    assert_eq!(own_chats.keys().collect::<Vec<_>>(), ["wN:p1"]);
+    assert_eq!(own_chats["wN:p1"].room, chat.room);
     assert_eq!(rooms_made(&t), rooms);
     t.tell_in(&chat, "hi");
     assert_eq!(
@@ -1173,9 +1229,9 @@ fn contact_of_a_configured_agent_moves_to_the_pane_autostart_starts() {
     t.poll();
     t.set("wN:p1", "idle");
     t.poll();
-    let spawned = &t.bot.state().spawned;
-    assert_eq!(spawned.keys().collect::<Vec<_>>(), ["wN:p1"]);
-    assert_eq!(spawned["wN:p1"].room, chat.room);
+    let own_chats = &t.bot.state().own_chats;
+    assert_eq!(own_chats.keys().collect::<Vec<_>>(), ["wN:p1"]);
+    assert_eq!(own_chats["wN:p1"].room, chat.room);
 }
 
 #[test]
@@ -1194,7 +1250,10 @@ fn folder_reported_by_another_agent_takes_no_chat() {
         t.advance(30.0);
         t.poll();
     }
-    assert_eq!(t.bot.state().spawned.keys().collect::<Vec<_>>(), ["wA:p1"]);
+    assert_eq!(
+        t.bot.state().own_chats.keys().collect::<Vec<_>>(),
+        ["wA:p1"]
+    );
     assert_eq!(rooms_made(&t), rooms);
     t.tell_in(&chat, "hi");
     assert!(t.herdr.did("prompt").is_empty());
@@ -1214,9 +1273,9 @@ fn dm_continues_the_chat_of_a_configured_agent_started_by_hand() {
     t.herdr.0.borrow_mut().cwd.insert("wB:p1".into(), beta);
     t.poll();
     t.tell("!chat repo-wB");
-    let spawned = &t.bot.state().spawned;
-    assert_eq!(spawned.keys().collect::<Vec<_>>(), ["wB:p1"]);
-    assert_eq!(spawned["wB:p1"].room, chat.room);
+    let own_chats = &t.bot.state().own_chats;
+    assert_eq!(own_chats.keys().collect::<Vec<_>>(), ["wB:p1"]);
+    assert_eq!(own_chats["wB:p1"].room, chat.room);
     assert_eq!(rooms_made(&t), rooms);
     assert_eq!(
         t.in_chat(&chat).last().map(String::as_str),
@@ -1256,7 +1315,7 @@ fn restart_by_the_bot_carries_the_main_chat_along() {
         t.poll();
     }
     let state = t.bot.state();
-    assert_eq!(state.spawned.keys().collect::<Vec<_>>(), ["wN:p1"]);
+    assert_eq!(state.own_chats.keys().collect::<Vec<_>>(), ["wN:p1"]);
     assert_eq!(state.attached.as_deref(), Some("wN:p1"));
     assert!(state.pending.is_empty(), "{:?}", state.pending);
     let said = t.main()[before..].to_vec();
@@ -1271,7 +1330,7 @@ fn contact_of_an_agent_no_longer_configured_leaves_at_start() {
     let chat = t.spawn("wA:p1", "repo-wA");
     t.bot = t.make();
     t.poll();
-    assert!(t.bot.state().spawned.is_empty());
+    assert!(t.bot.state().own_chats.is_empty());
     assert_eq!(
         t.in_chat(&chat).last().map(String::as_str),
         Some("Bye. You can leave this room.")
@@ -1302,7 +1361,7 @@ fn chat_opened_again_syncs_at_once() {
     };
     let before = syncs(&t);
     t.tell("!chat repo-wA");
-    assert_eq!(t.bot.state().spawned["wA:p1"].user, chat.user);
+    assert_eq!(t.bot.state().own_chats["wA:p1"].user, chat.user);
     assert_eq!(syncs(&t), before + 2);
 }
 
@@ -1363,7 +1422,7 @@ fn stranger_in_an_own_chat_ends_it() {
         .or_default()
         .push(batch);
     t.sync();
-    assert!(t.bot.state().spawned.is_empty());
+    assert!(t.bot.state().own_chats.is_empty());
     assert_eq!(t.in_chat(&chat).len(), said);
     let room = quote(&chat.room);
     assert!(t.matrix.has(
@@ -1384,32 +1443,40 @@ fn removed_name_says_the_command_to_use() {
     t.set("wA:p1", "idle");
     t.set("wB:p1", "idle");
     let chat = t.spawn("wA:p1", "repo-wA");
-    t.go_afk();
-    for (word, said) in [
-        (
-            "!close",
-            "!close is not a command: !leave closes this chat, !exit ends the agent.",
-        ),
-        (
-            "!kill repo-wA",
-            "!kill is not a command: !exit ends the agent, !leave closes this chat.",
-        ),
-        ("!auto", "!auto is not a command: !here turns away off."),
+    t.go_away();
+    let main = "!exit ends the agent, !leave <name> closes its own chat.";
+    let own = "!leave closes this chat, !exit ends the agent.";
+    for (word, said, said_own) in [
+        ("!close", main, own),
+        ("!kill repo-wA", main, own),
+        ("!auto", "!here turns away off.", "!here turns away off."),
         (
             "!dm repo-wB",
-            "!dm is not a command: !chat gives an agent its own chat.",
+            "!chat gives an agent its own chat.",
+            "!chat in the main chat gives an agent its own chat.",
         ),
         (
             "!spawn repo-wB",
-            "!spawn is not a command: !chat gives an agent its own chat.",
+            "!chat gives an agent its own chat.",
+            "!chat in the main chat gives an agent its own chat.",
         ),
     ] {
+        let name = word.split(' ').next().expect("a word");
         t.tell(word);
-        assert_eq!(t.main().last().expect("one"), said);
+        assert_eq!(
+            t.main().last().expect("one"),
+            &format!("{name} is not a command: {said}")
+        );
         t.tell_in(&chat, word);
-        assert_eq!(t.in_chat(&chat).last().expect("one"), said);
+        assert_eq!(
+            t.in_chat(&chat).last().expect("one"),
+            &format!("{name} is not a command: {said_own}")
+        );
     }
-    assert_eq!(t.bot.state().spawned.keys().collect::<Vec<_>>(), ["wA:p1"]);
+    assert_eq!(
+        t.bot.state().own_chats.keys().collect::<Vec<_>>(),
+        ["wA:p1"]
+    );
     assert_eq!(t.bot.state().away, herdr_matrix::state::Away::On);
     assert!(!t.herdr.calls().iter().any(|c| c[0] == "pane"));
 }
@@ -1453,7 +1520,7 @@ fn configured_agent_gets_its_own_chat_once() {
     t.poll();
     t.poll();
     assert_eq!(rooms_made(&t), before + 1);
-    let chat = t.bot.state().spawned["wN:p1"].clone();
+    let chat = t.bot.state().own_chats["wN:p1"].clone();
     assert_eq!(chat.agent, Some(t.bot.deps().agents[0].cwd.clone()));
     assert!(
         t.main()
@@ -1481,7 +1548,7 @@ fn configured_agent_without_the_chat_setting_gets_none() {
         t.poll();
     }
     assert_eq!(rooms_made(&t), before);
-    assert!(t.bot.state().spawned.is_empty());
+    assert!(t.bot.state().own_chats.is_empty());
 }
 
 #[test]
@@ -1496,7 +1563,7 @@ fn configured_agent_with_the_chat_off_gets_none() {
         t.poll();
     }
     assert_eq!(rooms_made(&t), before);
-    assert!(t.bot.state().spawned.is_empty());
+    assert!(t.bot.state().own_chats.is_empty());
 }
 
 #[test]
@@ -1509,7 +1576,7 @@ fn configured_agent_started_by_hand_gets_its_chat_on_dm() {
         t.poll();
     }
     assert_eq!(rooms_made(&t), before);
-    assert!(t.bot.state().spawned.is_empty());
+    assert!(t.bot.state().own_chats.is_empty());
     t.tell("!chat repo-wA");
     assert_eq!(rooms_made(&t), before + 1);
 }
@@ -1531,7 +1598,7 @@ fn autostart_opens_no_chat_for_an_agent_started_by_hand() {
             .any(|c| c[0] == "workspace" && c[1] == "create")
     );
     assert_eq!(rooms_made(&t), before);
-    assert!(t.bot.state().spawned.is_empty());
+    assert!(t.bot.state().own_chats.is_empty());
 }
 
 #[test]
@@ -1543,9 +1610,9 @@ fn configured_chat_the_owner_left_stays_closed_until_dm() {
     t.poll();
     t.poll();
     let before = rooms_made(&t);
-    let chat = t.bot.state().spawned["wN:p1"].clone();
+    let chat = t.bot.state().own_chats["wN:p1"].clone();
     t.tell_in(&chat, "!leave");
-    assert!(t.bot.state().spawned.is_empty());
+    assert!(t.bot.state().own_chats.is_empty());
     t.poll();
     t.poll();
     assert_eq!(rooms_made(&t), before);
@@ -1558,7 +1625,7 @@ fn configured_chat_the_owner_left_stays_closed_until_dm() {
     }
     assert_eq!(rooms_made(&t), before + 1);
     t.tell("!chat beta");
-    t.tell_in(&t.bot.state().spawned["wN:p1"].clone(), "!leave");
+    t.tell_in(&t.bot.state().own_chats["wN:p1"].clone(), "!leave");
     t.bot.state_mut().left.clear();
     t.poll();
     assert_eq!(rooms_made(&t), before + 3);

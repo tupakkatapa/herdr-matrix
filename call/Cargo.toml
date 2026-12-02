@@ -2,7 +2,7 @@
 name = "herdr-matrix-call"
 version = "0.1.0"
 edition = "2024"
-description = "Voice call helper of herdr-matrix: joins a LiveKit room, plays a WAV file into it and records the first remote participant"
+description = "Voice call helper of herdr-matrix: joins a LiveKit room, hears the owner and plays the answers"
 license = "GPL-3.0-or-later"
 
 [workspace]

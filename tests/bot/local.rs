@@ -140,7 +140,7 @@ fn local_prompt_without_own_chat() {
         vec![c(&["agent", "prompt", "wA:p1", "/compact"])]
     );
     assert!(t.bot.state().pending["wA:p1"].origin.slash);
-    assert!(!t.bot.state().pending["wA:p1"].origin.spawned);
+    assert!(!t.bot.state().pending["wA:p1"].origin.own);
     t.said("wA:p1", &[("u1", "Compacted.")], None);
     t.set("wA:p1", "working");
     t.poll();

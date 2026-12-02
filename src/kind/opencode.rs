@@ -6,15 +6,15 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{Kind, Read, Reader, TAIL, Unread};
+use super::{Cx, Read, Reader, TAIL, Unread};
+use super::{Questions, Turn};
 use crate::files::open_inside;
-use crate::herdr::{Agent, Questions, Turn};
+use crate::herdr::Agent;
 use crate::process::run_bounded;
 
 /// OpenCode's own directory in the data directory
@@ -26,29 +26,28 @@ pub const DATABASE_MAX: u64 = 256 * 1024 * 1024;
 pub const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 /// The longest wait before a database that took too long is read again
 const WAIT_MAX: Duration = Duration::from_mins(1);
-/// How long a read stands for a database that did not change: less than
-/// a tick of the bot, so that a tick reads each database once
-const FRESH: Duration = Duration::from_millis(400);
+/// Reasons the journal keeps saying once; then it may say one again
+const SAID_MAX: usize = 64;
 /// Bytes of a value in the database, such as the input of a tool call
 const VALUE_MAX: usize = 16 * 1024 * 1024;
 /// Texts read of a turn and the turn before, the newest
 const ROWS_MAX: usize = 256;
-/// Bytes of the answer of `sqlite3`: the texts in JSON, each character
-/// at most 6 bytes
+/// Characters of the questions of a turn; more is no question
+const QUESTIONS_MAX: usize = 64 * 1024;
+/// Bytes of the answer of `sqlite3`: the texts and the questions in JSON,
+/// each character at most 6 bytes
 const OUTPUT_MAX: u64 = 8 * TAIL;
 
 /// Reads the session herdr reports, else the newest one of the agent's
 /// folder; a confined agent's newest one in its data directory.
 pub struct OpenCode;
 
-const LABEL: &str = "opencode";
-
 impl Reader for OpenCode {
-    fn label(&self) -> &'static str {
-        LABEL
+    fn variable(&self) -> &'static str {
+        "XDG_DATA_HOME"
     }
 
-    fn turn(&self, agent: &Agent, home: Option<&Path>) -> Read {
+    fn turn(&self, agent: &Agent, dir: &Path, cx: &mut Cx) -> Read {
         let session = if let Some(id) = reported(agent) {
             format!("id = {}", quote(id))
         } else {
@@ -61,30 +60,23 @@ impl Reader for OpenCode {
                 .unwrap_or(cwd);
             format!("directory = {}", quote(cwd))
         };
-        let dir = home.map_or_else(data_dir, default_data_dir).join(DIR);
-        // `home` stands for the variables too
-        let named = home
-            .is_none()
-            .then(|| std::env::var_os("OPENCODE_DB"))
-            .flatten();
-        match database(&dir, named.as_deref()) {
-            Ok(db) => query(&db, &session),
+        let dir = dir.join(DIR);
+        let named = (cx.env)("OPENCODE_DB");
+        match database(&dir, named.as_deref().map(OsStr::new)) {
+            Ok(db) => query(&db, &session, cx),
             Err(tried) => {
-                unread(&dir, &tried);
+                unread(cx, &dir, &tried);
                 Ok(None)
             }
         }
     }
 
-    fn confined_turn(&self, state: &Path) -> Read {
-        let Some(dir) = Kind::parse(LABEL).dir("XDG_DATA_HOME", state) else {
-            return Ok(None);
-        };
+    fn confined_turn(&self, dir: &Path, state: &Path, cx: &mut Cx) -> Read {
         let dir = dir.join(DIR);
         if let Some(db) = newest(databases(&dir).filter(|db| bounded(state, db))) {
-            query(&db, "true")
+            query(&db, "true", cx)
         } else {
-            unread(&dir, FOUND);
+            unread(cx, &dir, FOUND);
             Ok(None)
         }
     }
@@ -157,24 +149,8 @@ fn reported(agent: &Agent) -> Option<&str> {
     agent
         .session
         .as_ref()
-        .filter(|s| s.agent == LABEL && !s.id.is_empty())
+        .filter(|s| s.agent == agent.kind.label() && !s.id.is_empty())
         .map(|s| s.id.as_str())
-}
-
-/// The directory of OpenCode's data directory: `$XDG_DATA_HOME`, else
-/// `~/.local/share`.
-fn data_dir() -> PathBuf {
-    std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .filter(|dir| dir.is_absolute())
-        .unwrap_or_else(|| {
-            default_data_dir(Path::new(&std::env::var_os("HOME").unwrap_or_default()))
-        })
-}
-
-/// The data directory in `home` when its variable is unset.
-fn default_data_dir(home: &Path) -> PathBuf {
-    home.join(".local").join("share")
 }
 
 /// `text` as an SQL string.
@@ -182,8 +158,8 @@ fn quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
 
-/// A text part of the last two turns, or none in a session without one,
-/// with what each row holds of the last turn
+/// What the first row holds of the last turn, or a text part of the last
+/// two turns
 #[derive(Deserialize)]
 struct Row {
     id: Option<String>,
@@ -198,22 +174,6 @@ struct Row {
     waits: Option<u8>,
 }
 
-/// The size and time of change of a database and of its log
-type Stamp = [Option<(u64, SystemTime)>; 2];
-
-/// A turn read, by database and session: what it gave, when, and the
-/// stamp of the database then
-type Reads = HashMap<(PathBuf, String), (Stamp, Instant, Option<Turn>)>;
-
-/// The stamp of `db`.
-fn stamp(db: &Path) -> Stamp {
-    let of = |path: &Path| {
-        let meta = fs::metadata(path).ok()?;
-        Some((meta.len(), meta.modified().ok()?))
-    };
-    [of(db), of(&log_of(db))]
-}
-
 /// The log of `db` in WAL mode.
 fn log_of(db: &Path) -> PathBuf {
     let mut log = db.as_os_str().to_owned();
@@ -221,72 +181,74 @@ fn log_of(db: &Path) -> PathBuf {
     log.into()
 }
 
-/// `read`, at most once in `FRESH` while the database does not change. A
-/// database that took too long is not read again for a while, which grows
-/// with each time out: the read is `Unread` until then.
-fn query(db: &Path, session: &str) -> Read {
-    static READS: LazyLock<Mutex<Reads>> = LazyLock::new(Mutex::default);
-    static WAITS: LazyLock<Mutex<HashMap<PathBuf, (Instant, Duration)>>> =
-        LazyLock::new(Mutex::default);
-    let now = Instant::now();
-    let waited = lock(&WAITS).get(db).copied();
-    if waited.is_some_and(|(until, _)| until > now) {
+/// What the reads of OpenCode's databases keep: by database that took too
+/// long, when it is read again and the wait before that; and the reasons
+/// the journal said, by database.
+#[derive(Default)]
+pub struct Kept {
+    waits: HashMap<PathBuf, (f64, Duration)>,
+    said: HashSet<(PathBuf, String)>,
+}
+
+/// Why a database gave no turn.
+enum Fail {
+    TimedOut,
+    Failed(String),
+}
+
+/// `read` of `db`. A database that took too long is not read again for a
+/// while, which grows with each time out: the read is `Unread` until then.
+fn query(db: &Path, session: &str, cx: &mut Cx) -> Read {
+    guarded(db, cx, || read(db, session))
+}
+
+/// `read`, as `query` guards it.
+fn guarded(db: &Path, cx: &mut Cx, read: impl FnOnce() -> Result<Option<Turn>, Fail>) -> Read {
+    let waited = cx.kept.waits.get(db).copied();
+    if waited.is_some_and(|(until, _)| until > (cx.now)()) {
         return Err(Unread);
     }
-    let key = (db.to_path_buf(), session.to_owned());
-    let stamp = stamp(db);
-    {
-        let mut reads = lock(&READS);
-        reads.retain(|_, (_, at, _)| now.duration_since(*at) < FRESH);
-        if let Some((was, _, turn)) = reads.get(&key)
-            && *was == stamp
-        {
-            return Ok(turn.clone());
-        }
-    }
-    let read = read(db, session);
-    match &read {
+    let why = match read() {
         Ok(turn) => {
-            lock(&WAITS).remove(db);
-            lock(&READS).insert(key, (stamp, now, turn.clone()));
+            cx.kept.waits.remove(db);
+            return Ok(turn);
         }
-        Err(Unread) if now.elapsed() >= QUERY_TIMEOUT => {
+        Err(Fail::Failed(why)) => why,
+        Err(Fail::TimedOut) => {
             let wait = waited
                 .map_or(QUERY_TIMEOUT, |(_, wait)| wait * 2)
                 .min(WAIT_MAX);
-            lock(&WAITS).insert(db.to_path_buf(), (Instant::now() + wait, wait));
+            let until = (cx.now)() + wait.as_secs_f64();
+            cx.kept.waits.insert(db.to_path_buf(), (until, wait));
+            "timed out".to_owned()
         }
-        Err(Unread) => {}
-    }
-    read
-}
-
-/// What `mutex` guards, also after a panic of another holder.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    };
+    unread(cx, db, &why);
+    Err(Unread)
 }
 
 /// The query of the newest main session that matches `session`, an SQL
-/// condition on it, and is not archived: a row for each text of the turn
-/// of the last prompt and of the turn before, the newest up to `TAIL`
-/// bytes, each cut to `TAIL` characters; one row with no text when there
-/// is none. Each row holds the id of the last prompt, the questions of an
-/// open call of the question tool in its turn, and whether the call of
-/// another tool waits for its result.
+/// condition on it, and is not archived: a first row with the id of the
+/// last prompt, the questions of an open call of the question tool in its
+/// turn, cut to `QUESTIONS_MAX` characters, and whether the call of
+/// another tool waits for its result; then a row for each text of the
+/// turn of the last prompt and of the turn before, the newest up to
+/// `TAIL` bytes, each cut to `TAIL` characters.
 ///
 /// A prompt (`p`) is a user message with a text or file of the owner, not
 /// one that OpenCode writes in the owner's place, as at a compaction. An
 /// answer (`a`) belongs to the prompt it answers by `parentID`, or to the
 /// prompt before a message that OpenCode wrote; a summary is no answer. A
-/// view in place of a table reads as no session.
+/// view or a virtual table in place of a plain table reads as no session.
 fn sql(session: &str) -> String {
     format!(
         "PRAGMA trusted_schema = OFF;
          WITH s AS (
            SELECT id FROM session
            WHERE parent_id IS NULL AND time_archived IS NULL AND {session}
-             AND (SELECT count(*) FROM sqlite_schema
-                  WHERE type = 'table' AND name IN ('session', 'message', 'part')) = 3
+             AND (SELECT count(*) FROM pragma_table_list
+                  WHERE schema = 'main' AND type = 'table'
+                    AND name IN ('session', 'message', 'part')) = 3
            ORDER BY time_updated DESC, id DESC LIMIT 1),
          p AS (
            SELECT m.id FROM message m JOIN s ON m.session_id = s.id
@@ -321,19 +283,23 @@ fn sql(session: &str) -> String {
              json_extract(data, '$.state.input.questions') AS questions
            FROM r WHERE NOT earlier AND json_extract(data, '$.type') = 'tool'
              AND json_extract(data, '$.state.status') IN ('pending', 'running'))
-         SELECT n.id, n.text, n.earlier, (SELECT id FROM u) AS prompt,
-           (SELECT questions FROM o WHERE asks LIMIT 1) AS questions,
+         SELECT NULL AS id, NULL AS text, NULL AS earlier, (SELECT id FROM u) AS prompt,
+           substr((SELECT questions FROM o WHERE asks LIMIT 1), 1, {QUESTIONS_MAX}) AS questions,
            EXISTS (SELECT 1 FROM o WHERE NOT asks) AS waits
-         FROM s LEFT JOIN n ON n.newer < {TAIL} ORDER BY n.id;"
+         FROM s
+         UNION ALL
+         SELECT n.id, n.text, n.earlier, NULL, NULL, NULL
+         FROM s JOIN n ON n.newer < {TAIL}
+         ORDER BY id NULLS FIRST;"
     )
 }
 
-/// The turn of `sql(session)` in `db`. None when no session matches or the
-/// database cannot be read; `Unread` when it is busy or `sqlite3` takes
-/// too long. The database may be the agent's own work: it is read only,
-/// without extensions, without functions that its schema names, and with
-/// bounds of time, of the size of a value and of the size of the answer.
-fn read(db: &Path, session: &str) -> Read {
+/// The turn of `sql(session)` in `db`. None when no session matches; a
+/// failure when `sqlite3` fails, takes too long or answers too much. The
+/// database may be the agent's own work: it is read only, without
+/// extensions, without functions that its schema names, and with bounds
+/// of time, of the size of a value and of the size of the answer.
+fn read(db: &Path, session: &str) -> Result<Option<Turn>, Fail> {
     let sql = sql(session);
     let Some(path) = db.to_str() else {
         return Ok(None);
@@ -354,28 +320,16 @@ fn read(db: &Path, session: &str) -> Read {
         Ok(Some(ran)) if ran.code == 0 => ran,
         Ok(Some(ran)) => {
             let why = ran.stderr.lines().next().unwrap_or_default();
-            unread(db, why);
-            return if why.contains("database is locked") {
-                Err(Unread)
-            } else {
-                Ok(None)
-            };
+            return Err(Fail::Failed(why.to_owned()));
         }
-        Ok(None) => {
-            unread(db, "timed out");
-            return Err(Unread);
-        }
-        Err(err) => {
-            unread(db, &err.to_string());
-            return Ok(None);
-        }
+        Ok(None) => return Err(Fail::TimedOut),
+        Err(err) => return Err(Fail::Failed(err.to_string())),
     };
     if ran.stdout.trim().is_empty() {
         return Ok(None);
     }
     let Ok(rows) = serde_json::from_str::<Vec<Row>>(&ran.stdout) else {
-        unread(db, "not a list of rows");
-        return Ok(None);
+        return Err(Fail::Failed("not a list of rows".to_owned()));
     };
     let mut turn = Turn::default();
     if let Some(first) = rows.first() {
@@ -406,32 +360,31 @@ fn read(db: &Path, session: &str) -> Read {
 }
 
 /// A line in the journal says why `db` gives no turn, once for each
-/// database and reason. True when it does.
-fn unread(db: &Path, why: &str) -> bool {
-    /// Pairs kept; then the journal may say one again
-    const KEPT: usize = 64;
-    static SAID: LazyLock<Mutex<HashSet<(PathBuf, String)>>> = LazyLock::new(Mutex::default);
-    let mut said = lock(&SAID);
-    if said.len() >= KEPT {
+/// database and reason.
+fn unread(cx: &mut Cx, db: &Path, why: &str) {
+    let said = &mut cx.kept.said;
+    if said.len() >= SAID_MAX {
         said.clear();
     }
-    let first = said.insert((db.to_path_buf(), why.to_owned()));
-    if first {
-        eprintln!("cannot read OpenCode's database {}: {why}", db.display());
+    if said.insert((db.to_path_buf(), why.to_owned())) {
+        (cx.log)(&format!(
+            "cannot read OpenCode's database {}: {why}",
+            db.display()
+        ));
     }
-    first
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::herdr::{Session, Status};
-    use crate::kind;
+    use crate::kind::{self, Kind};
     use crate::testutil::TempDir;
+    use std::cell::{Cell, RefCell};
     use std::io::{BufRead as _, BufReader, Write as _};
-    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    use std::os::unix::fs::symlink;
     use std::process::{Child, ChildStdout, Command, Stdio};
-    use std::time::Instant;
+    use std::time::SystemTime;
 
     /// The database of the packaged version in the data directory
     const DATABASE: &str = "opencode/opencode-stable.db";
@@ -502,46 +455,52 @@ mod tests {
     fn turn_holds_the_texts_that_ended() {
         let dir = TempDir::new();
         let home = dir.path();
-        let db = default_data_dir(home).join(DATABASE);
+        let db = home.join(".local/share").join(DATABASE);
         fixture(&db);
         let agent = opencode(CWD, None);
-        assert_eq!(kind::turn(&agent, Some(home)), Ok(Some(tool_turn())));
+        assert_eq!(kind::Records::at(home).turn(&agent), Ok(Some(tool_turn())));
         assert_eq!(
-            kind::turn(&opencode(&format!("{CWD}/"), None), Some(home)),
+            kind::Records::at(home).turn(&opencode(&format!("{CWD}/"), None)),
             Ok(Some(tool_turn()))
         );
         assert_eq!(
-            kind::turn(&opencode("/elsewhere", Some(SESSION)), Some(home)),
+            kind::Records::at(home).turn(&opencode("/elsewhere", Some(SESSION))),
             Ok(Some(tool_turn()))
         );
         assert_eq!(
-            kind::turn(&opencode(CWD, Some("ses_other")), Some(home)),
+            kind::Records::at(home).turn(&opencode(CWD, Some("ses_other"))),
             Ok(None)
         );
         assert_eq!(
-            kind::turn(&opencode("/elsewhere", None), Some(home)),
+            kind::Records::at(home).turn(&opencode("/elsewhere", None)),
             Ok(None)
         );
-        assert_eq!(kind::turn(&opencode("/it's", None), Some(home)), Ok(None));
-        assert!(kind::by_folder(&agent));
-        assert!(!kind::by_folder(&opencode(CWD, Some(SESSION))));
+        assert_eq!(
+            kind::Records::at(home).turn(&opencode("/it's", None)),
+            Ok(None)
+        );
+        assert!(OpenCode.by_folder(&agent));
+        assert!(!OpenCode.by_folder(&opencode(CWD, Some(SESSION))));
         sql(
             &db,
             &format!("UPDATE part SET data = json_remove(data, '$.time.end') WHERE id = '{LAST}'"),
         );
         assert_eq!(
-            kind::turn(&agent, Some(home)),
+            kind::Records::at(home).turn(&agent),
             Ok(Some(said(&[(FIRST, READING)], &[PLAIN])))
         );
         message(&db, "msg_9", r#"{"role":"user"}"#, &text("again"));
         assert_eq!(
-            kind::turn(&agent, Some(home)),
+            kind::Records::at(home).turn(&agent),
             Ok(Some(Turn {
                 prompt: Some("msg_9".to_owned()),
                 ..said(&[], &[(FIRST, READING)])
             }))
         );
-        assert_eq!(kind::turn(&agent, Some(&dir.path().join("none"))), Ok(None));
+        assert_eq!(
+            kind::Records::at(&dir.path().join("none")).turn(&agent),
+            Ok(None)
+        );
     }
 
     /// Adds the message `id` to the session of the fixture, with `data`,
@@ -571,7 +530,7 @@ mod tests {
         let db = state.join("data").join(DATABASE);
         fixture(&db);
         make(&db);
-        kind::confined_turn(&Kind::parse(LABEL), &state)
+        kind::Records::at(Path::new("/")).confined(&Kind::parse("opencode"), &state)
     }
 
     /// A `sqlite3` that holds a database open in WAL mode and never
@@ -620,7 +579,7 @@ mod tests {
         let state = dir.path().join("state");
         let db = state.join("data/opencode/opencode.db");
         fixture(&db);
-        let read = || kind::confined_turn(&Kind::parse(LABEL), &state);
+        let read = || kind::Records::at(Path::new("/")).confined(&Kind::parse("opencode"), &state);
         let last = |text: &str| Ok(Some(said(&[(FIRST, READING), (LAST, text)], &[PLAIN])));
         let mut writer = Writer::open(&db);
         let set = |text: &str| {
@@ -632,7 +591,6 @@ mod tests {
         assert!(fs::metadata(log_of(&db)).expect("a log").len() > 0);
         assert_eq!(read(), last("in the log"));
         writer.run(&format!("BEGIN; {}", set("not yet")));
-        std::thread::sleep(FRESH);
         assert_eq!(read(), last("in the log"));
         writer.run("COMMIT;");
         assert_eq!(read(), last("not yet"));
@@ -682,7 +640,7 @@ mod tests {
         let db = state.join("data").join(DATABASE);
         fs::create_dir_all(db.parent().expect("a directory")).expect("mkdir");
         fs::write(&db, fixture).expect("write");
-        kind::confined_turn(&Kind::parse(LABEL), &state)
+        kind::Records::at(Path::new("/")).confined(&Kind::parse("opencode"), &state)
     }
 
     #[test]
@@ -726,7 +684,7 @@ mod tests {
         let state = dir.path().join("state");
         fixture(&state.join("data").join(DATABASE));
         assert_eq!(
-            kind::confined_turn(&Kind::parse("opencode"), &state),
+            kind::Records::at(Path::new("/")).confined(&Kind::parse("opencode"), &state),
             Ok(Some(tool_turn()))
         );
     }
@@ -745,27 +703,29 @@ mod tests {
     fn database_is_the_newest_of_each_release_channel() {
         let dir = TempDir::new();
         let home = dir.path();
-        let opencode_dir = default_data_dir(home).join("opencode");
+        let opencode_dir = home.join(".local/share").join("opencode");
         let agent = opencode(CWD, None);
         let upstream = opencode_dir.join("opencode.db");
         fixture(&upstream);
-        assert_eq!(kind::turn(&agent, Some(home)), Ok(Some(tool_turn())));
+        assert_eq!(kind::Records::at(home).turn(&agent), Ok(Some(tool_turn())));
         let local = opencode_dir.join("opencode-local.db");
         fixture(&local);
         sql(&local, "DELETE FROM part");
         changed(&upstream, 1_000);
         changed(&local, 2_000);
         assert_eq!(
-            kind::turn(&agent, Some(home)).map(|t| t.map(|t| t.messages)),
+            kind::Records::at(home)
+                .turn(&agent)
+                .map(|t| t.map(|t| t.messages)),
             Ok(Some(vec![]))
         );
         fs::write(log_of(&upstream), "").expect("write");
         changed(&log_of(&upstream), 3_000);
-        assert_eq!(kind::turn(&agent, Some(home)), Ok(Some(tool_turn())));
+        assert_eq!(kind::Records::at(home).turn(&agent), Ok(Some(tool_turn())));
         let state = dir.path().join("state");
         fixture(&state.join("data/opencode/opencode.db"));
         assert_eq!(
-            kind::confined_turn(&Kind::parse(LABEL), &state),
+            kind::Records::at(Path::new("/")).confined(&Kind::parse("opencode"), &state),
             Ok(Some(tool_turn()))
         );
     }
@@ -791,31 +751,114 @@ mod tests {
     }
 
     #[test]
+    fn corrupt_database_is_not_read_this_time() {
+        let read = confined(|db| {
+            let mut data = fs::read(db).expect("read");
+            data[4096..].fill(0xA5);
+            fs::write(db, data).expect("write");
+        });
+        assert_eq!(read, Err(Unread));
+    }
+
+    #[test]
+    fn large_question_leaves_the_texts_of_the_turn() {
+        let read = confined(|db| {
+            sql(
+                db,
+                &format!(
+                    "INSERT INTO message VALUES ('msg_9', '{SESSION}', 1, 1, '{}');
+                     INSERT INTO part VALUES ('prt_msg_9', 'msg_9', '{SESSION}', 1, 1,
+                       json_object('type', 'tool', 'tool', 'question', 'state',
+                         json_object('status', 'running', 'input', json_object('questions',
+                           json_array(json_object('question', printf('%.*c', 2000000, 'x'),
+                             'options', json_array()))))));",
+                    answer(PROMPT)
+                ),
+            );
+        });
+        assert_eq!(read, Ok(Some(tool_turn())));
+    }
+
+    #[test]
     fn journal_says_why_once_for_each_database_and_reason() {
+        let lines = RefCell::new(Vec::new());
+        let log = |line: &str| lines.borrow_mut().push(line.to_owned());
+        let mut kept = Kept::default();
+        let cx = &mut Cx {
+            now: &|| 0.0,
+            log: &log,
+            env: &|_| None,
+            kept: &mut kept,
+        };
         let (a, b) = (Path::new("/journal/a.db"), Path::new("/journal/b.db"));
-        assert!(unread(a, "timed out"));
-        assert!(!unread(a, "timed out"));
-        assert!(unread(b, "timed out"));
-        assert!(unread(a, "database is locked"));
+        for (db, why) in [
+            (a, "timed out"),
+            (a, "timed out"),
+            (b, "timed out"),
+            (a, "database is locked"),
+        ] {
+            unread(cx, db, why);
+        }
+        let said = |db: &str, why: &str| format!("cannot read OpenCode's database {db}: {why}");
+        assert_eq!(
+            lines.into_inner(),
+            [
+                said("/journal/a.db", "timed out"),
+                said("/journal/b.db", "timed out"),
+                said("/journal/a.db", "database is locked"),
+            ]
+        );
+    }
+
+    #[test]
+    fn database_that_took_too_long_waits_longer_each_time() {
+        let clock = Cell::new(0.0);
+        let now = || clock.get();
+        let mut kept = Kept::default();
+        let db = Path::new("/w/opencode.db");
+        // What a read at `at` gives, and whether it ran
+        let mut read = |at: f64, slow: bool| {
+            clock.set(at);
+            let mut ran = false;
+            let cx = &mut Cx {
+                now: &now,
+                log: &|_| {},
+                env: &|_| None,
+                kept: &mut kept,
+            };
+            let read = guarded(db, cx, || {
+                ran = true;
+                if slow { Err(Fail::TimedOut) } else { Ok(None) }
+            });
+            (read, ran)
+        };
+        assert_eq!(read(0.0, true), (Err(Unread), true));
+        assert_eq!(read(1.9, false), (Err(Unread), false));
+        assert_eq!(read(2.0, true), (Err(Unread), true));
+        assert_eq!(read(5.9, false), (Err(Unread), false));
+        assert_eq!(read(6.0, false), (Ok(None), true));
+        assert_eq!(read(6.0, true), (Err(Unread), true));
+        assert_eq!(read(8.0, false), (Ok(None), true));
+        let mut at = 8.0;
+        for _ in 0..10 {
+            assert_eq!(read(at, true), (Err(Unread), true));
+            at += WAIT_MAX.as_secs_f64();
+        }
+        assert_eq!(read(at - 0.1, false), (Err(Unread), false));
+        assert_eq!(read(at, false), (Ok(None), true));
     }
 
     /// Makes a database from a scratch directory and the database's path
     type Make = Box<dyn Fn(&Path, &Path)>;
 
-    /// How long a confined agent takes to give no turn when `make` made its
-    /// database.
-    fn hostile(make: &Make) -> Duration {
+    /// What a confined agent reads when `make` made its database.
+    fn hostile(make: &Make) -> Read {
         let dir = TempDir::new();
         let state = dir.path().join("state");
         let db = state.join("data").join(DATABASE);
         fs::create_dir_all(db.parent().expect("a directory")).expect("mkdir");
         make(dir.path(), &db);
-        let started = Instant::now();
-        assert_eq!(
-            kind::confined_turn(&Kind::parse("opencode"), &state),
-            Ok(None)
-        );
-        started.elapsed()
+        kind::Records::at(Path::new("/")).confined(&Kind::parse("opencode"), &state)
     }
 
     /// The fixture with each text part made as it is read, `bytes` long.
@@ -838,27 +881,27 @@ mod tests {
     }
 
     #[test]
-    fn generated_texts_give_a_bounded_turn_in_time() {
-        for bytes in [80_000_000, 900_000] {
+    fn generated_texts_give_a_bounded_turn() {
+        let read = |bytes| {
             let dir = TempDir::new();
             let state = dir.path().join("state");
             generated(&state.join("data").join(DATABASE), bytes);
-            let started = Instant::now();
-            let read = kind::confined_turn(&Kind::parse(LABEL), &state);
-            let took = started.elapsed();
-            let size: usize = read
-                .iter()
-                .flatten()
-                .flat_map(|t| t.messages.iter().chain(&t.earlier))
-                .map(|(_, text)| text.len())
-                .sum();
-            assert!(
-                took < QUERY_TIMEOUT && size as u64 <= TAIL,
-                "{bytes}: {took:?}, {size} bytes"
-            );
-        }
+            kind::Records::at(Path::new("/")).confined(&Kind::parse("opencode"), &state)
+        };
+        assert_eq!(read(80_000_000), Err(Unread));
+        let turn = read(900_000).expect("read").expect("a turn");
+        let size: usize = turn
+            .messages
+            .iter()
+            .chain(&turn.earlier)
+            .map(|(_, text)| text.len())
+            .sum();
+        assert!(size > 0 && size as u64 <= TAIL, "{size} bytes");
     }
 
+    /// The one test on the wall clock: `sqlite3` takes longer than
+    /// `QUERY_TIMEOUT`. The clock of the reads stands still, so the second
+    /// read comes before the wait ends.
     #[test]
     fn slow_database_is_not_read_again_at_once() {
         let dir = TempDir::new();
@@ -872,48 +915,33 @@ mod tests {
                (WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 100)
                 SELECT n FROM r)",
         );
-        let opencode = Kind::parse(LABEL);
-        assert_eq!(kind::confined_turn(&opencode, &state), Err(Unread));
-        let started = Instant::now();
-        assert_eq!(kind::confined_turn(&opencode, &state), Err(Unread));
-        assert!(
-            started.elapsed() < QUERY_TIMEOUT / 4,
-            "{:?}",
-            started.elapsed()
-        );
-    }
-
-    #[test]
-    fn database_that_did_not_change_is_read_once_a_tick() {
-        let dir = TempDir::new();
-        let home = dir.path();
-        let db = default_data_dir(home).join(DATABASE);
+        let opencode = Kind::parse("opencode");
+        let mut records = kind::Records::at(Path::new("/"));
+        assert_eq!(records.confined(&opencode, &state), Err(Unread));
         fixture(&db);
-        let agent = opencode(CWD, None);
-        assert_eq!(kind::turn(&agent, Some(home)), Ok(Some(tool_turn())));
-        let readable = fs::metadata(&db).expect("stat").permissions();
-        fs::set_permissions(&db, fs::Permissions::from_mode(0o000)).expect("chmod");
-        assert_eq!(kind::turn(&agent, Some(home)), Ok(Some(tool_turn())));
-        std::thread::sleep(FRESH);
-        assert_eq!(kind::turn(&agent, Some(home)), Ok(None));
-        fs::set_permissions(&db, readable).expect("chmod");
+        assert_eq!(records.confined(&opencode, &state), Err(Unread));
+        assert_eq!(
+            kind::Records::at(Path::new("/")).confined(&opencode, &state),
+            Ok(Some(tool_turn()))
+        );
     }
 
+    /// A query on a table without its columns does not start.
     #[test]
-    fn hostile_database_gives_no_turn_and_no_hang() {
-        let endless = format!(
-            "DROP TABLE part; CREATE VIEW part AS
-             WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r)
-             SELECT 'prt_' || n AS id, 'msg_9' AS message_id, '{SESSION}' AS session_id,
-               0 AS time_created, 0 AS time_updated,
-               '{{\"type\":\"text\",\"text\":\"x\",\"time\":{{\"end\":1}}}}' AS data FROM r"
-        );
-        let cases: [(&str, Make); 8] = [
+    fn hostile_database_of_another_schema_is_not_read() {
+        let cases: [(&str, Make); 3] = [
             (
-                "a view in place of a table",
-                Box::new(move |_, db| {
+                "a zipfile table in place of a table",
+                Box::new(|root, db| {
                     fixture(db);
-                    sql(db, &endless);
+                    let zip = root.join("owner.zip");
+                    let zip = zip.display();
+                    sql(
+                        db,
+                        &format!(
+                            "DROP TABLE part; CREATE VIRTUAL TABLE part USING zipfile('{zip}')"
+                        ),
+                    );
                 }),
             ),
             (
@@ -925,6 +953,43 @@ mod tests {
                 Box::new(|_, db| {
                     fixture(db);
                     sql(db, "ALTER TABLE part DROP COLUMN data");
+                }),
+            ),
+        ];
+        for (what, make) in cases {
+            assert_eq!(hostile(&make), Err(Unread), "{what}");
+        }
+    }
+
+    /// Each one ends at once: a read that took too long is `Unread`.
+    #[test]
+    fn hostile_database_gives_no_turn() {
+        let endless = format!(
+            "DROP TABLE part; CREATE VIEW part AS
+             WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r)
+             SELECT 'prt_' || n AS id, 'msg_9' AS message_id, '{SESSION}' AS session_id,
+               0 AS time_created, 0 AS time_updated,
+               '{{\"type\":\"text\",\"text\":\"x\",\"time\":{{\"end\":1}}}}' AS data FROM r"
+        );
+        let cases: [(&str, Make); 7] = [
+            (
+                "a view in place of a table",
+                Box::new(move |_, db| {
+                    fixture(db);
+                    sql(db, &endless);
+                }),
+            ),
+            (
+                "a virtual table with the columns of a table",
+                Box::new(|_, db| {
+                    fixture(db);
+                    sql(
+                        db,
+                        "ALTER TABLE part RENAME TO part0;
+                         CREATE VIRTUAL TABLE part USING fts5(id, message_id, session_id,
+                           time_created, time_updated, data);
+                         INSERT INTO part SELECT * FROM part0; DROP TABLE part0;",
+                    );
                 }),
             ),
             (
@@ -974,8 +1039,7 @@ mod tests {
             ),
         ];
         for (what, make) in cases {
-            let took = hostile(&make);
-            assert!(took < QUERY_TIMEOUT, "{what}: {took:?}");
+            assert_eq!(hostile(&make), Ok(None), "{what}");
         }
     }
 }

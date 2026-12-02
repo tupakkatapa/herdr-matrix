@@ -50,17 +50,17 @@ impl Bot {
                 Err(err) => failed.push((&media.name, err)),
             }
         }
-        let contact = to.contact().map(str::to_owned);
+        let own_pane = to.own_pane().map(str::to_owned);
         if !part.paths.is_empty() {
             let thread = self.here.thread();
             let held = self.held(to);
             held.parts.push(part);
             held.thread = thread;
         }
-        self.untaken(&failed, unread, items.len() + unread, contact.as_deref())
+        self.untaken(&failed, unread, items.len() + unread, own_pane.as_deref())
     }
 
-    /// Tells the owner in the chat of `contact` which items of a gallery
+    /// Tells the owner in the chat of `own_pane` which items of a gallery
     /// of `total` could not be taken, and why, in one message: those that
     /// `failed`, and the `unread` ones of a kind the bot cannot read.
     pub(super) fn untaken(
@@ -68,7 +68,7 @@ impl Bot {
         failed: &[(&String, Error)],
         unread: usize,
         total: usize,
-        contact: Option<&str>,
+        own_pane: Option<&str>,
     ) -> Result<()> {
         let mut lines: Vec<String> = Vec::new();
         for (name, err) in failed {
@@ -77,7 +77,7 @@ impl Bot {
         }
         if unread > 0 {
             let s = if unread > 1 { "s" } else { "" };
-            let pane = contact.map(|pane| format!("{pane} ")).unwrap_or_default();
+            let pane = own_pane.map(|pane| format!("{pane} ")).unwrap_or_default();
             self.log(&format!("{pane}unread {unread} gallery item{s}"));
             lines.push(format!("- {unread} item{s} of a kind I cannot read"));
         }
@@ -90,7 +90,7 @@ impl Bot {
         } else {
             format!("Could not take {n} of the {total} files:")
         };
-        let chat = contact.and_then(|c| self.state.spawned.get(c)).cloned();
+        let chat = own_pane.and_then(|c| self.state.own_chats.get(c)).cloned();
         self.say(
             &format!("{head}\n{}", lines.join("\n")),
             To::chat(chat.as_ref()),
@@ -120,6 +120,7 @@ impl Bot {
     /// Hands over the files from the chat for which no more came in
     /// `FILES_WAIT`.
     pub fn hand_over_files(&mut self) {
+        self.begin();
         let now = self.now();
         self.hand_over(|held| due(now, held.at, FILES_WAIT));
     }
@@ -133,15 +134,15 @@ impl Bot {
         for held in now {
             let chat = held
                 .to
-                .contact()
-                .map(|pane| self.state.spawned.get(pane).cloned().ok_or(()));
+                .own_pane()
+                .map(|pane| self.state.own_chats.get(pane).cloned().ok_or(()));
             // An own chat that ended takes nothing
             let Ok(chat) = chat.transpose() else {
                 continue;
             };
             self.here = Here::of(held.thread.clone());
             if let Err(err) = self.hand(&held, chat.as_ref()) {
-                self.failed("take the file", &err, chat.as_ref());
+                self.failed("take the file", &err, To::chat(chat.as_ref()));
             }
             self.here = Here::Turn;
         }
@@ -274,7 +275,7 @@ impl Bot {
     /// pane `to`.
     pub(in crate::bot) fn move_held(&mut self, from: &str, to: &str) {
         for held in &mut self.held_files {
-            if held.to.contact() == Some(from) {
+            if held.to.own_pane() == Some(from) {
                 held.to = Holder::Own(to.to_owned());
             }
         }

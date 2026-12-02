@@ -1,12 +1,12 @@
 //! The bot: one chat with the owner, attached to one agent at a time, and
-//! a chat of its own for each agent made a contact.
+//! an own chat for each agent the owner gives one.
 
 mod call;
 mod choice;
 mod commands;
-mod contacts;
 mod inbound;
 mod onboard;
+mod own_chats;
 mod poll;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -18,8 +18,9 @@ use indexmap::{IndexMap, IndexSet};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::herdr::{self, Agent, Herdr, RunHerdr, Status, Turn};
-use crate::kind::{self, Kind};
+use crate::herdr::{self, Agent, Herdr, RunHerdr, Status};
+use crate::kind::Turn;
+use crate::kind::{self, Kind, Unread};
 use crate::matrix::{Api as _, As, Matrix};
 use crate::render::{EVENT_MAX, chunks, cut, escape, md, plain, screen_size, size};
 use crate::state::{Away, Chat, State, Store, Thread};
@@ -73,7 +74,7 @@ pub type Transcribe = Box<dyn Fn(&Path) -> Result<String>>;
 /// A text spoken, as `Audio` asks, and its length in ms
 pub type Speak = Box<dyn Fn(&str, Audio) -> Result<(Vec<u8>, u64)>>;
 /// What an agent did since the last prompt, read from its own record
-pub type Answer = Box<dyn Fn(&Agent) -> kind::Read>;
+pub type Answer = Box<dyn FnMut(&kind::Ask) -> kind::Read>;
 
 /// How the own chat of the agent working in `cwd` looks; each unset part
 /// is as for any agent.
@@ -84,7 +85,7 @@ pub struct AgentSettings {
     /// What `!new` starts there, and what runs in its sandbox
     pub kind: Kind,
     pub name: Option<String>,
-    /// The bot's name before the agent's, in place of `spawn_prefix`
+    /// The bot's name before the agent's, in place of `own_chat_prefix`
     pub prefix: Option<bool>,
     pub avatar: Option<PathBuf>,
     pub sandbox: Option<Sandbox>,
@@ -132,10 +133,10 @@ pub struct Deps {
     pub name: Option<String>,
     /// The bot's picture
     pub avatar: Option<PathBuf>,
-    /// The picture of an agent's own contact
-    pub spawn_avatar: Option<PathBuf>,
-    /// `name` before an agent's in the name of its contact
-    pub spawn_prefix: bool,
+    /// The picture of the user of an agent's own chat
+    pub own_chat_avatar: Option<PathBuf>,
+    /// `name` before an agent's in the name of the user of its own chat
+    pub own_chat_prefix: bool,
     /// Where `herdr-matrix prompt` queues prompts from the machine
     pub inbox: Option<PathBuf>,
     /// Where `herdr-matrix send` queues files of the agents
@@ -144,7 +145,7 @@ pub struct Deps {
     pub reactions: Option<PathBuf>,
     pub agents: Vec<AgentSettings>,
     /// Calls the owner starts, which the bot joins; none leaves them alone
-    pub calls: Option<crate::call::Calls>,
+    pub calls: Option<crate::helper::Calls>,
 }
 
 impl Default for Deps {
@@ -158,7 +159,10 @@ impl Default for Deps {
                     .duration_since(UNIX_EPOCH)
                     .map_or(0.0, |d| d.as_secs_f64())
             }),
-            answer: Box::new(|a| kind::turn(a, None)),
+            answer: {
+                let mut records = kind::Records::from_env();
+                Box::new(move |ask| records.read(ask))
+            },
             transcribe: None,
             speak: None,
             speak_ready: Box::new(|| true),
@@ -167,8 +171,8 @@ impl Default for Deps {
             workspace: Path::new(&home).join("Workspace"),
             name: None,
             avatar: None,
-            spawn_avatar: None,
-            spawn_prefix: true,
+            own_chat_avatar: None,
+            own_chat_prefix: true,
             inbox: None,
             uploads: None,
             reactions: None,
@@ -276,6 +280,14 @@ impl Here {
     }
 }
 
+/// What the record of each pane read in this tick.
+#[derive(Default)]
+struct Turns {
+    read: HashMap<String, kind::Read>,
+    /// True during a tick
+    ticking: bool,
+}
+
 /// A step that failed: how often in a row, when last, and what it said.
 #[derive(Default)]
 struct Retry {
@@ -373,7 +385,7 @@ pub struct Bot {
     statuses: Option<IndexMap<String, Status>>,
     reported: IndexMap<String, Option<String>>,
     last_poll: Option<f64>,
-    was_afk: bool,
+    was_away: bool,
     /// Panes with an own chat missing from the agent list: polls and since
     missing: IndexMap<String, (u32, f64)>,
     /// Agents a failure kept out of the sweep when away began
@@ -385,7 +397,7 @@ pub struct Bot {
     profiled: bool,
     /// Transaction ids of messages not yet out whole, by what they send
     txns: IndexMap<String, String>,
-    /// The sha256 of each contact picture read in this run, by its path
+    /// The sha256 of each own chat picture read in this run, by its path
     digests: HashMap<PathBuf, String>,
     /// Files from the chat that wait for more
     held_files: Vec<inbound::Held>,
@@ -400,6 +412,9 @@ pub struct Bot {
     unqueued: Vec<crate::inbox::Prompt>,
     /// The agents herdr listed last
     listed: Vec<Agent>,
+    /// The last turn read of each pane whose record was read
+    last_read: HashMap<String, Turn>,
+    turns: Turns,
     /// Steps that failed, by what the journal calls them
     retries: IndexMap<String, Retry>,
     /// The name of the bot in the main chat as last set
@@ -487,7 +502,7 @@ impl Bot {
             statuses: None,
             reported: IndexMap::new(),
             last_poll: None,
-            was_afk: state.away == Away::On,
+            was_away: state.away == Away::On,
             missing: IndexMap::new(),
             unswept: BTreeSet::new(),
             typing: BTreeMap::new(),
@@ -501,6 +516,8 @@ impl Bot {
             prompts_taken: None,
             unqueued: Vec::new(),
             listed: Vec::new(),
+            last_read: HashMap::new(),
+            turns: Turns::default(),
             retries: IndexMap::new(),
             nicked: None,
             purged: None,
@@ -570,7 +587,7 @@ impl Bot {
         let away = if self.away() { "on" } else { "off" };
         self.log(&format!(
             "started: contacts {}, attached {}, away {away}",
-            self.state.spawned.len(),
+            self.state.own_chats.len(),
             self.state.attached.as_deref().unwrap_or("none"),
         ));
     }
@@ -642,7 +659,7 @@ impl Bot {
                     i + 1,
                     a.name,
                     doing(&a.status),
-                    if self.state.spawned.contains_key(&a.pane_id) {
+                    if self.state.own_chats.contains_key(&a.pane_id) {
                         "  (own chat)"
                     } else {
                         ""
@@ -685,7 +702,8 @@ impl Bot {
             return Ok(Some(a));
         }
         if number {
-            self.ask_which(&format!("No agent {query} in the last list."), agents)?;
+            let head = format!("No agent {query} in the last list.");
+            self.ask_which(&head, agents, To::default().quiet())?;
             return Ok(None);
         }
         let head = match herdr::find(agents, query) {
@@ -694,15 +712,15 @@ impl Bot {
             Err(0) => format!("No agent matches \"{query}\". {which} one?"),
             Err(n) => format!("\"{query}\" matches {n} agents. {which} one?"),
         };
-        self.ask_which(&head, agents)?;
+        self.ask_which(&head, agents, To::default().quiet())?;
         Ok(None)
     }
 
-    /// Asks in the main chat which agent, under the list of them.
-    fn ask_which(&mut self, head: &str, agents: &[Agent]) -> Result<()> {
+    /// Asks which agent, under the list of them, `to` the main chat.
+    fn ask_which(&mut self, head: &str, agents: &[Agent], to: To) -> Result<()> {
         let listing = self.listing(agents);
         self.numbered = agents.iter().map(|a| a.pane_id.clone()).collect();
-        self.say(head, To::default().screen(&listing))?;
+        self.say(head, to.screen(&listing))?;
         Ok(())
     }
 
@@ -728,11 +746,20 @@ impl Bot {
     /// the chat that no more joined, and a herdr poll when one is due, so a
     /// homeserver that answers /sync at once does not spin herdr. While a
     /// turn is under way, each tick polls. While herdr fails, its polls come
-    /// further apart.
+    /// further apart. A tick reads the record of each agent once.
     ///
     /// # Errors
     /// When Matrix fails.
     pub fn tick(&mut self) -> Result<()> {
+        self.turns.read.clear();
+        self.turns.ticking = true;
+        let ticked = self.tick_steps();
+        self.turns.ticking = false;
+        ticked
+    }
+
+    /// The steps of `tick`.
+    fn tick_steps(&mut self) -> Result<()> {
         self.start_calls();
         if !self.profiled {
             self.profiled = self.retry("profile", RETRY_MAX, Self::profile);
@@ -771,9 +798,8 @@ impl Bot {
     }
 
     /// Runs `step` unless it failed lately: after a failure it waits
-    /// `RETRY_FIRST`, twice as long after each next one, `max` at most. A
-    /// failure is logged when it differs from the one before. True when
-    /// it ran and did not fail.
+    /// `RETRY_FIRST`, twice as long after each next one, `max` at most.
+    /// True when it ran and did not fail.
     fn retry(
         &mut self,
         label: &str,
@@ -783,8 +809,16 @@ impl Bot {
         if self.waits(label, max) {
             return false;
         }
-        let now = self.now();
-        let err = match step(self) {
+        let at = self.now();
+        let result = step(self);
+        self.record(label, at, result)
+    }
+
+    /// Keeps the result of the step `label`, run at `at`, for `waits`. A
+    /// failure is logged when it differs from the one before. True when it
+    /// did not fail.
+    fn record(&mut self, label: &str, at: f64, result: Result<()>) -> bool {
+        let err = match result {
             Ok(()) => {
                 if self.retries.shift_remove(label).is_some() {
                     self.log(&format!("{label}: ok again"));
@@ -796,7 +830,7 @@ impl Bot {
         let said = err.to_string();
         let r = self.retries.entry(label.to_owned()).or_default();
         r.failures += 1;
-        r.at = now;
+        r.at = at;
         if r.said != said {
             r.said = said;
             self.log(&format!("error: {label}: {err}"));
@@ -847,9 +881,7 @@ impl Bot {
         let content = json!({"msgtype": if to.quiet { "m.notice" } else { "m.text" },
             "body": body, "format": "org.matrix.custom.html", "formatted_body": html});
         let key = format!("{} {content}", to.chat.map_or("", |c| c.room.as_str()));
-        let sent = self.send(&content, to, &key)?;
-        self.txns.shift_remove(&key);
-        Ok(sent)
+        self.send_once(&key, |bot, txn| bot.send(&content, to, txn))
     }
 
     /// `say`; the id of each message, in order.
@@ -857,7 +889,10 @@ impl Bot {
         self.say_mentioning(text, to, None)
     }
 
-    /// `say_all`; the last message mentions `user`, if any.
+    /// `say_all`; the last message mentions `user`, if any. A message tried
+    /// again after a failure, until all its parts are out, keeps the
+    /// transaction id of each part, so the homeserver drops what it stored
+    /// already.
     fn say_mentioning(&mut self, text: &str, to: To, user: Option<&str>) -> Result<Vec<String>> {
         let mut parts: Vec<(String, Option<String>)> =
             chunks(text).into_iter().map(|p| (p, None)).collect();
@@ -898,7 +933,8 @@ impl Bot {
                 content["m.mentions"] = json!({"user_ids": [user]});
             }
             let key = format!("{} {i} {content}", to.chat.map_or("", |c| c.room.as_str()));
-            let sent = self.send(&content, to, &key);
+            let txn = self.txn(&key);
+            let sent = self.send(&content, to, &txn);
             keys.push(key);
             events.extend(sent?);
         }
@@ -910,11 +946,8 @@ impl Bot {
 
     /// Sends an event, in the thread `to` names, else in the thread of the
     /// event of the owner the bot handles, else in the thread of the turn
-    /// of the agent in its pane; a reply when `to` names the event. A send
-    /// tried again after a failure, until its whole message is out, keeps
-    /// its transaction id under `key`, so the homeserver drops what it
-    /// stored already.
-    fn send(&mut self, content: &Value, to: To, key: &str) -> Result<Option<String>> {
+    /// of the agent in its pane; a reply when `to` names the event.
+    fn send(&mut self, content: &Value, to: To, txn: &str) -> Result<Option<String>> {
         let (room, by) = self.room(to.chat)?;
         let thread = match (to.thread, &self.here) {
             (Some(thread), _) | (None, Here::Thread(thread)) => Some(thread.clone()),
@@ -929,8 +962,7 @@ impl Bot {
         } else if let Some(reply) = to.reply {
             content["m.relates_to"] = json!({"m.in_reply_to": {"event_id": reply}});
         }
-        let txn = self.txn(key);
-        let event = self.matrix.send(&room, by, &txn, &content)?;
+        let event = self.matrix.send(&room, by, txn, &content)?;
         if let (Some(thread), Some(event)) = (thread, &event) {
             self.threads.insert(event.clone(), thread);
             while self.threads.len() > SENT_MAX {
@@ -970,9 +1002,25 @@ impl Bot {
         txn
     }
 
+    /// Runs `step` with the transaction id kept under `key`, and forgets
+    /// the id unless the step failed in a way that may pass: a step tried
+    /// again keeps its id, so the homeserver drops what it stored already.
+    fn send_once<T>(
+        &mut self,
+        key: &str,
+        step: impl FnOnce(&mut Self, &str) -> Result<T>,
+    ) -> Result<T> {
+        let txn = self.txn(key);
+        let result = step(self, &txn);
+        if !result.as_ref().is_err_and(Error::transient) {
+            self.txns.shift_remove(key);
+        }
+        result
+    }
+
     /// True when an agent speaks without its name: the attached one, and
     /// any agent in its own chat.
-    fn own_voice(&self, a: &Agent, agents: &[Agent], chat: Option<&Chat>) -> bool {
+    fn speaks_unnamed(&self, a: &Agent, agents: &[Agent], chat: Option<&Chat>) -> bool {
         chat.is_some()
             || (!agents.is_empty()
                 && self
@@ -985,7 +1033,7 @@ impl Bot {
     /// and with `hint` says how to answer it. The id of each message.
     fn post(&mut self, a: &Agent, note: &str, how: Post) -> Result<Vec<String>> {
         let mut head = format!("**{}** {note}", a.name).trim_end().to_owned();
-        if self.own_voice(a, how.agents, how.chat) {
+        if self.speaks_unnamed(a, how.agents, how.chat) {
             let mut chars = note.chars();
             head = chars
                 .next()
@@ -1009,49 +1057,70 @@ impl Bot {
     }
 
     /// What the agent did since the last prompt; a confined agent cannot
-    /// tell herdr its session, so its newest session file is the one.
-    fn turn(&self, a: &Agent) -> Turn {
-        self.read_turn(a).ok().flatten().unwrap_or_default()
+    /// tell herdr its session, so its newest session file is the one. A
+    /// record not read this time gives the turn read before.
+    fn turn(&mut self, a: &Agent) -> Turn {
+        match self.read_turn(a) {
+            Ok(turn) => turn.unwrap_or_default(),
+            Err(Unread) => self.last_read.get(&a.pane_id).cloned().unwrap_or_default(),
+        }
     }
 
     /// `turn`; None for an agent without a reader, `Unread` for a record
-    /// not read this time. An agent herdr reports no session of is read
-    /// from the newest session file of its folder; two such agents in one
-    /// folder would read one file, and get none.
-    fn read_turn(&self, a: &Agent) -> kind::Read {
-        let others: Vec<&Agent> = self
+    /// not read this time. A tick reads each record once.
+    fn read_turn(&mut self, a: &Agent) -> kind::Read {
+        if let Some(read) = self.turns.read.get(&a.pane_id) {
+            return read.clone();
+        }
+        let read = self.read_record(a);
+        if let Ok(Some(turn)) = &read {
+            self.last_read.insert(a.pane_id.clone(), turn.clone());
+        }
+        self.turns.read.insert(a.pane_id.clone(), read.clone());
+        read
+    }
+
+    /// Starts a step that reads the agents' records: outside a tick, each
+    /// one reads them anew.
+    fn begin(&mut self) {
+        if !self.turns.ticking {
+            self.turns.read.clear();
+        }
+    }
+
+    /// `read_turn`, from the record, beside the agents herdr listed last
+    /// in the same folder.
+    fn read_record(&mut self, a: &Agent) -> kind::Read {
+        let same = |b: &Agent| {
+            a.cwd
+                .as_deref()
+                .zip(b.cwd.as_deref())
+                .is_some_and(|(x, y)| same_dir(x, y))
+        };
+        let siblings: Vec<&Agent> = self
             .listed
             .iter()
-            .filter(|b| b.pane_id != a.pane_id)
-            .filter(|b| {
-                a.cwd
-                    .as_deref()
-                    .zip(b.cwd.as_deref())
-                    .is_some_and(|(x, y)| same_dir(x, y))
-            })
+            .filter(|b| b.pane_id != a.pane_id && same(b))
             .collect();
-        let settings = self.agent_settings(a);
-        if let Some((kind, sandbox)) =
-            settings.and_then(|s| s.sandbox.as_ref().map(|sandbox| (&s.kind, sandbox)))
-        {
-            if others.is_empty() {
-                return kind::confined_turn(kind, &sandbox.state);
-            }
-            if a.session.is_none() {
-                return if others.iter().any(|b| b.session.is_none()) {
-                    Ok(None)
-                } else {
-                    kind::confined_turn(kind, &sandbox.state)
-                };
-            }
-        } else if kind::by_folder(a)
-            && others
-                .iter()
-                .any(|b| b.kind == a.kind && kind::by_folder(b))
-        {
-            return Ok(None);
-        }
-        (self.deps.answer)(a)
+        let confined = self
+            .deps
+            .agents
+            .iter()
+            .find(|s| a.cwd.as_deref().is_some_and(|cwd| same_dir(&s.cwd, cwd)))
+            .and_then(|s| {
+                let sandbox = s.sandbox.as_ref()?;
+                Some(kind::Confined {
+                    kind: &s.kind,
+                    state: &sandbox.state,
+                })
+            });
+        (self.deps.answer)(&kind::Ask {
+            agent: a,
+            confined,
+            siblings: &siblings,
+            now: &*self.deps.now,
+            log: &*self.deps.log,
+        })
     }
 
     /// The sandbox of the agent working in the directory of `a`.

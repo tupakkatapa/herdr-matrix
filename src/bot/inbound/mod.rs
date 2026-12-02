@@ -16,15 +16,13 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use super::contacts::Why;
+use super::own_chats::Why;
 use super::{Bot, Here, RETRY_MAX, SENT_MAX, STALE, SYNC_TURN, To, due};
 use crate::matrix::{Api as _, As, ENCRYPTED, Inbound, Media, SYNC_WAIT, Sync, What};
 use crate::state::{Chat, Thread};
 use crate::{Error, Result};
 use held::files_prompt;
 use helpers::fold_edits;
-
-pub(super) use helpers::transient;
 
 /// What a message from the chat became for its agent, or what a note of
 /// the owner tells it.
@@ -143,7 +141,7 @@ enum Holder {
 
 impl Holder {
     /// The pane whose own chat they came from; none for the main chat.
-    fn contact(&self) -> Option<&str> {
+    fn own_pane(&self) -> Option<&str> {
         match self {
             Self::Main(_) => None,
             Self::Own(pane) => Some(pane),
@@ -230,13 +228,14 @@ struct Message<'a> {
 
 impl Bot {
     /// New messages in the chat, then in each agent's own chat; an agent's
-    /// contact sees only its own room. The first sync of a chat skips
+    /// own chat user sees only its own room. The first sync of a chat skips
     /// history. While a turn is under way, the wait is short. The calls are
     /// kept up after it, whether it failed or not.
     ///
     /// # Errors
     /// When Matrix or herdr fails.
     pub fn sync(&mut self) -> Result<()> {
+        self.begin();
         let synced = self.sync_chats();
         self.keep_calls();
         synced
@@ -279,9 +278,9 @@ impl Bot {
         if !moved && self.state.control.is_some() {
             self.calls(&resp, None)?;
         }
-        let panes: Vec<String> = self.state.spawned.keys().cloned().collect();
+        let panes: Vec<String> = self.state.own_chats.keys().cloned().collect();
         for pane in panes {
-            let Some(chat) = self.state.spawned.get(&pane).cloned() else {
+            let Some(chat) = self.state.own_chats.get(&pane).cloned() else {
                 continue;
             };
             let fresh = chat.since.is_none();
@@ -309,13 +308,13 @@ impl Bot {
             } else {
                 resp.inbound(&chat.room, &self.deps.owner)
             };
-            if let Some(chat) = self.state.spawned.get_mut(&pane) {
+            if let Some(chat) = self.state.own_chats.get_mut(&pane) {
                 chat.since = Some(resp.next_batch.clone());
             }
             if (fresh || !todo.is_empty())
                 && let Err(err) = self.save()
             {
-                if let Some(saved) = self.state.spawned.get_mut(&pane) {
+                if let Some(saved) = self.state.own_chats.get_mut(&pane) {
                     saved.since = chat.since;
                 }
                 return Err(err);
@@ -373,7 +372,7 @@ impl Bot {
     /// the agent in `pane`. The answers to each go to its thread; those to a
     /// reaction go to the thread of the message it is on.
     fn act(&mut self, todo: &[Inbound], pane: Option<&str>) {
-        let chat = pane.and_then(|p| self.state.spawned.get(p)).cloned();
+        let chat = pane.and_then(|p| self.state.own_chats.get(p)).cloned();
         let chat = chat.as_ref();
         let room = chat.map_or_else(|| self.state.control.clone(), |c| Some(c.room.clone()));
         if let Some(room) = room {
@@ -404,7 +403,7 @@ impl Bot {
         fold_edits(&mut fresh);
         for ev in &fresh {
             if let Some(pane) = pane
-                && !self.state.spawned.contains_key(pane)
+                && !self.state.own_chats.contains_key(pane)
             {
                 return;
             }
@@ -412,7 +411,7 @@ impl Bot {
                 ev.what,
                 What::File(_) | What::Files { .. } | What::Redaction { .. }
             ) {
-                self.hand_over(|held| held.to.contact() == pane);
+                self.hand_over(|held| held.to.own_pane() == pane);
             }
             self.here = Here::of(match &ev.what {
                 What::Reaction { target, .. } => {
@@ -450,22 +449,22 @@ impl Bot {
                     What::Redaction { .. } => "pass on the deletion",
                     What::Unread(_) | What::Unanswered => "answer the message",
                 };
-                self.failed(verb, &err, chat);
+                self.failed(verb, &err, To::chat(chat));
             }
             self.here = Here::Turn;
         }
     }
 
     /// Logs a failure, and says it in the chat with what to do about it.
-    pub(super) fn failed(&mut self, verb: &str, err: &Error, chat: Option<&Chat>) {
+    pub(super) fn failed(&mut self, verb: &str, err: &Error, to: To) {
         self.log(&format!("error: {err}"));
-        self.notice(&failure(verb, err), To::chat(chat));
+        self.notice(&failure(verb, err), to);
     }
 
-    /// Logs an event of the owner in the chat of `contact` that the bot
+    /// Logs an event of the owner in the chat of `own_pane` that the bot
     /// cannot read, by its kind only.
-    fn log_unread(&self, ev: &Inbound, contact: Option<&str>) {
-        match contact {
+    fn log_unread(&self, ev: &Inbound, own_pane: Option<&str>) {
+        match own_pane {
             Some(pane) => self.log(&format!("{pane} unread {}", ev.kind)),
             None => self.log(&format!("unread {}", ev.kind)),
         }
@@ -482,11 +481,16 @@ impl Bot {
     /// Says that the bot cannot read a kind of message; for an encrypted
     /// one, once in `ENCRYPTED_AGAIN` in each chat, since each message of an
     /// encrypted room is one.
-    fn unread(&mut self, kind: &str, contact: Option<&str>) -> Result<()> {
-        let chat = contact.and_then(|c| self.state.spawned.get(c)).cloned();
+    fn unread(&mut self, kind: &str, own_pane: Option<&str>) -> Result<()> {
+        let chat = own_pane.and_then(|c| self.state.own_chats.get(c)).cloned();
         let to = To::chat(chat.as_ref());
         if kind != ENCRYPTED {
-            let said = format!("I cannot read {kind}. Send text, a file or a voice message.");
+            let send = if self.deps.transcribe.is_some() {
+                "text, a file or a voice message"
+            } else {
+                "text or a file"
+            };
+            let said = format!("I cannot read {kind}. Send {send}.");
             self.say(&said, to)?;
             return Ok(());
         }

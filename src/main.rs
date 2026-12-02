@@ -108,10 +108,11 @@ fn run() -> anyhow::Result<ExitCode> {
             return Ok(ExitCode::from(2));
         }
     }
-    let mut bot = from_env(&env)?;
-    bot.log_start();
+    let bot = std::cell::RefCell::new(from_env(&env)?);
+    bot.borrow().log_start();
     serve(
-        &mut || bot.tick(),
+        &mut || bot.borrow_mut().tick(),
+        &|| bot.borrow().in_call(),
         &|line| eprintln!("{line}"),
         &mut |wait| {
             std::thread::sleep(wait);

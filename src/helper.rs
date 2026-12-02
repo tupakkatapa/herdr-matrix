@@ -40,8 +40,8 @@ pub type Start = Box<dyn Fn(&Value) -> Result<Box<dyn Helper>>>;
 /// What the bot needs to join a call.
 pub struct Calls {
     /// The authorization service of the media server that a call may
-    /// name; none refuses every call
-    pub service: Option<String>,
+    /// name
+    pub service: String,
     pub post: Post,
     pub start: Start,
 }

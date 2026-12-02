@@ -1,33 +1,31 @@
 //! pi's sessions: one JSONL file per session, a message on each line once
 //! it ends.
 
-use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::{Read, Reader, TAIL, entries, newest, newest_session, tail};
-use crate::herdr::{Agent, Turn};
+use super::Turn;
+use super::{Cx, Read, Reader, TAIL, entries, newest, newest_session, tail};
+use crate::herdr::Agent;
 
 /// Reads the session file herdr reports, else the newest of the agent's
 /// folder; a confined agent's newest one in `sessions` of its state
 /// directory.
 pub struct Pi;
 
-const LABEL: &str = "pi";
-
 impl Reader for Pi {
-    fn label(&self) -> &'static str {
-        LABEL
+    fn variable(&self) -> &'static str {
+        "PI_CODING_AGENT_DIR"
     }
 
-    fn turn(&self, agent: &Agent, home: Option<&Path>) -> Read {
-        Ok(turn(agent, &home.map_or_else(dir, default_dir)))
+    fn turn(&self, agent: &Agent, dir: &Path, _: &mut Cx) -> Read {
+        Ok(turn(agent, dir))
     }
 
-    fn confined_turn(&self, state: &Path) -> Read {
-        Ok(newest_session(state, "sessions").map(|text| parse(&text)))
+    fn confined_turn(&self, dir: &Path, state: &Path, _: &mut Cx) -> Read {
+        Ok(newest_session(state, &dir.join("sessions")).map(|text| parse(&text)))
     }
 
     fn by_folder(&self, agent: &Agent) -> bool {
@@ -38,8 +36,7 @@ impl Reader for Pi {
 /// What pi did since the last prompt, from the session file herdr reports,
 /// else the newest one of the agent's directory under `dir`, pi's own
 /// directory.
-#[must_use]
-pub fn turn(agent: &Agent, dir: &Path) -> Option<Turn> {
+fn turn(agent: &Agent, dir: &Path) -> Option<Turn> {
     let path = match reported(agent) {
         Some(path) => path,
         None => newest(entries(&sessions(dir, agent.cwd.as_deref()?)))?,
@@ -48,38 +45,12 @@ pub fn turn(agent: &Agent, dir: &Path) -> Option<Turn> {
 }
 
 /// The session file herdr reports for a pi agent.
-#[must_use]
-pub fn reported(agent: &Agent) -> Option<PathBuf> {
+fn reported(agent: &Agent) -> Option<PathBuf> {
     agent
         .session
         .as_ref()
-        .filter(|s| s.agent == LABEL && Path::new(&s.id).is_absolute())
+        .filter(|s| s.agent == agent.kind.label() && Path::new(&s.id).is_absolute())
         .map(|s| PathBuf::from(&s.id))
-}
-
-/// pi's own directory: `$PI_CODING_AGENT_DIR`, else `~/.pi/agent`.
-#[must_use]
-pub fn dir() -> PathBuf {
-    let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
-    dir_of(std::env::var_os("PI_CODING_AGENT_DIR"), &home)
-}
-
-/// pi's own directory in `home` when its variable is unset.
-#[must_use]
-pub fn default_dir(home: &Path) -> PathBuf {
-    home.join(".pi").join("agent")
-}
-
-/// pi's own directory from its variable, `~` expanded as pi does.
-fn dir_of(var: Option<OsString>, home: &Path) -> PathBuf {
-    let Some(var) = var.filter(|v| !v.is_empty()) else {
-        return default_dir(home);
-    };
-    let path = PathBuf::from(var);
-    match path.strip_prefix("~") {
-        Ok(rest) => home.join(rest),
-        Err(_) => path,
-    }
 }
 
 /// The directory of the sessions in `cwd`, named as pi names it.
@@ -246,18 +217,13 @@ mod tests {
             None
         );
         let home = dir.path();
-        write(&default_dir(home).join("sessions/--w-a--/s.jsonl"), TOOL, 0);
-        assert_eq!(kind::turn(&pi("/w/a"), Some(home)), Ok(want));
-        assert_eq!(
-            kind::turn(
-                &Agent {
-                    kind: Kind::parse("codex"),
-                    ..pi("/w/a")
-                },
-                Some(home)
-            ),
-            Ok(None)
-        );
+        write(&home.join(".pi/agent/sessions/--w-a--/s.jsonl"), TOOL, 0);
+        assert_eq!(kind::Records::at(home).turn(&pi("/w/a")), Ok(want));
+        let codex = Agent {
+            kind: Kind::parse("codex"),
+            ..pi("/w/a")
+        };
+        assert_eq!(kind::Records::at(home).turn(&codex), Ok(None));
     }
 
     #[test]
@@ -294,14 +260,5 @@ mod tests {
             sessions(Path::new("/d"), "/tmp/pi-run.x/C:\\a b"),
             Path::new("/d/sessions/--tmp-pi-run.x-C--a b--")
         );
-        let home = Path::new("/home/u");
-        assert_eq!(dir_of(None, home), Path::new("/home/u/.pi/agent"));
-        assert_eq!(
-            dir_of(Some("".into()), home),
-            Path::new("/home/u/.pi/agent")
-        );
-        assert_eq!(dir_of(Some("/s/pi".into()), home), Path::new("/s/pi"));
-        assert_eq!(dir_of(Some("~/p".into()), home), Path::new("/home/u/p"));
-        assert_eq!(dir_of(Some("~".into()), home), Path::new("/home/u"));
     }
 }

@@ -1,7 +1,6 @@
-//! Texts as quotes and as words to look for, a batch with its edits folded
-//! in, and the failures that may pass.
+//! Texts as quotes and as words to look for, and a batch with its edits
+//! folded in.
 
-use crate::Error;
 use crate::commands::direction_control;
 use crate::matrix::{Inbound, What};
 
@@ -86,11 +85,6 @@ pub(super) fn fold_edits(batch: &mut Vec<Inbound>) {
             None => i += 1,
         }
     }
-}
-
-/// True for a failure that may pass: no answer, or a 5xx answer.
-pub(in crate::bot) fn transient(err: &Error) -> bool {
-    matches!(err, Error::Transport(_) | Error::Http { status: 500.., .. })
 }
 
 #[cfg(test)]

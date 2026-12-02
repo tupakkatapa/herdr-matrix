@@ -1,6 +1,4 @@
 use std::collections::VecDeque;
-use std::fs::File;
-use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -19,7 +17,6 @@ use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-const USAGE: &str = "usage: herdr-matrix-call [--record <wav>]";
 /// The rate of the published track
 const PLAY_RATE: u32 = 48_000;
 /// The audio the published track buffers ahead, in ms
@@ -59,11 +56,6 @@ const CUE_NOTES: [(u32, u32); 2] = [(660, 110), (880, 130)];
 const CUE_PEAK: i64 = 4000;
 /// The fade at each end of a note, in ms
 const CUE_FADE_MS: u32 = 10;
-
-#[derive(Debug, Default, PartialEq)]
-struct Args {
-    record: Option<PathBuf>,
-}
 
 #[derive(Deserialize)]
 struct Join {
@@ -121,19 +113,11 @@ fn report(error: &anyhow::Error) {
     emit(&json!({ "event": "error", "message": format!("{error:#}") }));
 }
 
-fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args> {
-    let mut parsed = Args::default();
-    while let Some(flag) = args.next() {
-        if flag != "--record" {
-            bail!("unknown argument {flag}; {USAGE}");
-        }
-        parsed.record = Some(
-            args.next()
-                .with_context(|| format!("{flag} needs a path"))?
-                .into(),
-        );
+fn check_args(mut args: impl Iterator<Item = String>) -> Result<()> {
+    if let Some(arg) = args.next() {
+        bail!("unknown argument {arg}; herdr-matrix-call takes none");
     }
-    Ok(parsed)
+    Ok(())
 }
 
 /// Samples in `ms` at `rate`.
@@ -170,10 +154,9 @@ enum Phase {
     Speech,
 }
 
-// ponytail: energy only, so a loud noise is speech and soft speech in noise
-// is lost; use Silero or the webrtc VAD when that bites
 /// Speech in the owner's audio at `HEAR_RATE`: an energy detector with
-/// hysteresis over a noise floor that follows the quiet steps.
+/// hysteresis over a noise floor that follows the quiet steps. A loud noise
+/// counts as speech, and soft speech in noise is lost.
 struct Detector {
     floor: Option<f64>,
     phase: Phase,
@@ -394,9 +377,6 @@ impl Player {
             emit(&json!({ "event": "said", "path": path }));
         }
         self.next();
-        if !self.busy() {
-            emit(&json!({ "event": "idle" }));
-        }
     }
 
     fn hush(&mut self) {
@@ -428,7 +408,6 @@ struct Ear {
     stream: Option<NativeAudioStream>,
     detector: Detector,
     written: u64,
-    record: Option<WavWriter<BufWriter<File>>>,
 }
 
 impl Ear {
@@ -446,11 +425,6 @@ impl Ear {
     /// Hears `frame`: an utterance goes to a file of its own; speech that
     /// starts while something plays stops it.
     fn hear(&mut self, frame: &[i16], player: &mut Player) {
-        if let Some(wav) = &mut self.record
-            && let Err(error) = frame.iter().try_for_each(|&s| wav.write_sample(s))
-        {
-            report(&anyhow::Error::from(error));
-        }
         for heard in self.detector.push(frame) {
             match heard {
                 Heard::Started if player.busy() => {
@@ -474,7 +448,7 @@ impl Ear {
 }
 
 async fn run() -> Result<()> {
-    let args = parse_args(std::env::args().skip(1))?;
+    check_args(std::env::args().skip(1))?;
     let mut stdin = BufReader::new(tokio::io::stdin()).lines();
     let line = stdin
         .next_line()
@@ -505,19 +479,12 @@ async fn run() -> Result<()> {
         clips: 0,
         done,
     };
-    let record = args
-        .record
-        .as_deref()
-        .map(|path| WavWriter::create(path, HEAR_SPEC))
-        .transpose()
-        .context("create the record wav")?;
     let mut ear = Ear {
         owner: join.owner,
         dir: join.dir,
         stream: None,
         detector: Detector::new(),
         written: 0,
-        record,
     };
 
     loop {
@@ -562,9 +529,6 @@ async fn run() -> Result<()> {
     }
 
     player.hush();
-    if let Some(wav) = ear.record.take() {
-        wav.finalize().context("finish the record wav")?;
-    }
     room.close().await.context("leave the room")?;
     emit(&json!({ "event": "left" }));
     Ok(())
@@ -601,25 +565,11 @@ async fn publish(room: &Room) -> Result<NativeAudioSource> {
 mod tests {
     use super::*;
 
-    fn args(list: &[&str]) -> Result<Args> {
-        parse_args(list.iter().map(ToString::to_string))
-    }
-
     #[test]
-    fn parses_record() {
-        assert_eq!(
-            args(&["--record", "out.wav"]).unwrap(),
-            Args {
-                record: Some("out.wav".into()),
-            }
-        );
-        assert_eq!(args(&[]).unwrap(), Args::default());
-    }
-
-    #[test]
-    fn refuses_bad_arguments() {
-        assert!(args(&["--record"]).is_err());
-        assert!(args(&["--play", "x.wav"]).is_err());
+    fn refuses_arguments() {
+        let args = |list: &[&str]| check_args(list.iter().map(ToString::to_string));
+        assert!(args(&[]).is_ok());
+        assert!(args(&["--record", "x.wav"]).is_err());
     }
 
     #[test]

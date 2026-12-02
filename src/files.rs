@@ -103,13 +103,27 @@ pub(crate) fn purge(dir: &Path, old: f64) -> Result<()> {
             .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
             .map_or(f64::INFINITY, |d| d.as_secs_f64());
         if entry.file_type().is_ok_and(|t| t.is_file()) && mtime < old {
-            match fs::remove_file(entry.path()) {
-                Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
-                _ => {}
-            }
+            remove(&entry.path())?;
         }
     }
     Ok(())
+}
+
+/// Removes `file`; one already gone is no failure.
+pub(crate) fn remove(file: &Path) -> std::io::Result<()> {
+    gone(fs::remove_file(file))
+}
+
+/// Removes `dir` and all in it; one already gone is no failure.
+pub(crate) fn remove_dir(dir: &Path) -> std::io::Result<()> {
+    gone(fs::remove_dir_all(dir))
+}
+
+fn gone(removed: std::io::Result<()>) -> std::io::Result<()> {
+    match removed {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err),
+        _ => Ok(()),
+    }
 }
 
 /// Opens `path`, a regular file under `root`, to read, when no part of the

@@ -10,11 +10,12 @@ use serde_json::json;
 
 use std::time::Duration;
 
-use super::contacts::Why;
 use super::inbound::failure;
-use super::{Bot, FOLLOW_UP, HOLD, PENDING_TTL, Post, To, due, silent};
+use super::own_chats::Why;
+use super::{Bot, FOLLOW_UP, HOLD, Here, PENDING_TTL, Post, To, due, silent};
 use crate::Result;
-use crate::herdr::{Agent, Status, Turn};
+use crate::herdr::{Agent, Status};
+use crate::kind::Turn;
 use crate::matrix::{Api as _, TYPING_TIMEOUT};
 use crate::render::speech;
 use crate::state::{Chat, Origin, Pending, Speaking};
@@ -30,10 +31,108 @@ const AGAIN_MAX: usize = 500;
 /// to wait on that same choice
 const ANSWERED: Duration = Duration::from_secs(2);
 
+/// What reached an agent, whose answer the bot waits for, from `origin`.
+/// The answer is spoken when `spoken`; it came from a call when `call`,
+/// and from the machine when `local`.
+#[derive(Default)]
+pub(super) struct Expect {
+    pub reached: Reached,
+    pub origin: Origin,
+    pub spoken: bool,
+    pub call: bool,
+    pub local: bool,
+}
+
+/// What reached an agent.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Reached {
+    /// A prompt, whose turn begins after the one under way
+    #[default]
+    Prompt,
+    /// A key or an answer to a choice, or the start of the agent: the turn
+    /// under way goes on
+    Other,
+}
+
+/// What the record of a turn under way said this poll: something new when
+/// `fresh`, and `begun` once the turn of the prompt began.
+#[derive(Clone, Copy)]
+struct Said {
+    fresh: bool,
+    begun: bool,
+}
+
+/// How a poll leaves a turn under way that neither works nor waits on a
+/// choice.
+#[derive(Debug, PartialEq)]
+enum End {
+    /// The turn goes on
+    Wait,
+    /// The turn ends with no post
+    Drop,
+    /// The turn ends with its last message
+    Answer(String),
+    /// The turn ends with a pointer to its last message, a long one that
+    /// went out quietly
+    Above(String),
+    /// The turn ends with the screen
+    Screen,
+    /// The turn ends with "Done.": it worked and said nothing
+    Done,
+}
+
+/// How a poll leaves the turn `waiting`, which holds the message `held`,
+/// when the agent `ended` or not, with `record` read of the turn, or none,
+/// and `expired` when it waited too long for its answer.
+fn verdict(
+    waiting: &Pending,
+    held: Option<&str>,
+    record: Option<Said>,
+    ended: bool,
+    expired: bool,
+) -> End {
+    // herdr may tell the end before the last message is written: an end
+    // without a new message holds for one more poll. An end before the turn
+    // began is of the turn before.
+    let sure = record.is_none_or(|r| r.fresh || (r.begun && waiting.polls >= 2));
+    if ended && waiting.progress.said && sure {
+        // An answer that went out quietly goes out again, to notify; a long
+        // one is pointed to
+        let quiet = held.is_none() && !waiting.local;
+        let text = held
+            .map(str::to_owned)
+            .or_else(|| waiting.last.clone())
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| "Done.".into());
+        return if quiet && text.chars().count() > AGAIN_MAX {
+            End::Above(text)
+        } else {
+            End::Answer(text)
+        };
+    }
+    // A new agent's turn ends once it is ready; one that never answers must
+    // not claim a turn started later at the desk
+    if (waiting.origin.started && ended) || expired {
+        return End::Drop;
+    }
+    if !ended {
+        return End::Wait;
+    }
+    // A slash command answers on the screen, not in the record
+    let (worked, slash) = (waiting.progress.worked, waiting.origin.slash);
+    if (slash && waiting.polls >= 2) || (worked && record.is_none()) {
+        End::Screen
+    } else if worked && !slash && sure {
+        End::Done
+    } else {
+        End::Wait
+    }
+}
+
 /// Where a poll stands: away is on, and it began with this poll.
 #[derive(Clone, Copy)]
 struct Sweep {
-    afk: bool,
+    away: bool,
     began: bool,
 }
 
@@ -43,14 +142,15 @@ impl Bot {
     /// # Errors
     /// When Matrix or herdr fails.
     pub fn poll(&mut self) -> Result<()> {
+        self.begin();
         let agents = self.agents()?;
         self.poll_listed(&agents)
     }
 
     /// What the agents herdr listed did since the last poll. The main chat
     /// takes the name the attached agent has in this list; the first
-    /// poll ends the chats of agents no longer configured. An own chat an
-    /// older version opened learns the settings of its agent. The second
+    /// poll ends the chats of agents no longer configured. An own chat
+    /// without the `cwd` of its agent's settings learns it. The second
     /// poll in a row that herdr lists for starts the agents set to start.
     pub(super) fn poll_listed(&mut self, agents: &[Agent]) -> Result<()> {
         self.good_polls = self.good_polls.saturating_add(1);
@@ -71,7 +171,7 @@ impl Bot {
         let mut marked = false;
         for a in agents {
             let cwd = self.agent_settings(a).map(|s| s.cwd.clone());
-            if let Some(chat) = self.state.spawned.get_mut(&a.pane_id)
+            if let Some(chat) = self.state.own_chats.get_mut(&a.pane_id)
                 && chat.agent.is_none()
                 && cwd.is_some()
             {
@@ -87,7 +187,7 @@ impl Bot {
             self.statuses = Some(current);
             return Ok(());
         };
-        self.rename_contacts(agents);
+        self.rename_own_chats(agents);
         self.forget_started(agents, now);
         self.end_gone_chats(agents, now)?;
         self.open_configured_chats(agents);
@@ -96,8 +196,8 @@ impl Bot {
             self.autostart(agents);
         }
         self.let_go(agents, now)?;
-        let afk = self.away();
-        let began = afk && !self.was_afk;
+        let away = self.away();
+        let began = away && !self.was_away;
         self.forget(&current, now)?;
         self.release_notes(agents);
         let mut seen = current.clone();
@@ -105,12 +205,16 @@ impl Bot {
             let pane = &a.pane_id;
             let prev = statuses.get(pane);
             let sweep = Sweep {
-                afk,
+                away,
                 began: began || self.unswept.remove(pane),
             };
-            // One agent's failure leaves the others alone; it is tried again
-            if let Err(err) = self.step(a, agents, prev, sweep) {
+            // One agent's failure leaves the others alone; it is tried again,
+            // as is a step that waits for its record
+            let stepped = self.step(a, agents, prev, sweep);
+            if let Err(err) = &stepped {
                 self.log(&format!("error: {pane}: {err}"));
+            }
+            if !stepped.unwrap_or(false) {
                 match prev {
                     Some(prev) => seen.insert(pane.clone(), prev.clone()),
                     None => seen.shift_remove(pane),
@@ -121,7 +225,7 @@ impl Bot {
             }
         }
         self.statuses = Some(seen);
-        self.was_afk = afk;
+        self.was_away = away;
         if let Err(err) = self.update_typing(&current) {
             self.log(&format!("error: typing: {err}"));
         }
@@ -129,15 +233,16 @@ impl Bot {
     }
 
     /// What one agent did: its answer to a prompt from the chat, or a
-    /// notice while the owner is away.
+    /// notice while the owner is away. False when the notice waits for a
+    /// record not read this time.
     fn step(
         &mut self,
         a: &Agent,
         agents: &[Agent],
         prev: Option<&Status>,
         sweep: Sweep,
-    ) -> Result<()> {
-        let Sweep { afk, began } = sweep;
+    ) -> Result<bool> {
+        let Sweep { away, began } = sweep;
         let (pane, status) = (&a.pane_id, &a.status);
         let changed = prev != Some(status)
             && status.notifies()
@@ -156,27 +261,30 @@ impl Bot {
             if *status != Status::Blocked {
                 self.starting.shift_remove(pane);
             }
-            return Ok(());
+            return Ok(true);
         }
         if matches!(status, Status::Idle | Status::Done)
             && self.starting.shift_remove(pane).is_some()
         {
-            return self.ready(a, agents);
+            self.ready(a, agents)?;
+            return Ok(true);
         }
-        if afk && (changed || missed) {
-            self.report(a, agents)?;
-        } else if *status == Status::Blocked
+        if away && (changed || missed) {
+            return self.report(a, agents);
+        }
+        if *status == Status::Blocked
             && prev == Some(&Status::Blocked)
             && self.state.asked.contains_key(pane)
             && !self.answered_now(pane)
+            // A record not read this time cannot tell what the agent asks
+            && let Ok(read) = self.read_turn(a)
         {
-            let turn = self.turn(a);
-            let shown = self.shown(a, &turn)?;
+            let shown = self.shown(a, &read.unwrap_or_default())?;
             if self.state.asked[pane].shown.as_deref() != Some(shown.as_str()) {
-                self.report(a, agents)?;
+                return self.report(a, agents);
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     /// True for a moment after the owner's answer to a choice went to the
@@ -212,7 +320,7 @@ impl Bot {
         let here = |p: &str| agents.iter().any(|a| a.pane_id == p);
         let gone: Vec<(String, Option<String>)> = self
             .state
-            .spawned
+            .own_chats
             .iter()
             .filter(|(p, _)| !here(p))
             .map(|(p, chat)| (p.clone(), chat.agent.clone().filter(|c| self.configured(c))))
@@ -225,7 +333,7 @@ impl Bot {
                 let started: Vec<&Agent> = agents
                     .iter()
                     .filter(|a| self.started_in(&a.pane_id, &cwd))
-                    .filter(|a| !self.state.spawned.contains_key(&a.pane_id))
+                    .filter(|a| !self.state.own_chats.contains_key(&a.pane_id))
                     .collect();
                 if let [a] = started.as_slice() {
                     self.move_chat(&pane, a)?;
@@ -370,7 +478,7 @@ impl Bot {
     fn end_unconfigured_chats(&mut self) -> Result<()> {
         let ended: Vec<String> = self
             .state
-            .spawned
+            .own_chats
             .iter()
             .filter(|(_, chat)| chat.agent.as_ref().is_some_and(|c| !self.configured(c)))
             .map(|(p, _)| p.clone())
@@ -391,13 +499,13 @@ impl Bot {
             .filter(|(pane, waiting)| {
                 current.get(*pane) == Some(&Status::Working) && !waiting.local
             })
-            .map(|(pane, waiting)| waiting.origin.spawned.then(|| pane.clone()))
+            .map(|(pane, waiting)| waiting.origin.own.then(|| pane.clone()))
             .collect();
         let now = self.now();
         let keys: BTreeSet<Option<String>> = self.typing.keys().cloned().collect();
         for key in busy.union(&keys) {
             let on = busy.contains(key);
-            let chat = key.as_ref().and_then(|k| self.state.spawned.get(k));
+            let chat = key.as_ref().and_then(|k| self.state.own_chats.get(k));
             if key.is_some() && chat.is_none() {
                 self.typing.remove(key);
                 continue;
@@ -450,6 +558,7 @@ impl Bot {
             self.state.pending.shift_remove(pane);
         }
         self.reported.retain(|p, _| current.contains_key(p));
+        self.last_read.retain(|p, _| current.contains_key(p));
         self.on_screen.retain(|p| current.contains_key(p));
         if gone.is_empty() { Ok(()) } else { self.save() }
     }
@@ -464,11 +573,11 @@ impl Bot {
     /// chat goes there. True when the turn is over.
     fn reply(&mut self, a: &Agent, agents: &[Agent]) -> Result<bool> {
         let pane = a.pane_id.as_str();
-        let Some(spawned) = self.state.pending.get(pane).map(|w| w.origin.spawned) else {
+        let Some(own) = self.state.pending.get(pane).map(|w| w.origin.own) else {
             return Ok(false);
         };
-        let chat = self.state.spawned.get(pane).filter(|_| spawned).cloned();
-        if spawned && chat.is_none() {
+        let chat = self.state.own_chats.get(pane).filter(|_| own).cloned();
+        if own && chat.is_none() {
             self.done(pane)?;
             return Ok(false);
         }
@@ -493,16 +602,9 @@ impl Bot {
                 }
                 return Ok(false);
             }
-            Status::Blocked => {
-                // Right after an answer, herdr may not have seen it yet
-                if self.answered_now(pane) {
-                    return Ok(false);
-                }
-                self.flush(a, agents, chat)?;
-                self.ask(a, &turn, Post::new(agents, chat).no_hint())?;
-                self.done(pane)?;
-                return Ok(true);
-            }
+            // A record not read this time cannot tell what the agent asks
+            Status::Blocked if unread => return Ok(false),
+            Status::Blocked => return self.blocked(a, agents, chat, &turn),
             _ => {}
         }
         // A record not read this time cannot tell the end of the turn
@@ -511,75 +613,111 @@ impl Bot {
             self.waiting(pane).polls += 1;
         }
         let waiting = self.waiting(pane).clone();
-        // herdr may tell the end before the last message is written: an end
-        // without a new message holds for one more poll. An end before the
-        // turn began is of the turn before.
-        let sure = fresh || (begun && waiting.polls >= 2) || !reader;
-        if ended && waiting.progress.said && sure {
-            // An answer that went out quietly goes out again, to notify; a
-            // long one is pointed to
-            let quiet = held.is_none() && !waiting.local;
-            let last = held.map(|(text, _)| text).or(waiting.last);
-            let text = last
-                .filter(|t| !t.is_empty())
-                .unwrap_or_else(|| "Done.".into());
-            if quiet && text.chars().count() > AGAIN_MAX {
+        let record = reader.then_some(Said { fresh, begun });
+        let expired = now - waiting.at >= PENDING_TTL.as_secs_f64();
+        let held = held.map(|(text, _)| text);
+        let (slash, call) = (waiting.origin.slash, waiting.call);
+        let end = verdict(&waiting, held.as_deref(), record, ended, expired);
+        let answered = matches!(end, End::Answer(_) | End::Above(_));
+        let said = match end {
+            End::Wait => return Ok(false),
+            End::Drop => {
+                self.done(pane)?;
+                return Ok(false);
+            }
+            End::Answer(text) => self.end(pane, &waiting, |bot| {
+                if !silent(&text) {
+                    bot.post(a, "", Post::new(agents, chat).text(Some(&text)).no_hint())?;
+                    bot.speak(&text, chat, pane, &waiting);
+                }
+                Ok(())
+            }),
+            End::Above(text) => self.end(pane, &waiting, |bot| {
                 let said = format!("**{}** is done; its answer is above.", a.name);
-                self.say(&said, To::chat(chat).pane(pane))?;
-                self.speak(&text, chat, pane);
-            } else if !silent(&text) {
-                self.post(a, "", Post::new(agents, chat).text(Some(&text)).no_hint())?;
-                self.speak(&text, chat, pane);
-            }
-            self.done(pane)?;
-            if let Some((uuid, _)) = turn.messages.last() {
-                self.reported.insert(pane.to_owned(), uuid.clone());
-            }
-            return Ok(true);
+                bot.say(&said, To::chat(chat).pane(pane))?;
+                bot.speak(&text, chat, pane, &waiting);
+                Ok(())
+            }),
+            end @ (End::Screen | End::Done) => self.end(pane, &waiting, |bot| {
+                if end == End::Screen && slash {
+                    bot.show_screen(a, agents, chat)?;
+                } else if end == End::Screen {
+                    bot.post(a, "", Post::new(agents, chat).no_hint())?;
+                } else if !waiting.local {
+                    let done = Post::new(agents, chat).text(Some("Done.")).no_hint();
+                    bot.post(a, "", done)?;
+                }
+                if call && !slash {
+                    bot.call_say(chat, "Done.");
+                }
+                Ok(())
+            }),
+        };
+        said?;
+        if answered && let Some((uuid, _)) = turn.messages.last() {
+            self.reported.insert(pane.to_owned(), uuid.clone());
         }
-        // A new agent's turn ends once it is ready; one that never answers
-        // must not claim a turn started later at the desk
-        if (waiting.origin.started && ended) || now - waiting.at >= PENDING_TTL.as_secs_f64() {
-            self.done(pane)?;
-            return Ok(false);
-        }
-        if !ended {
-            return Ok(false);
-        }
-        // A slash command answers on the screen, not in the transcript
-        let settled = waiting.origin.slash && waiting.polls >= 2;
-        let worked = waiting.progress.worked;
-        if settled || (worked && !reader) {
-            if waiting.origin.slash {
-                self.show_screen(a, agents, chat)?;
-            } else {
-                self.post(a, "", Post::new(agents, chat).no_hint())?;
-            }
-        } else if worked && !waiting.origin.slash && sure {
-            if !waiting.local {
-                let done = Post::new(agents, chat).text(Some("Done.")).no_hint();
-                self.post(a, "", done)?;
-            }
-        } else {
-            return Ok(false);
-        }
-        if waiting.call && !waiting.origin.slash {
-            self.call_say(chat, "Done.");
-        }
-        self.done(pane)?;
         Ok(true)
     }
 
-    /// `text` said in the call that the turn of the agent in `pane` came
-    /// from, while the bot is in it; else as a voice message, in the chat
-    /// and thread of the turn, when that turn is spoken. A failure is
+    /// Ends the turn `waiting` in `pane`, then posts its end with `post`, in
+    /// the thread of the turn: a stop in between does not post it again. A
+    /// post that fails keeps the turn, for the next poll.
+    fn end(
+        &mut self,
+        pane: &str,
+        waiting: &Pending,
+        post: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        self.done(pane)?;
+        let here = std::mem::replace(&mut self.here, Here::of(waiting.thread.clone()));
+        let posted = post(self);
+        self.here = here;
+        if posted.is_err() {
+            self.state.pending.insert(pane.to_owned(), waiting.clone());
+            self.save()?;
+        }
+        posted
+    }
+
+    /// A turn under way that waits on a choice, as `turn` shows it: the
+    /// chat asks the owner. True when the turn is over.
+    fn blocked(
+        &mut self,
+        a: &Agent,
+        agents: &[Agent],
+        chat: Option<&Chat>,
+        turn: &Turn,
+    ) -> Result<bool> {
+        let pane = a.pane_id.as_str();
+        // Right after an answer, herdr may not have seen it yet
+        if self.answered_now(pane) {
+            return Ok(false);
+        }
+        // A prompt that waits for its turn outlives a choice of the turn
+        // before
+        let waits = self.waiting(pane).before.is_some();
+        if waits && self.state.asked.contains_key(pane) {
+            return Ok(false);
+        }
+        self.flush(a, agents, chat)?;
+        self.ask(a, turn, Post::new(agents, chat).no_hint())?;
+        if !waits {
+            self.done(pane)?;
+        }
+        Ok(true)
+    }
+
+    /// `text` said in the call that the turn `waiting` of the agent in
+    /// `pane` came from, while the bot is in it; else as a voice message,
+    /// in the chat of the turn, when that turn is spoken. A failure is
     /// logged. Outside a call, nothing when the bot has no voice, speaking
     /// is off, or the text has nothing to say.
-    fn speak(&mut self, text: &str, chat: Option<&Chat>, pane: &str) {
-        let Some((spoken, call)) = self.state.pending.get(pane).map(|w| (w.spoken, w.call)) else {
-            return;
-        };
-        if (call && self.call_say(chat, text)) || self.state.speaking == Speaking::Off || !spoken {
+    fn speak(&mut self, text: &str, chat: Option<&Chat>, pane: &str, waiting: &Pending) {
+        if (waiting.call && self.call_say(chat, text))
+            || self.state.speaking == Speaking::Off
+            || !waiting.spoken
+        {
             return;
         }
         let said = speech(text);
@@ -594,9 +732,8 @@ impl Bot {
             let content = json!({"msgtype": "m.audio", "body": "Voice message", "url": url,
                 "info": {"mimetype": "audio/ogg", "size": len, "duration": ms},
                 "org.matrix.msc1767.audio": {"duration": ms}, "org.matrix.msc3245.voice": {}});
-            let sent = self.send(&content, To::chat(chat).pane(pane), &url);
-            self.txns.shift_remove(&url);
-            sent
+            let to = To::chat(chat).pane(pane);
+            self.send_once(&url, |bot, txn| bot.send(&content, to, txn))
         });
         if let Err(err) = spoken {
             self.log(&format!("error: {pane} voice reply: {err}"));
@@ -701,12 +838,16 @@ impl Bot {
     }
 
     /// An agent that stopped or waits while the owner is away, once for
-    /// each thing it said.
-    fn report(&mut self, a: &Agent, agents: &[Agent]) -> Result<()> {
-        let turn = self.turn(a);
-        let chat = self.state.spawned.get(&a.pane_id).cloned();
+    /// each thing it said. False when its record was not read this time.
+    fn report(&mut self, a: &Agent, agents: &[Agent]) -> Result<bool> {
+        let Ok(turn) = self.read_turn(a) else {
+            return Ok(false);
+        };
+        let turn = turn.unwrap_or_default();
+        let chat = self.state.own_chats.get(&a.pane_id).cloned();
         if a.status == Status::Blocked {
-            return self.ask(a, &turn, Post::new(agents, chat.as_ref()));
+            self.ask(a, &turn, Post::new(agents, chat.as_ref()))?;
+            return Ok(true);
         }
         let (uuid, said) = turn
             .messages
@@ -714,9 +855,9 @@ impl Bot {
             .cloned()
             .map_or((None, None), |(u, t)| (u, Some(t)));
         if uuid.is_some() && self.reported.get(&a.pane_id) == Some(&uuid) {
-            return Ok(());
+            return Ok(true);
         }
-        let note = if self.own_voice(a, agents, chat.as_ref()) {
+        let note = if self.speaks_unnamed(a, agents, chat.as_ref()) {
             ""
         } else {
             "finished:"
@@ -729,26 +870,23 @@ impl Bot {
             )?;
         }
         self.reported.insert(a.pane_id.clone(), uuid);
-        Ok(())
+        Ok(true)
     }
 
-    /// Waits for the answer to what reached the agent in `pane` while it
-    /// was at `turn`: a prompt from `origin` when `prompt`, else a key or an
-    /// answer, which its turn goes on after. The answer is spoken when
-    /// `spoken`, from a call when `call`, in the thread of the event of the
-    /// owner the bot handles. The prompt reached its agent: a failed save is
-    /// logged, not a failed delivery. What a turn under way said that the
-    /// bot did not post or hold yet, and what it holds, is posted as the
-    /// progress of this one. True when it saved.
-    pub(super) fn expect(
-        &mut self,
-        pane: &str,
-        turn: &Turn,
-        origin: Origin,
-        prompt: bool,
-        spoken: bool,
-        call: bool,
-    ) -> bool {
+    /// Waits for the answer to `what` reached the agent in `pane` while it
+    /// was at `turn`, in the thread of the event of the owner the bot
+    /// handles. The prompt reached its agent: a failed save is logged, not a
+    /// failed delivery. What a turn under way said that the bot did not post
+    /// or hold yet, and what it holds, is posted as the progress of this
+    /// one.
+    pub(super) fn expect(&mut self, pane: &str, turn: &Turn, what: Expect) {
+        let Expect {
+            reached,
+            origin,
+            spoken,
+            call,
+            local,
+        } = what;
         let under_way = self.state.pending.get(pane);
         let held = under_way.and_then(|w| w.held.clone());
         let seen = under_way.map_or_else(
@@ -758,8 +896,15 @@ impl Bot {
             },
             |w| w.seen.clone(),
         );
-        // A slash command may not start a turn of the transcript
-        let before = (prompt && !origin.slash).then(|| turn.prompt.clone().unwrap_or_default());
+        // A slash command may not start a turn of the transcript; a key goes
+        // to the turn under way, before a prompt that waits for its own
+        let before = if reached == Reached::Other {
+            under_way.and_then(|w| w.before.clone())
+        } else if origin.slash {
+            None
+        } else {
+            Some(turn.prompt.clone().unwrap_or_default())
+        };
         let pending = Pending {
             seen,
             before,
@@ -769,14 +914,13 @@ impl Bot {
             thread: self.here.thread(),
             spoken,
             call,
+            local,
             ..Pending::default()
         };
         self.state.pending.insert(pane.to_owned(), pending);
-        let saved = self.save();
-        if let Err(err) = &saved {
+        if let Err(err) = self.save() {
             self.log(&format!("error: {err}"));
         }
-        saved.is_ok()
     }
 
     pub(super) fn done(&mut self, pane: &str) -> Result<()> {
@@ -784,5 +928,94 @@ impl Bot {
             self.save()?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::Progress;
+
+    /// A record that said something new in the turn of the prompt
+    const NEW: Option<Said> = Some(Said {
+        fresh: true,
+        begun: true,
+    });
+    /// A record with nothing new in the turn of the prompt
+    const OLD: Option<Said> = Some(Said {
+        fresh: false,
+        begun: true,
+    });
+    /// A record of the turn before the prompt
+    const BEFORE: Option<Said> = Some(Said {
+        fresh: false,
+        begun: false,
+    });
+
+    /// A turn that `said` something and `worked`, at its `polls`th poll
+    /// after the end.
+    fn turn(said: bool, worked: bool, polls: u64) -> Pending {
+        Pending {
+            progress: Progress { worked, said },
+            polls,
+            last: Some("Answer.".into()),
+            ..Pending::default()
+        }
+    }
+
+    /// The verdict on `waiting` when the agent ended.
+    fn at_end(waiting: &Pending, held: Option<&str>, record: Option<Said>) -> End {
+        verdict(waiting, held, record, true, false)
+    }
+
+    #[test]
+    fn verdict_at_an_end_with_a_text() {
+        let answer = |text: &str| End::Answer(text.into());
+        let said = turn(true, true, 1);
+        assert_eq!(at_end(&said, Some("Held."), NEW), answer("Held."));
+        assert_eq!(at_end(&said, None, NEW), answer("Answer."));
+        assert_eq!(at_end(&said, None, OLD), End::Wait);
+        assert_eq!(at_end(&turn(true, true, 2), None, OLD), answer("Answer."));
+        assert_eq!(at_end(&turn(true, true, 2), None, BEFORE), End::Wait);
+        let long = "x".repeat(AGAIN_MAX + 1);
+        let quiet = Pending {
+            last: Some(long.clone()),
+            ..said
+        };
+        assert_eq!(at_end(&quiet, None, NEW), End::Above(long.clone()));
+        let local = Pending {
+            local: true,
+            ..quiet
+        };
+        assert_eq!(at_end(&local, None, NEW), answer(&long));
+    }
+
+    #[test]
+    fn verdict_at_an_end_without_a_text() {
+        assert_eq!(at_end(&turn(false, true, 1), None, None), End::Screen);
+        assert_eq!(at_end(&turn(false, true, 1), None, NEW), End::Done);
+        assert_eq!(at_end(&turn(false, false, 1), None, NEW), End::Wait);
+        let from = |origin, polls| Pending {
+            origin,
+            ..turn(false, true, polls)
+        };
+        let slash = || Origin {
+            slash: true,
+            ..Origin::default()
+        };
+        assert_eq!(at_end(&from(slash(), 1), None, BEFORE), End::Wait);
+        assert_eq!(at_end(&from(slash(), 2), None, BEFORE), End::Screen);
+        let started = Origin {
+            started: true,
+            ..Origin::default()
+        };
+        assert_eq!(at_end(&from(started, 1), None, BEFORE), End::Drop);
+    }
+
+    #[test]
+    fn verdict_before_an_end() {
+        let working = turn(true, true, 0);
+        assert_eq!(verdict(&working, None, NEW, false, false), End::Wait);
+        assert_eq!(verdict(&working, None, None, false, true), End::Drop);
     }
 }

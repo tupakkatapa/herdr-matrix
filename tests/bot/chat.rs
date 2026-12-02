@@ -151,13 +151,13 @@ fn profile_is_set_once() {
 fn first_poll_only_records() {
     let mut t = T::new();
     t.set("wA:p1", "blocked");
-    t.go_afk();
+    t.go_away();
     t.poll();
     assert!(t.new_msgs().is_empty());
 }
 
 #[test]
-fn afk_notice_carries_the_answer() {
+fn away_notice_carries_the_answer() {
     let mut t = T::new();
     t.said(
         "wA:p1",
@@ -171,7 +171,7 @@ fn afk_notice_carries_the_answer() {
 }
 
 #[test]
-fn afk_notice_of_a_choice_shows_the_screen() {
+fn away_notice_of_a_choice_shows_the_screen() {
     let mut t = T::new();
     t.working_then("blocked", "wA:p1");
     assert!(t.new_msgs()[0].starts_with("Waits on a choice"));
@@ -196,7 +196,7 @@ fn blocked_agent_is_posted_when_away_begins() {
     t.set("wA:p1", "blocked");
     t.poll();
     assert!(t.new_msgs().is_empty());
-    t.go_afk();
+    t.go_away();
     t.poll();
     t.poll();
     assert_eq!(t.new_msgs().len(), 1);
@@ -334,6 +334,75 @@ fn answer_before_the_prompt_is_not_posted_again() {
     t.poll();
     t.poll();
     assert_eq!(t.new_msgs(), ["Answer."]);
+}
+
+#[test]
+fn unread_record_at_a_prompt_keeps_the_turn_read_before() {
+    let mut t = T::new();
+    t.prompted("Hello");
+    t.set("wA:p1", "working");
+    t.poll();
+    t.said("wA:p1", &[("u2", "First answer.")], None);
+    t.set("wA:p1", "idle");
+    t.poll();
+    t.poll();
+    t.unread.set(1);
+    t.tell("And one more thing");
+    t.set("wA:p1", "working");
+    t.poll();
+    t.set("wA:p1", "idle");
+    t.poll();
+    t.poll();
+    t.said("wA:p1", &[("u3", "Second answer.")], None);
+    t.set("wA:p1", "working");
+    t.poll();
+    t.set("wA:p1", "idle");
+    t.poll();
+    t.poll();
+    assert_eq!(t.new_msgs(), ["First answer.", "Second answer."]);
+}
+
+#[test]
+fn prompt_that_waits_outlives_a_choice_of_the_turn_before() {
+    let mut t = T::new();
+    t.herdr
+        .0
+        .borrow_mut()
+        .screens
+        .insert("wA:p1".into(), crate::fakes::PERMISSION.into());
+    t.prompted("Hello");
+    t.set("wA:p1", "working");
+    t.said("wA:p1", &[("u2", "Looking.")], None);
+    t.poll();
+    t.tell("And one more thing");
+    t.said_late("wA:p1", &[("u2", "Looking.")]);
+    t.set("wA:p1", "blocked");
+    t.poll();
+    t.tell("1");
+    assert_eq!(t.herdr.did("send-keys").len(), 1);
+    t.set("wA:p1", "working");
+    t.poll();
+    t.said_late("wA:p1", &[("u2", "Looking."), ("u3", "First answer.")]);
+    t.set("wA:p1", "idle");
+    t.poll();
+    t.poll();
+    t.said("wA:p1", &[("u4", "Second answer.")], None);
+    t.said_earlier("wA:p1", &[("u2", "Looking."), ("u3", "First answer.")]);
+    t.set("wA:p1", "working");
+    t.poll();
+    t.set("wA:p1", "idle");
+    t.poll();
+    t.poll();
+    let msgs = t.new_msgs();
+    assert_eq!(msgs[msgs.len() - 2..], ["First answer.", "Second answer."]);
+    assert_eq!(
+        t.matrix
+            .sent_key("msgtype", None)
+            .last()
+            .map(String::as_str),
+        Some("m.text")
+    );
+    assert!(t.bot.state().pending.is_empty());
 }
 
 #[test]
@@ -482,7 +551,7 @@ fn exit_now_ends_the_attached_agent() {
     t.tell("!exit");
     t.tell("!exit now");
     assert_eq!(t.herdr.last(), c(&["pane", "close", "wA:p1"]));
-    assert_eq!(t.last_msg(), "Closed repo-wA.");
+    assert_eq!(t.last_msg(), "Quit repo-wA and closed its pane.");
     assert_eq!(t.bot.state().attached, None);
     t.herdr.remove("wA:p1");
     t.poll();
@@ -1116,7 +1185,7 @@ fn exit_asks_first() {
     }
     t.tell("!exit now");
     assert_eq!(t.herdr.last(), c(&["pane", "close", "wA:p1"]));
-    assert_eq!(t.last_msg(), "Closed repo-wA.");
+    assert_eq!(t.last_msg(), "Quit repo-wA and closed its pane.");
 }
 
 #[test]
@@ -1137,8 +1206,7 @@ fn default_answer_reads_the_agents_transcript() {
             .collect::<String>(),
     )
     .expect("write");
-    t.bot.deps_mut().answer =
-        Box::new(move |a| Ok(herdr_matrix::kind::claude::turn(a, Some(&home))));
+    t.bot.deps_mut().answer = crate::kinds::read_in(home);
     t.working_then("idle", "wA:p1");
     assert_eq!(t.new_msgs(), ["Hi there."]);
 }
@@ -1818,13 +1886,73 @@ fn command_acknowledgements_are_quiet() {
         ("!stop", "Interrupted repo-wB."),
         ("!leave repo-wA", "Closed the chat of repo-wA"),
         ("!exit", "Send !exit now"),
-        ("!exit now", "Closed repo-wB."),
+        ("!exit now", "Quit repo-wB and closed its pane."),
         ("!new beta", "Started Claude Code as beta"),
     ] {
         t.tell(word);
         assert!(t.last_msg().starts_with(said), "{word}: {}", t.last_msg());
         assert_eq!(last_msgtype(&t), "m.notice", "{word}");
     }
+}
+
+#[test]
+fn command_answers_are_quiet() {
+    let mut t = T::new();
+    t.set("wA:p1", "idle");
+    t.set("wB:p1", "idle");
+    t.spawn("wB:p1", "repo-wB");
+    for (word, said) in [
+        ("!last", "No agent is attached. !attach one first:"),
+        ("!attach", "Attach to which agent?"),
+        ("!attach 9", "No agent 9 in the last list."),
+        ("!attach repo-wA", "repo-wA attached"),
+        ("!agents", "Agents:"),
+        ("!help", "!agents - list the agents"),
+        ("!last", "Nothing said yet."),
+        ("!screen", "repo-wA screen"),
+        ("!screen x", "!screen takes a number of lines"),
+        ("!stop", "repo-wA is not working"),
+        ("!speak", "Spoken answers are not set up"),
+        ("!stpo", "Unknown command !stpo. Did you mean !stop?"),
+        ("!close", "!close is not a command"),
+        ("!new", "Start an agent in which folder?"),
+        ("!new zzz", "No folder under"),
+        ("!chat", "Open a chat with which agent?"),
+        ("!chat repo-wB", "repo-wB has a chat already"),
+        ("!leave", "Close the chat of which agent?"),
+        ("!leave repo-wA", "repo-wA has no chat of its own."),
+    ] {
+        t.tell(word);
+        assert!(t.last_msg().starts_with(said), "{word}: {}", t.last_msg());
+        assert_eq!(last_msgtype(&t), "m.notice", "{word}");
+    }
+}
+
+#[test]
+fn slip_of_a_command_that_is_not_set_up_is_not_named() {
+    let mut t = T::new();
+    t.tell("!speek");
+    assert_eq!(
+        t.last_msg(),
+        "Unknown command !speek. !help lists the commands."
+    );
+}
+
+#[test]
+fn new_number_not_in_the_list_matches_folder_names() {
+    let mut t = T::new();
+    let ws = t.dir.path().join("ws");
+    for folder in ["alpha2024", "beta"] {
+        std::fs::create_dir_all(ws.join(folder)).expect("mkdir");
+    }
+    t.tell("!new 2024");
+    let alpha = ws.join("alpha2024").to_string_lossy().into_owned();
+    assert_eq!(workspaces_made(&t).len(), 1);
+    assert_eq!(workspaces_made(&t)[0][3], alpha);
+    t.tell("!new");
+    t.tell("!new 2");
+    let beta = ws.join("beta").to_string_lossy().into_owned();
+    assert_eq!(workspaces_made(&t)[1][3], beta);
 }
 
 #[test]
@@ -1893,9 +2021,9 @@ fn attach_without_a_name_takes_the_agent_replied_to() {
     t.tell_with("!attach", &reply_to(&notice));
     assert_eq!(t.bot.state().attached.as_deref(), Some("wB:p1"));
     t.tell_with("!chat", &reply_to(&notice));
-    assert!(t.bot.state().spawned.contains_key("wB:p1"));
+    assert!(t.bot.state().own_chats.contains_key("wB:p1"));
     t.tell_with("!leave", &reply_to(&notice));
-    assert!(t.bot.state().spawned.is_empty());
+    assert!(t.bot.state().own_chats.is_empty());
 }
 
 #[test]
@@ -1911,7 +2039,7 @@ fn attach_and_dm_pick_by_number() {
     t.tell("!attach 2");
     assert_eq!(t.bot.state().attached.as_deref(), Some("wB:p1"));
     t.tell("!chat 1");
-    assert!(t.bot.state().spawned.contains_key("wA:p1"));
+    assert!(t.bot.state().own_chats.contains_key("wA:p1"));
     t.herdr
         .0
         .borrow_mut()
@@ -1965,7 +2093,7 @@ fn number_without_a_list_matches_no_name() {
             t.last_msg()
         );
         assert_eq!(t.bot.state().attached, None);
-        assert_eq!(t.bot.state().spawned.len(), 1);
+        assert_eq!(t.bot.state().own_chats.len(), 1);
     }
 }
 

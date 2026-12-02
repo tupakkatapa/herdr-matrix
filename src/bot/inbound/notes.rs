@@ -2,6 +2,7 @@
 //! waits on a choice.
 
 use super::{Delivery, HeldNote, Then};
+use crate::bot::poll::Expect;
 use crate::bot::{Bot, STALE, To, herdr_failed};
 use crate::herdr::{self, Agent, Status};
 use crate::state::{Chat, Origin};
@@ -149,10 +150,15 @@ impl Bot {
         self.log(&format!("{pane} {kind} {}", text.chars().count()));
         if !self.state.pending.contains_key(pane) {
             let origin = Origin {
-                spawned: chat.is_some(),
+                own: chat.is_some(),
                 ..Origin::default()
             };
-            self.expect(pane, &turn, origin, true, self.spoken(kind), false);
+            let what = Expect {
+                origin,
+                spoken: self.spoken(kind),
+                ..Expect::default()
+            };
+            self.expect(pane, &turn, what);
         }
         Ok(true)
     }

@@ -1,5 +1,6 @@
 //! Voice messages: whisper.cpp hears them, Phonon on audio.cpp speaks them.
 
+use std::cell::{Cell, RefCell};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -7,17 +8,19 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 
 use crate::process::{Ran, run_timed};
-use crate::{Error, Result};
+use crate::{Error, Result, files};
 
-pub const TOOL_TIMEOUT: Duration = Duration::from_mins(2);
+/// How long ffmpeg and whisper-cli take at most for one voice message
+pub const HEAR_TIMEOUT: Duration = Duration::from_mins(2);
 /// How long the voice server and ffmpeg take at most for one voice message
 pub const SPEAK_TIMEOUT: Duration = Duration::from_mins(1);
 
-/// The programs that hear and speak, by name on `PATH` unless set.
-pub struct Bins {
+/// How whisper.cpp hears: its programs, by name on `PATH` unless set, and
+/// its settings.
+pub struct Hearing {
     pub ffmpeg: PathBuf,
     pub whisper: PathBuf,
-    /// How long each may take
+    /// How long all runs for one voice message may take together
     pub timeout: Duration,
     /// The GPU that whisper-cli uses, by its number; None leaves the
     /// choice to whisper-cli
@@ -29,16 +32,193 @@ pub struct Bins {
     pub mark_unsure: bool,
 }
 
-impl Default for Bins {
+impl Default for Hearing {
     fn default() -> Self {
         Self {
             ffmpeg: "ffmpeg".into(),
             whisper: "whisper-cli".into(),
-            timeout: TOOL_TIMEOUT,
+            timeout: HEAR_TIMEOUT,
             gpu: None,
             vad: None,
             mark_unsure: false,
         }
+    }
+}
+
+/// How the voice server's speech becomes a voice message: ffmpeg, by name
+/// on `PATH` unless set.
+pub struct Speaking {
+    pub ffmpeg: PathBuf,
+    /// How long the voice server and ffmpeg together may take
+    pub timeout: Duration,
+}
+
+impl Default for Speaking {
+    fn default() -> Self {
+        Self {
+            ffmpeg: "ffmpeg".into(),
+            timeout: SPEAK_TIMEOUT,
+        }
+    }
+}
+
+/// Hears voice messages with a whisper.cpp model, and the words of a
+/// vocabulary file that it reads at each message.
+pub struct Transcriber {
+    hearing: Hearing,
+    model: PathBuf,
+    language: String,
+    vocabulary: Option<PathBuf>,
+    log: Box<dyn Fn(&str)>,
+    /// The last notes on the vocabulary and on the VAD model, logged once
+    /// each until they change
+    logged: RefCell<[Option<String>; 2]>,
+}
+
+impl Transcriber {
+    /// Hears in `language` with `model` as `hearing` sets, with the words
+    /// of `vocabulary`; its journal goes to `log`.
+    pub fn new(
+        hearing: Hearing,
+        model: PathBuf,
+        language: String,
+        vocabulary: Option<PathBuf>,
+        log: impl Fn(&str) + 'static,
+    ) -> Self {
+        Self {
+            hearing,
+            model,
+            language,
+            vocabulary,
+            log: Box::new(log),
+            logged: RefCell::default(),
+        }
+    }
+
+    /// What is said in the voice message `audio`, as [`whisper`] hears it.
+    /// A vocabulary that cannot be read is logged once and left out. A VAD
+    /// model that is not there yet is logged once; whisper hears without
+    /// it.
+    ///
+    /// # Errors
+    /// [`Error::Refused`] while the model downloads; else as [`whisper`].
+    pub fn hear(&self, audio: &Path) -> Result<String> {
+        if !self.model.exists() {
+            return Err(Error::Refused(
+                "the model is still downloading; try again in a few minutes".into(),
+            ));
+        }
+        let (hint, note) = match &self.vocabulary {
+            None => (String::new(), None),
+            Some(file) => match fs::read_to_string(file) {
+                Err(err) => (
+                    String::new(),
+                    Some(format!("vocabulary: {}: {err}", file.display())),
+                ),
+                Ok(text) => {
+                    let (hint, left) = hint(&text);
+                    (
+                        hint,
+                        (left > 0).then(|| format!("vocabulary: {left} words do not fit")),
+                    )
+                }
+            },
+        };
+        let missing = self
+            .hearing
+            .vad
+            .as_ref()
+            .filter(|vad| !vad.exists())
+            .map(|vad| format!("vad: {}: missing; voice is heard without it", vad.display()));
+        for (logged, note) in self.logged.borrow_mut().iter_mut().zip([note, missing]) {
+            if note != *logged {
+                if let Some(line) = &note {
+                    (self.log)(line);
+                }
+                *logged = note;
+            }
+        }
+        whisper(
+            &self.hearing,
+            audio,
+            &self.model.to_string_lossy(),
+            &self.language,
+            &hint,
+            &*self.log,
+        )
+    }
+}
+
+/// How long the bot leaves a voice server alone after it timed out; each
+/// next time-out in a row doubles it
+const REST_FIRST: Duration = Duration::from_mins(1);
+const REST_MAX: Duration = Duration::from_mins(30);
+
+/// Until when the voice server is left alone after it timed out, and for
+/// how long.
+#[derive(Clone, Copy, Debug, Default)]
+struct Rest(Option<(Instant, Duration)>);
+
+impl Rest {
+    /// What is left of it at `now`; none when it is over.
+    fn left(self, now: Instant) -> Option<Duration> {
+        self.0
+            .and_then(|(until, _)| until.checked_duration_since(now))
+    }
+
+    /// The rest after a try that ended at `now`: a time-out starts it, or
+    /// doubles the one before, `REST_MAX` at most; another end stops it.
+    fn after(self, now: Instant, timed_out: bool) -> Self {
+        Self(timed_out.then(|| {
+            let rest = self
+                .0
+                .map_or(REST_FIRST, |(_, rest)| rest.saturating_mul(2))
+                .min(REST_MAX);
+            (now + rest, rest)
+        }))
+    }
+}
+
+/// Speaks by the voice server on a socket, by way of files at a path in a
+/// private directory.
+pub struct Speaker {
+    speaking: Speaking,
+    socket: PathBuf,
+    out: PathBuf,
+    rest: Cell<Rest>,
+}
+
+impl Speaker {
+    #[must_use]
+    pub fn new(speaking: Speaking, socket: PathBuf, out: PathBuf) -> Self {
+        Self {
+            speaking,
+            socket,
+            out,
+            rest: Cell::new(Rest::default()),
+        }
+    }
+
+    /// `text` as [`speak`] says it. A voice server that timed out is left
+    /// alone for a while, so that a hung one does not hold up each answer.
+    ///
+    /// # Errors
+    /// [`Error::Refused`] while the voice server is left alone; when the
+    /// directory of the files cannot be made; else as [`speak`].
+    pub fn speak(&self, text: &str, audio: Audio) -> Result<(Vec<u8>, u64)> {
+        if let Some(left) = self.rest.get().left(Instant::now()) {
+            return Err(Error::Refused(format!(
+                "the voice server did not answer in time; the bot tries it again in {} s",
+                left.as_secs_f64().ceil()
+            )));
+        }
+        files::private_dir(self.out.parent().unwrap_or(&self.out))?;
+        let started = Instant::now();
+        let spoken = speak(&self.speaking, &self.socket, text, &self.out, audio);
+        let timed_out = spoken.is_err() && started.elapsed() >= self.speaking.timeout;
+        self.rest
+            .set(self.rest.get().after(Instant::now(), timed_out));
+        spoken
     }
 }
 
@@ -201,14 +381,15 @@ fn suffixed(path: &Path, suffix: &str) -> PathBuf {
 }
 
 /// Cuts the stretches `parts` out of `wav`, a recording of `length` ms,
-/// each to a file of its own in `pieces`.
+/// each to a file of its own in `pieces`, by `deadline`.
 fn cut(
-    bins: &Bins,
+    hearing: &Hearing,
     audio: &Path,
     wav: &str,
     parts: &[(u64, u64)],
     length: u64,
     pieces: &mut Vec<PathBuf>,
+    deadline: Instant,
 ) -> Result<()> {
     if parts.is_empty() {
         return Ok(());
@@ -242,7 +423,12 @@ fn cut(
         pieces.push(path);
     }
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    run_tool(&bins.ffmpeg, &args, bins.timeout).map(drop)
+    run_tool(
+        &hearing.ffmpeg,
+        &args,
+        deadline.saturating_duration_since(Instant::now()),
+    )
+    .map(drop)
 }
 
 /// ms as seconds for ffmpeg.
@@ -251,26 +437,37 @@ fn seconds(ms: u64) -> String {
 }
 
 /// What is said in a recording, by whisper.cpp in `language`, with the
-/// words of `hint` as its prompt. A pause shows as `…`; silence at the
-/// start and end is cut. A stretch in which the VAD model of `bins` hears
-/// no speech is left out. With `bins.mark_unsure`, a word that whisper is
-/// unsure of shows as `[word?]`.
+/// words of `hint` as its prompt, within `hearing.timeout`. A pause shows
+/// as `…`; silence at the start and end is cut. A stretch in which the VAD
+/// model of `hearing` hears no speech is left out. With
+/// `hearing.mark_unsure`, a word that whisper is unsure of shows as
+/// `[word?]`.
 ///
 /// A run of whisper-cli with the VAD model that fails runs again without
-/// it. With a GPU set, a run that fails then runs again on the CPU.
+/// it. With a GPU set, a run that fails then runs again on the CPU. Each
+/// such failure goes to `log`.
 ///
 /// # Errors
 /// When ffmpeg or whisper-cli fails.
 pub fn whisper(
-    bins: &Bins,
+    hearing: &Hearing,
     audio: &Path,
     model: &str,
     language: &str,
     hint: &str,
+    log: &dyn Fn(&str),
 ) -> Result<String> {
+    let deadline = Instant::now() + hearing.timeout;
     let wav = suffixed(audio, ".wav");
     let mut pieces = Vec::new();
-    let heard = hear(bins, audio, &wav, model, language, hint, &mut pieces);
+    let heard = split(hearing, audio, &wav, &mut pieces, deadline).and_then(|whole| {
+        let inputs: Vec<&Path> = if whole {
+            vec![&wav]
+        } else {
+            pieces.iter().map(PathBuf::as_path).collect()
+        };
+        transcribe(hearing, &inputs, model, language, hint, log, deadline)
+    });
     let removed = remove_all(std::iter::once(&wav).chain(&pieces));
     let heard = heard?;
     removed?;
@@ -282,8 +479,7 @@ pub fn whisper(
 fn remove_all<'a>(files: impl IntoIterator<Item = &'a PathBuf>) -> Result<()> {
     let mut removed = Ok(());
     for file in files {
-        if let Err(err) = fs::remove_file(file)
-            && err.kind() != std::io::ErrorKind::NotFound
+        if let Err(err) = files::remove(file)
             && removed.is_ok()
         {
             removed = Err(err.into());
@@ -292,21 +488,20 @@ fn remove_all<'a>(files: impl IntoIterator<Item = &'a PathBuf>) -> Result<()> {
     removed
 }
 
-/// [`whisper`] by way of `wav`, with each stretch of speech it cuts in
-/// `pieces`.
-fn hear(
-    bins: &Bins,
+/// Converts `audio` to `wav` and cuts each stretch of speech in it to a
+/// file in `pieces`; true when the one stretch is the whole `wav`, with no
+/// pieces. Each run of ffmpeg ends by `deadline`.
+fn split(
+    hearing: &Hearing,
     audio: &Path,
     wav: &Path,
-    model: &str,
-    language: &str,
-    hint: &str,
     pieces: &mut Vec<PathBuf>,
-) -> Result<String> {
+    deadline: Instant,
+) -> Result<bool> {
     let wav_arg = wav.to_string_lossy().into_owned();
     let filter = format!("silencedetect=noise={NOISE}:d={PAUSE},ametadata=mode=print:file=-");
     let ran = run_tool(
-        &bins.ffmpeg,
+        &hearing.ffmpeg,
         &[
             "-nostdin",
             "-loglevel",
@@ -327,20 +522,32 @@ fn hear(
             "-y",
             &wav_arg,
         ],
-        bins.timeout,
+        deadline.saturating_duration_since(Instant::now()),
     )?;
     let length = fs::metadata(wav)?.len() / BYTES_PER_MS;
     let parts = stretches(&silences(&ran.stdout), length);
-    let inputs = if parts == [(0, length)] {
-        vec![wav]
-    } else {
-        cut(bins, audio, &wav_arg, &parts, length, pieces)?;
-        pieces.iter().map(PathBuf::as_path).collect()
-    };
+    if parts == [(0, length)] {
+        return Ok(true);
+    }
+    cut(hearing, audio, &wav_arg, &parts, length, pieces, deadline)?;
+    Ok(false)
+}
+
+/// What whisper-cli hears in `inputs`, one run each, all by `deadline`,
+/// joined by the mark of a pause.
+fn transcribe(
+    hearing: &Hearing,
+    inputs: &[&Path],
+    model: &str,
+    language: &str,
+    hint: &str,
+    log: &dyn Fn(&str),
+    deadline: Instant,
+) -> Result<String> {
     let threads = std::thread::available_parallelism()
         .map_or(1, std::num::NonZero::get)
         .to_string();
-    let vad = bins
+    let vad = hearing
         .vad
         .as_deref()
         .filter(|vad| vad.exists())
@@ -348,9 +555,8 @@ fn hear(
     // whisper-cli's own 100 ms of silence and 30 ms of pad cut words apart
     // in phone recordings
     let (pause, pad) = ((PAUSE * 1000).to_string(), PAD.to_string());
-    let deadline = Instant::now() + bins.timeout;
     let mut said = Vec::new();
-    for input in &inputs {
+    for input in inputs {
         let input = input.to_string_lossy();
         let mut args = vec![
             "-m", model, "-f", &input, "-l", language, "-nt", "-t", &threads,
@@ -359,7 +565,7 @@ fn hear(
             args.extend(["--prompt", hint]);
         }
         // The JSON goes to stdout in place of the text
-        if bins.mark_unsure {
+        if hearing.mark_unsure {
             args.extend(["-ojf", "-of", "-"]);
         }
         let left = || deadline.saturating_duration_since(Instant::now());
@@ -367,15 +573,20 @@ fn hear(
         // cannot use, must not lose the recording
         let run = |on: &[&str]| {
             let Some(vad) = &vad else {
-                return run_tool(&bins.whisper, &[&args[..], on].concat(), left());
+                return run_tool(&hearing.whisper, &[&args[..], on].concat(), left());
             };
             let with_vad = ["--vad", "-vm", vad, "-vsd", &pause, "-vp", &pad];
-            run_tool(&bins.whisper, &[&args[..], on, &with_vad].concat(), left()).or_else(|err| {
-                eprintln!("error: {err}; heard again without VAD");
-                run_tool(&bins.whisper, &[&args[..], on].concat(), left())
+            run_tool(
+                &hearing.whisper,
+                &[&args[..], on, &with_vad].concat(),
+                left(),
+            )
+            .or_else(|err| {
+                log(&format!("error: {err}; heard again without VAD"));
+                run_tool(&hearing.whisper, &[&args[..], on].concat(), left())
             })
         };
-        let device = bins.gpu.map(|gpu| gpu.to_string());
+        let device = hearing.gpu.map(|gpu| gpu.to_string());
         let ran = match &device {
             None => run(&[])?,
             Some(device) => match run(&["-dev", device]) {
@@ -383,12 +594,12 @@ fn hear(
                 // A GPU that is absent, full or broken must not lose the
                 // recording
                 Err(err) => {
-                    eprintln!("error: {err}; the CPU hears it");
+                    log(&format!("error: {err}; the CPU hears it"));
                     run(&["-ng"])?
                 }
             },
         };
-        let heard = if bins.mark_unsure {
+        let heard = if hearing.mark_unsure {
             marked(&ran.stdout)?
         } else {
             ran.stdout
@@ -500,22 +711,22 @@ pub const SPEAK_MODEL: &str = "phonon";
 /// # Errors
 /// [`Error::Refused`] while no server listens on `socket`; else when the
 /// server or ffmpeg fails, or both together take longer than
-/// `bins.timeout`.
+/// `speaking.timeout`.
 pub fn speak(
-    bins: &Bins,
+    speaking: &Speaking,
     socket: &Path,
     text: &str,
     out: &Path,
     audio: Audio,
 ) -> Result<(Vec<u8>, u64)> {
-    let deadline = Instant::now() + bins.timeout;
+    let deadline = Instant::now() + speaking.timeout;
     let wav = synthesize(socket, text, deadline)?;
     let length = wav_length(&wav)?;
     if audio == Audio::Wav {
         return Ok((wav, length));
     }
     let files = [".wav", ".ogg"].map(|suffix| suffixed(out, suffix));
-    let encoded = encode(bins, &wav, &files, deadline);
+    let encoded = encode(speaking, &wav, &files, deadline);
     let removed = remove_all(&files);
     let encoded = encoded?;
     removed?;
@@ -523,11 +734,16 @@ pub fn speak(
 }
 
 /// `wav` in Ogg Opus by ffmpeg, by way of the wav and ogg `files`.
-fn encode(bins: &Bins, wav: &[u8], files: &[PathBuf; 2], deadline: Instant) -> Result<Vec<u8>> {
+fn encode(
+    speaking: &Speaking,
+    wav: &[u8],
+    files: &[PathBuf; 2],
+    deadline: Instant,
+) -> Result<Vec<u8>> {
     fs::write(&files[0], wav)?;
     let [input, ogg] = files.each_ref().map(|file| file.to_string_lossy());
     run_tool(
-        &bins.ffmpeg,
+        &speaking.ffmpeg,
         &[
             "-nostdin",
             "-loglevel",
@@ -751,6 +967,32 @@ fn wav_length(wav: &[u8]) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rest_doubles_with_each_time_out_in_a_row_up_to_its_cap() {
+        let start = Instant::now();
+        let mut rest = Rest::default();
+        let mut at = start;
+        let mut spans = Vec::new();
+        for _ in 0..7 {
+            rest = rest.after(at, true);
+            spans.push(rest.left(at).expect("rests").as_secs() / 60);
+            at += Duration::from_hours(1);
+            assert_eq!(rest.left(at), None);
+        }
+        assert_eq!(spans, [1, 2, 4, 8, 16, 30, 30]);
+    }
+
+    #[test]
+    fn rest_ends_with_a_try_that_does_not_time_out() {
+        let start = Instant::now();
+        let rest = Rest::default().after(start, true).after(start, true);
+        assert_eq!(rest.left(start), Some(REST_FIRST * 2));
+        assert_eq!(rest.left(start + REST_FIRST), Some(REST_FIRST));
+        let rest = rest.after(start, false);
+        assert_eq!(rest.left(start), None);
+        assert_eq!(rest.after(start, true).left(start), Some(REST_FIRST));
+    }
 
     #[test]
     fn seconds_are_read_as_millis() {

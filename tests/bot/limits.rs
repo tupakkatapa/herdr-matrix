@@ -1,6 +1,6 @@
 //! Sizes, ages, failures and the journal.
 
-use crate::fakes::{OWNER, T, c, fruit, ms, msg, react};
+use crate::fakes::{OWNER, T, c, fruit, last_msgtype, ms, msg, react};
 use herdr_matrix::bot::To;
 use herdr_matrix::bot::{PENDING_TTL, SENT_MAX};
 use herdr_matrix::render::EVENT_MAX;
@@ -176,11 +176,10 @@ fn unexpected_error_is_named_and_logged() {
     t.tell("!agents");
     assert_eq!(
         t.new_msgs(),
-        [
-            "Could not deliver the message: unexpected data: no agents. \
-          This is a bug; the journal has the details."
-        ]
+        ["Could not run !agents: unexpected data: no agents. \
+          This is a bug; the journal has the details."]
     );
+    assert_eq!(last_msgtype(&t), "m.notice");
     assert_eq!(t.log_lines(), ["error: unexpected data: no agents"]);
 }
 
@@ -297,7 +296,7 @@ fn failed_post_does_not_lose_the_away_sweep() {
     t.set("wA:p1", "blocked");
     t.set("wB:p1", "blocked");
     t.poll();
-    t.go_afk();
+    t.go_away();
     t.matrix.0.borrow_mut().fail_send = 1;
     t.poll();
     assert!(t.log_lines().iter().any(|l| l.contains("send failed")));
@@ -403,7 +402,7 @@ fn failed_away_notice_is_posted_later() {
     t.said("wA:p1", &[("u1", "Done.")], None);
     t.set("wA:p1", "working");
     t.poll();
-    t.go_afk();
+    t.go_away();
     t.set("wA:p1", "idle");
     t.matrix.0.borrow_mut().fail_send = 1;
     let _ = t.bot.poll();
@@ -575,15 +574,16 @@ fn screen_defaults_to_twenty_lines() {
 }
 
 #[test]
-fn failed_new_agent_is_said() {
+fn failed_new_agent_is_said_quietly() {
     let mut t = T::new();
     std::fs::create_dir_all(t.dir.path().join("ws/a/beta")).expect("mkdir");
     broken(&t, "workspace", "create");
     t.tell("!new beta");
     assert_eq!(
         t.new_msgs(),
-        ["Could not deliver the message: herdr: create failed. Is herdr running?"]
+        ["Could not run !new: herdr: create failed. Is herdr running?"]
     );
+    assert_eq!(last_msgtype(&t), "m.notice");
     assert_eq!(t.bot.state().attached, None);
 }
 
@@ -731,7 +731,7 @@ fn failed_nick_does_not_fail_exit_or_new() {
         .push("/state/m.room.member/".into());
     t.tell("!exit");
     t.tell("!exit now");
-    assert_eq!(t.last_msg(), "Closed repo-wA.");
+    assert_eq!(t.last_msg(), "Quit repo-wA and closed its pane.");
     assert_eq!(t.bot.state().attached, None);
     t.tell("!new beta");
     assert!(

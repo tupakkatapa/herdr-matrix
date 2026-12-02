@@ -188,7 +188,7 @@ fn unprompted_messages_stay_in_the_main_timeline() {
     thread_prompt(&mut t, None, "go");
     answers(&mut t, &[("u2", "Found it.")]);
     let from = sent(&t).len();
-    t.go_afk();
+    t.go_away();
     t.said(
         "wA:p1",
         &[

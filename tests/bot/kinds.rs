@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use crate::fakes::{T, c};
-use herdr_matrix::bot::{AgentSettings, Sandbox};
+use herdr_matrix::bot::{AgentSettings, Answer, Sandbox};
 use herdr_matrix::kind::{self, Kind, Unread};
 use serde_json::json;
 
@@ -18,6 +18,12 @@ use serde_json::json;
 /// call and its result.
 const HELLO: &str = include_str!("../fixtures/pi/hello.jsonl");
 const TOOL: &str = include_str!("../fixtures/pi/tool.jsonl");
+
+/// The bot's reader of the records, with `home` for `$HOME`.
+pub fn read_in(home: PathBuf) -> Answer {
+    let mut records = kind::Records::new(Box::new(|_| None), home);
+    Box::new(move |ask| records.read(ask))
+}
 
 /// `wA:p1` is a pi agent in `/w/a`, read as the bot reads it; the path of
 /// its session file, which holds an earlier turn.
@@ -30,7 +36,7 @@ fn pi(t: &mut T) -> PathBuf {
     let session = home.join(".pi/agent/sessions/--w-a--/2026_s.jsonl");
     fs::create_dir_all(session.parent().expect("a directory")).expect("mkdir");
     fs::write(&session, HELLO).expect("write");
-    t.bot.deps_mut().answer = Box::new(move |a| kind::turn(a, Some(&home)));
+    t.bot.deps_mut().answer = read_in(home);
     session
 }
 
@@ -97,11 +103,12 @@ fn failed_read_at_the_end_does_not_end_the_turn() {
     let home = t.dir.path().join("home");
     let fail = Rc::new(Cell::new(false));
     let failing = Rc::clone(&fail);
-    t.bot.deps_mut().answer = Box::new(move |a| {
+    let mut read = read_in(home);
+    t.bot.deps_mut().answer = Box::new(move |ask| {
         if failing.take() {
             Err(Unread)
         } else {
-            kind::turn(a, Some(&home))
+            read(ask)
         }
     });
     t.set("wA:p1", "idle");
@@ -282,7 +289,7 @@ fn kind_without_a_reader_shows_its_screen() {
         .borrow_mut()
         .kinds
         .insert("wA:p1".into(), "codex".into());
-    t.bot.deps_mut().answer = Box::new(move |a| kind::turn(a, Some(&home)));
+    t.bot.deps_mut().answer = read_in(home);
     t.prompted("Hello");
     t.set("wA:p1", "working");
     t.poll();
@@ -300,7 +307,7 @@ fn slash_command_to_a_kind_without_a_reader_shows_its_screen() {
         .borrow_mut()
         .kinds
         .insert("wA:p1".into(), "codex".into());
-    t.bot.deps_mut().answer = Box::new(move |a| kind::turn(a, Some(&home)));
+    t.bot.deps_mut().answer = read_in(home);
     t.prompted("/status");
     t.poll();
     assert!(t.new_msgs().is_empty());
@@ -375,7 +382,7 @@ fn opencode(t: &mut T, panes: &[&str]) -> PathBuf {
     let home = t.dir.path().join("home");
     let db = home.join(".local/share/opencode/opencode-stable.db");
     opencode_db(&db);
-    t.bot.deps_mut().answer = Box::new(move |a| kind::turn(a, Some(&home)));
+    t.bot.deps_mut().answer = read_in(home);
     db
 }
 
@@ -391,7 +398,7 @@ fn opencode_question_shows_and_a_number_answers_it() {
     fs::create_dir_all(db.parent().expect("a directory")).expect("mkdir");
     // OpenCode 1.15.10 asked this in a real run, and waits on it
     fs::write(&db, include_bytes!("../fixtures/opencode/question.db")).expect("write");
-    t.bot.deps_mut().answer = Box::new(move |a| kind::turn(a, Some(&home)));
+    t.bot.deps_mut().answer = read_in(home);
     t.working_then("blocked", "wA:p1");
     let asked = t.last_msg();
     assert!(

@@ -1,5 +1,5 @@
 //! What the bot keeps across restarts, in `matrix-state.json`. A file of
-//! an older version loads; keys this version does not know are kept.
+//! any version loads; keys the bot does not know are kept.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -95,17 +95,18 @@ pub struct State {
     /// The messages that showed a choice, open or ended, oldest first
     #[serde(skip_serializing_if = "IndexSet::is_empty")]
     pub choices: IndexSet<String>,
-    pub spawned: IndexMap<String, Chat>,
+    #[serde(rename = "spawned")]
+    pub own_chats: IndexMap<String, Chat>,
     /// The sha256 of a picture → its mxc URI
     pub avatars: IndexMap<String, String>,
     /// The `cwd` of each configured agent whose own chat the owner closed:
     /// the bot opens it again only on `!chat`
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub left: BTreeSet<String>,
-    /// `VERSION`; 0 in a file of a version before it
+    /// `VERSION`; 0 in a file without it
     pub version: u64,
-    /// The messages in `sent` of a file of version 0, which did not keep
-    /// `choices`: a reaction on one does what that version did
+    /// The messages in `sent` of a file of version 0, which has no
+    /// `choices`: a reaction on one only answers an open choice
     #[serde(skip_serializing_if = "IndexSet::is_empty")]
     pub earlier: IndexSet<String>,
     #[serde(flatten)]
@@ -183,20 +184,21 @@ pub struct Progress {
 pub struct Origin {
     pub slash: bool,
     pub started: bool,
-    pub spawned: bool,
+    #[serde(rename = "spawned")]
+    pub own: bool,
 }
 
-/// An agent's own chat: its contact user and their direct room.
+/// An agent's own chat: its user and their direct room.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Chat {
     pub user: String,
     pub room: String,
     pub since: Option<String>,
-    /// The contact's display name last set
+    /// The user's display name last set
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// The sha256 of the contact's picture last set
+    /// The sha256 of the user's picture last set
     #[serde(skip_serializing_if = "Option::is_none")]
     pub avatar: Option<String>,
     /// The `cwd` of the settings of its agent: the chat lasts while they do
@@ -207,7 +209,8 @@ pub struct Chat {
 }
 
 /// The message that showed the choice an agent waits on, and the
-/// fingerprint of that choice. An older version saved the event alone.
+/// fingerprint of that choice. The file holds the pair, or the event
+/// alone.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Asked {
     pub event: Option<String>,
@@ -396,7 +399,7 @@ mod tests {
         let saved = serde_json::json!({"seen": ["u1"], "worked": true, "said": false, "slash": true,
             "started": false, "polls": 1, "held": null, "at": 2.5, "spawned": true, "later": 7});
         let pending: Pending = serde_json::from_value(saved.clone()).expect("a turn");
-        assert!(pending.progress.worked && pending.origin.slash && pending.origin.spawned);
+        assert!(pending.progress.worked && pending.origin.slash && pending.origin.own);
         assert_eq!(pending.extra.keys().collect::<Vec<_>>(), ["later"]);
         assert_eq!(serde_json::to_value(&pending).expect("JSON"), saved);
     }

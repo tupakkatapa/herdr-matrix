@@ -39,7 +39,7 @@ Do not run `cargo update` in `call/`. `livekit` and `webrtc-sys` are pinned to t
   - `matrix/`: the client-server API, the HTTP transport and the sync.
   - `gate/` is the chat gate; `chats.rs` is its client.
   - `herdr.rs`: herdr's CLI. `kind/`: the agent kinds (Claude Code, pi, OpenCode); `kind/kinds.json` holds their facts for the bot and the module.
-  - `voice.rs`: whisper.cpp and the voice server. `call.rs`: the bot's side of the call helper.
+  - `voice.rs`: whisper.cpp and the voice server. `helper.rs`: the bot's side of the call helper.
   - `commands.rs`: what the owner may type or say. `render.rs`: text as the chat shows it.
   - `state.rs`, `inbox.rs`, `files.rs`, `media.rs`, `process.rs`, `json.rs`, `error.rs`: state, queues, files and helpers.
 - `tests/`: `bot/` runs the bot against fakes, `matrix_http/` the client against a local server, `tools.rs` the programs the bot runs and the command line.

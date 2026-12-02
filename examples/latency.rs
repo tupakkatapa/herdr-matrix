@@ -242,7 +242,10 @@ fn main() {
     let deps = Deps {
         owner: OWNER.into(),
         herdr: Box::new(FakeHerdr(s.clone())),
-        answer: Box::new(move |a| kind::turn(a, Some(&home))),
+        answer: {
+            let mut records = kind::Records::new(Box::new(|_| None), home);
+            Box::new(move |ask| records.read(ask))
+        },
         log: Box::new(|_| {}),
         files: dir.join("files"),
         ..Deps::default()
@@ -259,6 +262,7 @@ fn main() {
     };
     herdr_matrix::app::serve(
         &mut || bot.tick(),
+        &|| false,
         &|line| eprintln!("{line}"),
         &mut |wait| {
             if driver.is_finished() {

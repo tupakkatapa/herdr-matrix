@@ -10,7 +10,7 @@ use std::time::Duration;
 use regex::Regex;
 
 use super::{AgentSettings, Bot, RETRY_MAX, To, same_dir};
-use crate::commands::{Place, contact, helps};
+use crate::commands::{Place, helps, own_help};
 use crate::herdr::Agent;
 use crate::matrix::{Api as _, As};
 use crate::state::{Chat, sha256_hex};
@@ -52,15 +52,15 @@ impl Bot {
         let Some(a) = self.pick(query, agents, "Open a chat with which", replied)? else {
             return Ok(());
         };
-        if let Some(chat) = self.state.spawned.get(&a.pane_id) {
+        if let Some(chat) = self.state.own_chats.get(&a.pane_id) {
             let text = format!("**{}** has a chat already: {}.", a.name, chat.user);
-            self.say(&text, To::default())?;
+            self.say(&text, To::default().quiet())?;
             return Ok(());
         }
         let cwd = self.agent_settings(a).map(|s| s.cwd.clone());
         let dormant = self
             .state
-            .spawned
+            .own_chats
             .iter()
             .filter(|(p, _)| !agents.iter().any(|b| &b.pane_id == *p))
             .find(|(_, c)| {
@@ -71,17 +71,17 @@ impl Bot {
             })
             .map(|(p, _)| p.clone());
         let Some(dormant) = dormant else {
-            return self.open_chat_for(a);
+            return self.open_chat_for(a, To::default().quiet());
         };
         self.move_chat(&dormant, a)?;
-        let chat = self.state.spawned[&a.pane_id].clone();
+        let chat = self.state.own_chats[&a.pane_id].clone();
         let again = format!(
             "This chat is {}'s own again: what you write here goes to it alone.",
             a.name
         );
         self.say(&again, To::chat(Some(&chat)))?;
         let said = format!("**{}** has its own chat again: {}.", a.name, chat.user);
-        self.say(&said, To::default())?;
+        self.say(&said, To::default().quiet())?;
         Ok(())
     }
 
@@ -91,11 +91,11 @@ impl Bot {
     /// go to `a`.
     pub(super) fn move_chat(&mut self, from: &str, a: &Agent) -> Result<()> {
         let to = a.pane_id.clone();
-        let Some(chat) = self.state.spawned.shift_remove(from) else {
+        let Some(chat) = self.state.own_chats.shift_remove(from) else {
             return Ok(());
         };
         self.forget_retries(from, &chat.user);
-        self.state.spawned.insert(to.clone(), chat);
+        self.state.own_chats.insert(to.clone(), chat);
         self.missing.shift_remove(from);
         self.state.pending.shift_remove(from);
         self.end_choice(from);
@@ -136,17 +136,17 @@ impl Bot {
     /// The name of the configured agent whose own chat is in `pane`: its
     /// display name, else its folder's.
     pub(super) fn chat_agent_name(&self, pane: &str) -> Option<String> {
-        let cwd = self.state.spawned.get(pane)?.agent.as_deref()?;
+        let cwd = self.state.own_chats.get(pane)?.agent.as_deref()?;
         let settings = self.deps.agents.iter().find(|s| same_dir(&s.cwd, cwd))?;
         let folder = cwd.trim_end_matches('/').rsplit('/').next();
         settings.name.clone().or_else(|| folder.map(str::to_owned))
     }
 
-    /// Opens the own chat of `a`.
-    fn open_chat_for(&mut self, a: &Agent) -> Result<()> {
-        let user = self.contact_user(&a.name)?;
-        let display = self.contact_name(a);
-        let avatar = self.register(&user, &display, self.contact_avatar(a))?;
+    /// Opens the own chat of `a`, and says so `to` the main chat.
+    fn open_chat_for(&mut self, a: &Agent, to: To) -> Result<()> {
+        let user = self.own_chat_user(&a.name)?;
+        let display = self.own_chat_name(a);
+        let avatar = self.register(&user, &display, self.own_chat_picture(a))?;
         let since = self
             .matrix
             .sync(None, As::User(&user), Duration::ZERO)?
@@ -167,12 +167,12 @@ impl Bot {
         if let Some(cwd) = &chat.agent {
             self.state.left.remove(cwd);
         }
-        self.state.spawned.insert(a.pane_id.clone(), chat.clone());
+        self.state.own_chats.insert(a.pane_id.clone(), chat.clone());
         self.save()?;
         let setup = self.setup();
         let help = format!(
             "{}\n\n{}",
-            contact(&a.name, setup),
+            own_help(&a.name, setup),
             helps(Place::Own, setup)
         );
         self.say(&help, To::chat(Some(&chat)))?;
@@ -181,7 +181,7 @@ impl Bot {
                 "**{}** has its own chat now: {user}. Accept its invite.",
                 a.name
             ),
-            To::default(),
+            to,
         )?;
         Ok(())
     }
@@ -198,7 +198,7 @@ impl Bot {
             .filter(|s| {
                 !self
                     .state
-                    .spawned
+                    .own_chats
                     .values()
                     .any(|c| c.agent.as_deref().is_some_and(|cwd| same_dir(cwd, &s.cwd)))
             })
@@ -208,11 +208,11 @@ impl Bot {
                     .filter(|a| self.started_in(&a.pane_id, &s.cwd));
                 there.next().filter(|_| there.next().is_none())
             })
-            .filter(|a| !self.state.spawned.contains_key(&a.pane_id))
+            .filter(|a| !self.state.own_chats.contains_key(&a.pane_id))
             .collect();
         for a in due {
             self.retry(&format!("chat {}", a.pane_id), RETRY_MAX, |bot| {
-                bot.open_chat_for(a)
+                bot.open_chat_for(a, To::default())
             });
         }
     }
@@ -228,37 +228,37 @@ impl Bot {
         self.deps.agents.iter().any(|s| same_dir(&s.cwd, cwd))
     }
 
-    /// The display name of an agent's contact: the bot's name and the
+    /// The display name of the user of an agent's own chat: the bot's name and the
     /// agent's, or the agent's alone.
-    fn contact_name(&self, a: &Agent) -> String {
+    fn own_chat_name(&self, a: &Agent) -> String {
         let settings = self.agent_settings(a);
         let agent = settings.and_then(|s| s.name.as_deref()).unwrap_or(&a.name);
         let prefix = settings
             .and_then(|s| s.prefix)
-            .unwrap_or(self.deps.spawn_prefix);
+            .unwrap_or(self.deps.own_chat_prefix);
         match &self.deps.name {
             Some(name) if prefix => format!("{name} · {agent}"),
             _ => agent.to_owned(),
         }
     }
 
-    /// The picture of an agent's contact, if any.
-    fn contact_avatar(&self, a: &Agent) -> Option<PathBuf> {
+    /// The picture of the user of an agent's own chat, if any.
+    fn own_chat_picture(&self, a: &Agent) -> Option<PathBuf> {
         self.agent_settings(a)
             .and_then(|s| s.avatar.clone())
-            .or_else(|| self.deps.spawn_avatar.clone())
+            .or_else(|| self.deps.own_chat_avatar.clone())
             .filter(|p| !p.as_os_str().is_empty())
     }
 
-    /// Gives each contact the name and picture its agent has now; one that
+    /// Gives the user of each own chat the name and picture its agent has now; one that
     /// fails is tried again later.
-    pub(super) fn rename_contacts(&mut self, agents: &[Agent]) {
+    pub(super) fn rename_own_chats(&mut self, agents: &[Agent]) {
         for a in agents {
-            let Some(chat) = self.state.spawned.get(&a.pane_id) else {
+            let Some(chat) = self.state.own_chats.get(&a.pane_id) else {
                 continue;
             };
             let user = chat.user.clone();
-            let name = self.contact_name(a);
+            let name = self.own_chat_name(a);
             if chat.name.as_deref() != Some(name.as_str()) {
                 self.retry(&format!("rename {user}"), RETRY_MAX, |bot| {
                     bot.rename(&a.pane_id, &user, name)
@@ -270,10 +270,10 @@ impl Bot {
         }
     }
 
-    /// Sets the picture of an agent's contact when it differs from the one
+    /// Sets the picture of the user of an agent's own chat when it differs from the one
     /// last set; each picture is read once per run.
     fn repaint(&mut self, a: &Agent, user: &str) -> Result<()> {
-        let Some(path) = self.contact_avatar(a) else {
+        let Some(path) = self.own_chat_picture(a) else {
             return Ok(());
         };
         let want = if let Some(digest) = self.digests.get(&path) {
@@ -283,20 +283,20 @@ impl Bot {
             self.digests.insert(path.clone(), digest.clone());
             digest
         };
-        let Some(chat) = self.state.spawned.get(&a.pane_id) else {
+        let Some(chat) = self.state.own_chats.get(&a.pane_id) else {
             return Ok(());
         };
         if chat.avatar.as_deref() == Some(want.as_str()) {
             return Ok(());
         }
         let digest = self.set_picture(user, &path)?;
-        if let Some(chat) = self.state.spawned.get_mut(&a.pane_id) {
+        if let Some(chat) = self.state.own_chats.get_mut(&a.pane_id) {
             chat.avatar = Some(digest);
         }
         self.save()
     }
 
-    /// Sets a contact's picture; its sha256.
+    /// Sets the picture of an own chat's user; its sha256.
     fn set_picture(&mut self, user: &str, path: &Path) -> Result<String> {
         let data = fs::read(path)?;
         let digest = sha256_hex(&data);
@@ -309,14 +309,14 @@ impl Bot {
     fn rename(&mut self, pane: &str, user: &str, name: String) -> Result<()> {
         self.matrix
             .set_displayname(user, As::User(user), Some(&name))?;
-        if let Some(chat) = self.state.spawned.get_mut(pane) {
+        if let Some(chat) = self.state.own_chats.get_mut(pane) {
             chat.name = Some(name);
         }
         self.save()
     }
 
     /// A free user of the appservice for an agent of this name.
-    fn contact_user(&mut self, name: &str) -> Result<String> {
+    fn own_chat_user(&mut self, name: &str) -> Result<String> {
         static SLUG: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"[^a-z0-9._=-]+").expect("a valid pattern"));
         let me = self.me()?;
@@ -335,7 +335,7 @@ impl Bot {
         };
         let taken: BTreeSet<&str> = self
             .state
-            .spawned
+            .own_chats
             .values()
             .map(|c| c.user.as_str())
             .collect();
@@ -365,7 +365,11 @@ impl Bot {
 
     /// Ends an agent's own chat; the agent keeps running.
     pub(super) fn end_chat(&mut self, pane: &str, why: Why) -> Result<()> {
-        let chat = self.state.spawned.shift_remove(pane).ok_or(Error::NoChat)?;
+        let chat = self
+            .state
+            .own_chats
+            .shift_remove(pane)
+            .ok_or(Error::NoChat)?;
         self.forget_retries(pane, &chat.user);
         self.save()?;
         self.log(&format!("{pane} chat ended: {}", why.reason()));
@@ -376,9 +380,11 @@ impl Bot {
         Ok(())
     }
 
-    /// Says goodbye and leaves; a room someone else is in hears nothing.
+    /// Says goodbye and leaves, quietly when the owner asked; a room
+    /// someone else is in hears nothing.
     fn leave_chat(&mut self, chat: &Chat, why: Why) -> Result<()> {
         let to = To::chat(Some(chat));
+        let to = if why == Why::Asked { to.quiet() } else { to };
         if why == Why::Ended {
             self.say("The agent ended.", to)?;
         }
@@ -391,7 +397,7 @@ impl Bot {
     /// Notes that the owner closed the own chat in `pane`, of an agent that
     /// gets one as soon as the bot sees it; `end_chat` saves it.
     fn mark_left(&mut self, pane: &str) {
-        let cwd = self.state.spawned.get(pane).and_then(|c| c.agent.clone());
+        let cwd = self.state.own_chats.get(pane).and_then(|c| c.agent.clone());
         if let Some(cwd) = cwd.filter(|cwd| {
             self.deps
                 .agents
@@ -409,24 +415,24 @@ impl Bot {
         rest: &str,
         agents: &[Agent],
         chat: Option<&Chat>,
-        contact: Option<&str>,
+        own_pane: Option<&str>,
         replied: Option<&str>,
     ) -> Result<()> {
-        if let Some(contact) = contact {
+        if let Some(own_pane) = own_pane {
             if rest.is_empty() {
-                self.mark_left(contact);
-                return self.end_chat(contact, Why::Asked);
+                self.mark_left(own_pane);
+                return self.end_chat(own_pane, Why::Asked);
             }
             self.say(
                 "!leave <name> works in the main chat only; !leave alone closes this chat.",
-                To::chat(chat),
+                To::chat(chat).quiet(),
             )?;
             return Ok(());
         }
         let Some(a) = self.pick(rest, agents, "Close the chat of which", replied)? else {
             return Ok(());
         };
-        let closed = self.state.spawned.contains_key(&a.pane_id);
+        let closed = self.state.own_chats.contains_key(&a.pane_id);
         let said = if closed {
             self.mark_left(&a.pane_id);
             self.end_chat(&a.pane_id, Why::Asked)?;
@@ -434,8 +440,7 @@ impl Bot {
         } else {
             format!("**{}** has no chat of its own.", a.name)
         };
-        let to = To::default();
-        self.say(&said, if closed { to.quiet() } else { to })?;
+        self.say(&said, To::default().quiet())?;
         Ok(())
     }
 }

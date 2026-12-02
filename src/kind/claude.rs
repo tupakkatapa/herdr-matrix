@@ -2,31 +2,30 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use indexmap::IndexMap;
 use serde_json::Value;
 
-use super::{Read, Reader, TAIL, newest_session, tail};
-use crate::herdr::{Agent, Questions, Session, Turn};
+use super::{Cx, Read, Reader, TAIL, newest_session, tail};
+use super::{Questions, Turn};
+use crate::herdr::Agent;
 
 /// Reads the transcript of the session herdr reports; a confined agent's
 /// newest one in `projects` of its state directory.
 pub struct Claude;
 
-const LABEL: &str = "claude";
-
 impl Reader for Claude {
-    fn label(&self) -> &'static str {
-        LABEL
+    fn variable(&self) -> &'static str {
+        "CLAUDE_CONFIG_DIR"
     }
 
-    fn turn(&self, agent: &Agent, home: Option<&Path>) -> Read {
-        Ok(turn(agent, home))
+    fn turn(&self, agent: &Agent, dir: &Path, _: &mut Cx) -> Read {
+        Ok(turn(agent, dir))
     }
 
-    fn confined_turn(&self, state: &Path) -> Read {
-        Ok(newest_session(state, "projects").map(|text| parse(&text)))
+    fn confined_turn(&self, dir: &Path, state: &Path, _: &mut Cx) -> Read {
+        Ok(newest_session(state, &dir.join("projects")).map(|text| parse(&text)))
     }
 
     fn by_folder(&self, _: &Agent) -> bool {
@@ -34,24 +33,19 @@ impl Reader for Claude {
     }
 }
 
-/// What Claude did since the last prompt, from its transcript. None for
-/// other agents.
-#[must_use]
-pub fn turn(agent: &Agent, home: Option<&Path>) -> Option<Turn> {
-    read_turn(agent.session.as_ref()?, home, TAIL)
+/// What Claude did since the last prompt, from its transcript in `dir`,
+/// its own directory.
+fn turn(agent: &Agent, dir: &Path) -> Option<Turn> {
+    read_turn(agent, dir, TAIL)
 }
 
 /// `turn` from the last `tail` bytes of the transcript.
-#[must_use]
-pub fn read_turn(session: &Session, home: Option<&Path>, bytes: u64) -> Option<Turn> {
-    if session.agent != LABEL || session.id.is_empty() {
+fn read_turn(agent: &Agent, dir: &Path, bytes: u64) -> Option<Turn> {
+    let session = agent.session.as_ref()?;
+    if session.agent != agent.kind.label() || session.id.is_empty() {
         return None;
     }
-    let home = home.map_or_else(
-        || PathBuf::from(std::env::var("HOME").unwrap_or_default()),
-        Path::to_path_buf,
-    );
-    let projects = fs::read_dir(home.join(".claude").join("projects")).ok()?;
+    let projects = fs::read_dir(dir.join("projects")).ok()?;
     let path = projects
         .filter_map(std::result::Result::ok)
         .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
@@ -155,7 +149,7 @@ pub(super) fn parse(text: &str) -> Turn {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::herdr::Status;
+    use crate::herdr::{Session, Status};
     use crate::kind::Kind;
     use crate::testutil::TempDir;
     use serde_json::json;
@@ -205,6 +199,33 @@ mod tests {
     }
 
     #[test]
+    fn transcript_is_in_the_directory_its_variable_names() {
+        let dir = TempDir::new();
+        let (home, config) = (dir.path().join("home"), dir.path().join("config"));
+        let said = |text: &str| {
+            [
+                json!({"type": "user", "message": {"content": "Hello"}}),
+                json!({"type": "assistant", "uuid": "a1", "message": {"content": [{"type": "text", "text": text}]}}),
+            ]
+        };
+        for (at, text) in [(&home.join(".claude"), "home"), (&config, "config")] {
+            fs::create_dir_all(at.join("projects/-x")).expect("mkdir");
+            write_lines(&at.join("projects/-x/sid.jsonl"), &said(text));
+        }
+        let set = config.to_string_lossy().into_owned();
+        let env = move |name: &str| (name == "CLAUDE_CONFIG_DIR").then(|| set.clone());
+        let mut records = crate::kind::Records::new(Box::new(env), home.clone());
+        assert_eq!(
+            records.turn(&claude("sid")),
+            Ok(Some(expect(&[("a1", "config")], None)))
+        );
+        assert_eq!(
+            crate::kind::Records::at(&home).turn(&claude("sid")),
+            Ok(Some(expect(&[("a1", "home")], None)))
+        );
+    }
+
+    #[test]
     fn claude_turn_reads_the_transcript() {
         let dir = TempDir::new();
         let home = dir.path().join("home");
@@ -228,7 +249,7 @@ mod tests {
         );
         let agent = claude("sid");
         assert_eq!(
-            turn(&agent, Some(&home)),
+            turn(&agent, &home.join(".claude")),
             Some(Turn {
                 prompt: Some("q2".into()),
                 earlier: expect(&[("a1", "old")], None).messages,
@@ -241,7 +262,7 @@ mod tests {
             {"type": "tool_use", "id": "t1", "name": "AskUserQuestion", "input": {"questions": fruit()}}]}}),
         );
         assert_eq!(
-            turn(&agent, Some(&home))
+            turn(&agent, &home.join(".claude"))
                 .expect("turn")
                 .question
                 .map(|q| q.raw),
@@ -252,13 +273,16 @@ mod tests {
             &json!({"type": "user", "message": {"content": [
             {"type": "tool_result", "tool_use_id": "t1", "content": "x"}]}}),
         );
-        assert_eq!(turn(&agent, Some(&home)).expect("turn").question, None);
-        assert_eq!(turn(&claude("nope"), Some(&home)), None);
+        assert_eq!(
+            turn(&agent, &home.join(".claude")).expect("turn").question,
+            None
+        );
+        assert_eq!(turn(&claude("nope"), &home.join(".claude")), None);
         let bare = Agent {
             session: None,
             ..claude("sid")
         };
-        assert_eq!(turn(&bare, Some(&home)), None);
+        assert_eq!(turn(&bare, &home.join(".claude")), None);
     }
 
     #[test]
@@ -282,12 +306,7 @@ mod tests {
             lines[3].to_string().len() + 30,
         ] {
             assert_eq!(
-                read_turn(
-                    agent.session.as_ref().expect("a session"),
-                    Some(&home),
-                    tail as u64
-                )
-                .map(|turn| turn.messages),
+                read_turn(&agent, &home.join(".claude"), tail as u64).map(|turn| turn.messages),
                 want,
                 "tail {tail}"
             );
@@ -352,7 +371,7 @@ mod tests {
         );
         let agent = claude("sid");
         assert_eq!(
-            turn(&agent, Some(&home)),
+            turn(&agent, &home.join(".claude")),
             Some(expect(&[("a1", "Looking.")], Some(fruit())))
         );
     }

@@ -225,8 +225,8 @@ fn last_reaction_of_a_take_wins() {
 }
 
 #[test]
-fn reaction_is_tried_again_after_a_transport_failure_or_server_error() {
-    for status in [None, Some(502)] {
+fn reaction_is_tried_again_after_a_transport_failure_server_error_or_rate_limit() {
+    for status in [None, Some(502), Some(429)] {
         let mut t = T::new();
         two_messages(&mut t);
         {
@@ -393,7 +393,7 @@ fn reaction_is_silent_while_the_agent_works_or_waits() {
         let mut t = T::new();
         two_messages(&mut t);
         t.set("wA:p1", status);
-        t.go_afk();
+        t.go_away();
         let (msgs, prompts) = (t.new_msgs(), t.prompts());
         t.react_as("wA:p1", Some(EYES), None);
         t.bot.local().expect("local");
@@ -411,7 +411,7 @@ fn message_of_an_own_chat_that_ended_or_was_made_anew_is_not_a_target() {
     let chat = t.spawn("wA:p1", "repo-wA");
     t.event_in(Some(&chat), text_ev("$c", "in its chat", &json!({})));
     t.tell_in(&chat, "!leave");
-    assert!(t.bot.state().spawned.is_empty());
+    assert!(t.bot.state().own_chats.is_empty());
     t.react_as("wA:p1", Some(EYES), None);
     t.bot.local().expect("local");
     let again = t.spawn("wA:p1", "repo-wA");
@@ -521,7 +521,7 @@ fn dropped_reaction_leaves_no_transaction_id() {
 
 #[test]
 fn failed_redaction_of_the_old_reaction_is_tried_again() {
-    for status in [None, Some(502)] {
+    for status in [None, Some(502), Some(429)] {
         let mut t = T::new();
         two_messages(&mut t);
         t.react_as("wA:p1", Some(EYES), None);
@@ -738,7 +738,7 @@ fn thumbs_up_on_the_first_part_of_a_choice_that_ended_says_so() {
     t.said("wA:p1", &[], Some(long_questions()));
     t.set("wA:p1", "working");
     t.poll();
-    t.go_afk();
+    t.go_away();
     let before = t.matrix.ids().len();
     t.set("wA:p1", "blocked");
     t.poll();
@@ -1166,7 +1166,7 @@ fn reaction_on_an_earlier_part_of_an_open_choice_counts_on_the_last() {
     t.said("wA:p1", &[], Some(long));
     t.set("wA:p1", "working");
     t.poll();
-    t.go_afk();
+    t.go_away();
     let before = t.matrix.ids().len();
     t.set("wA:p1", "blocked");
     t.poll();

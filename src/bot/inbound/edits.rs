@@ -1,18 +1,16 @@
 //! Edits and deletions of the owner's messages.
 
-use std::fs;
-
 use super::{Delivery, HeldNote, Part, Then, Unsent};
-use crate::Result;
 use crate::bot::{Bot, FOLLOW_UP, To, due, not_running};
+use crate::{Result, files};
 
 impl Bot {
     /// An edit of the owner's message `target`: a kept text changes in
     /// place; else the agent that got the message gets a correction. In an
     /// agent's own chat, only that agent. An edited command does not run,
     /// and an answer to a choice stays as sent.
-    pub(super) fn edit(&mut self, target: &str, text: &str, contact: Option<&str>) -> Result<()> {
-        let chat = contact.and_then(|c| self.state.spawned.get(c)).cloned();
+    pub(super) fn edit(&mut self, target: &str, text: &str, own_pane: Option<&str>) -> Result<()> {
+        let chat = own_pane.and_then(|c| self.state.own_chats.get(c)).cloned();
         let to = To::chat(chat.as_ref());
         if self.answers.contains(target) {
             let said = "That answer to a choice is sent. The edit does not change it.";
@@ -25,7 +23,7 @@ impl Bot {
             return Ok(());
         }
         let now = self.now();
-        if contact.is_none()
+        if own_pane.is_none()
             && let Some(kept) = self.kept.as_mut().filter(|k| !due(now, k.at, FOLLOW_UP))
             && let Some(old) = kept.items.iter_mut().find_map(|(id, item)| match item {
                 Unsent::Text(old, _) if id.as_deref() == Some(target) => Some(old),
@@ -35,7 +33,7 @@ impl Bot {
             text.clone_into(old);
             return Ok(());
         }
-        let Some(pane) = self.got(target, contact) else {
+        let Some(pane) = self.got(target, own_pane) else {
             let said = "That message did not reach an agent, so the correction was not sent. \
                         Send it as a new message.";
             self.say(said, to)?;
@@ -71,11 +69,11 @@ impl Bot {
 
     /// The pane of the agent that got the owner's message `id`; in an
     /// agent's own chat, only that agent.
-    fn got(&self, id: &str, contact: Option<&str>) -> Option<String> {
+    fn got(&self, id: &str, own_pane: Option<&str>) -> Option<String> {
         self.state
             .delivered
             .get(id)
-            .filter(|p| contact.is_none_or(|c| c == *p))
+            .filter(|p| own_pane.is_none_or(|c| c == *p))
             .cloned()
     }
 
@@ -83,7 +81,7 @@ impl Bot {
     /// dropped; the agent that got it is told. A deletion of the owner's
     /// reaction that reached an agent is an `unreact`; one whose note is
     /// still held drops that note.
-    pub(super) fn redact(&mut self, target: &str, contact: Option<&str>) -> Result<()> {
+    pub(super) fn redact(&mut self, target: &str, own_pane: Option<&str>) -> Result<()> {
         let held = |n: &HeldNote| matches!(&n.then, Then::Reacted(Some(id), _) if id == target);
         if let Some(at) = self.held_notes.iter().position(held) {
             let note = self.held_notes.remove(at);
@@ -94,15 +92,15 @@ impl Bot {
             return Ok(());
         }
         if let Some(reacted) = self.reacted_by_owner.shift_remove(target) {
-            return self.unreact(reacted, contact);
+            return self.unreact(reacted, own_pane);
         }
-        let chat = contact.and_then(|c| self.state.spawned.get(c)).cloned();
-        if self.drop_held(target, contact) || (contact.is_none() && self.drop_kept(target)) {
+        let chat = own_pane.and_then(|c| self.state.own_chats.get(c)).cloned();
+        if self.drop_held(target, own_pane) || (own_pane.is_none() && self.drop_kept(target)) {
             let said = "Dropped the deleted message; it was not sent.";
             self.say(said, To::chat(chat.as_ref()).quiet())?;
             return Ok(());
         }
-        let Some(pane) = self.got(target, contact) else {
+        let Some(pane) = self.got(target, own_pane) else {
             return Ok(());
         };
         self.state.delivered.shift_remove(target);
@@ -121,11 +119,11 @@ impl Bot {
         self.give_note(a, Delivery::Deletion, note, chat.as_ref(), Then::Nothing)
     }
 
-    /// Drops the held file of event `target` from the chat of `contact`,
+    /// Drops the held file of event `target` from the chat of `own_pane`,
     /// and its batch when no file is left; true when it was held.
-    fn drop_held(&mut self, target: &str, contact: Option<&str>) -> bool {
+    fn drop_held(&mut self, target: &str, own_pane: Option<&str>) -> bool {
         let Some(i) = self.held_files.iter().position(|h| {
-            h.to.contact() == contact && h.parts.iter().any(|p| p.id.as_deref() == Some(target))
+            h.to.own_pane() == own_pane && h.parts.iter().any(|p| p.id.as_deref() == Some(target))
         }) else {
             return false;
         };
@@ -138,9 +136,7 @@ impl Bot {
             self.held_files.remove(i);
         }
         for path in dropped.into_iter().flat_map(|p| p.paths) {
-            if let Err(err) = fs::remove_file(&path)
-                && err.kind() != std::io::ErrorKind::NotFound
-            {
+            if let Err(err) = files::remove(&path) {
                 self.log(&format!("error: {}: {err}", path.display()));
             }
         }

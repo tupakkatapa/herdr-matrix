@@ -157,9 +157,8 @@ let
         type = lib.types.str;
         example = "/home/alice/Workspace/assistant";
         description = ''
-          Absolute path of the folder the agent works in. It must equal the working directory herdr reports for the agent; a trailing `/` is ignored.
-          Each agent has its own folder. `!new` lists the folders of {option}`programs.herdr.matrix.workspace`; `!new <part of a name>` looks one or two levels deep.
-          It takes no systemd specifier such as `%h`.
+          Absolute path of the folder the agent works in. It must equal the working directory herdr reports for the agent. A trailing `/` is ignored.
+          Each agent has its own folder. It takes no systemd specifier such as `%h`.
         '';
       };
       kind = lib.mkOption {
@@ -279,9 +278,10 @@ let
   either = xs: if lib.length xs < 2 then lib.concatStrings xs else "${lib.concatStringsSep ", " (lib.init xs)} or ${lib.last xs}";
   # A name with each character outside `[A-Za-z0-9_-]` replaced by `-`
   rename = name: lib.concatMapStrings (c: if builtins.match "[A-Za-z0-9_-]" c != null then c else "-") (lib.stringToCharacters name);
-  # As the bot's `safe_url`: the token goes in clear text over plain HTTP
-  safeUrl = url: lib.hasPrefix "https://" url
-    || builtins.match "http://((localhost|127(\\.[0-9]+){3})(:[^/]*)?|\\[[0:.]*1(][^/]*)?)(/.*)?" url != null;
+  # As the bot's `safe_url`: the token goes in clear text over plain HTTP.
+  # No `@` before the path: what reads as the host may be a user.
+  safeUrl = url: builtins.match "https://[^/?#@]*([/?#].*)?" url != null
+    || builtins.match "http://(localhost|127(\\.[0-9]+){3}|\\[[0:.]*1])(:[0-9]*)?(/.*)?" url != null;
   # The characters of a systemd unit name
   unitName = name: builtins.match "[A-Za-z0-9:_.\\\\@-]*" name != null;
   unitChars = "letters, digits, `-`, `_`, `.`, `:`, `@` and `\\`";
@@ -355,13 +355,11 @@ let
     '');
   agentsFile = pkgs.writeText "herdr-matrix-agents.json" (builtins.toJSON (lib.mapAttrsToList
     (id: a: {
-      inherit (a) cwd prefix chat;
+      inherit (a) cwd prefix chat kind;
       name = a.displayName;
       avatar = if a.avatar == null then null else "${a.avatar}";
     } // lib.optionalAttrs a.autostart {
       inherit (a) autostart;
-    } // lib.optionalAttrs (a.kind != "claude") {
-      inherit (a) kind;
     } // lib.optionalAttrs a.sandbox.enable {
       sandbox = { inherit id; inherit (confined id a.kind) state uploads files; }
         // lib.optionalAttrs a.sandbox.allow.react { inherit (confined id a.kind) reactions; };
@@ -410,21 +408,26 @@ let
     mkdir -p -m 0700 "$(dirname "$sock")"
     for file in ${lib.escapeShellArgs [ (modelPath cfg.matrix.speak.voice) (modelPath cfg.matrix.speak.model) ]}; do
       if [ ! -e "$file" ]; then
-        echo "$file is missing; it may still download"
-        exit 1
+        echo "$file is missing; herdr-matrix-models did not download it"
+        exit 3
       fi
     done
     serve() {
       rm -f "$sock"
       ${lib.getExe cfg.matrix.speak.package} --config ${speakConfig} --host "unix:$sock" --no-ui --backend "$1"
     }
-    if ! serve vulkan; then
-      echo "the Vulkan backend failed; the CPU speaks"
-      serve cpu
+    serve vulkan
+    status=$?
+    # The server makes its socket after it loads the model
+    if [ "$status" = 0 ] || [ -e "$sock" ]; then
+      exit "$status"
     fi
+    echo "the Vulkan backend failed; the CPU speaks"
+    serve cpu
   '';
   fetchModels = pkgs.callPackage ./models.nix {
     dir = models;
+    speak = speaks;
     files = map (file: { inherit (file) path url; sha256 = sha256 file.hash; }) modelFiles;
   };
 in
@@ -663,7 +666,7 @@ in
         bridges = lib.mkOption {
           type = lib.types.listOf lib.types.str;
           default = [ "whatsapp" "signal" "telegram" ];
-          description = "Localpart prefixes of bridged contacts: a room is a bridged chat when a user `@<prefix>_…` on the owner's server joined it.";
+          description = "Localpart prefixes of bridged users: a room is a bridged chat when a user `@<prefix>_…` on the owner's server joined it.";
         };
         bot = lib.mkOption {
           type = lib.types.str;
@@ -890,9 +893,12 @@ in
           ExecStart = "${speakServer}";
           # The integer dot product of ggml's Vulkan backend failed in audio.cpp on an RDNA2 GPU
           Environment = [ "GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1" ];
-          # Until the models are there
-          Restart = "on-failure";
+          Restart = "always";
           RestartSec = 10;
+          RestartSteps = 5;
+          RestartMaxDelaySec = "5min";
+          # A missing model: each restart would start the failed download again
+          RestartPreventExitStatus = 3;
         };
         Install.WantedBy = [ "default.target" ];
       };
@@ -902,6 +908,10 @@ in
         Service = {
           Type = "oneshot";
           ExecStart = lib.getExe fetchModels;
+          Restart = "on-failure";
+          RestartSec = 30;
+          RestartSteps = 5;
+          RestartMaxDelaySec = "30min";
         };
       };
     }
