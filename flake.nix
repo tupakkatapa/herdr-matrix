@@ -52,19 +52,20 @@
             pedantic-clippy = {
               enable = true;
               entry = "cargo clippy --all-targets -- -D clippy::pedantic -D clippy::cognitive_complexity";
-              files = "\\.rs$";
+              files = "\\.rs$|^Cargo\\.(toml|lock)$";
               pass_filenames = false;
             };
             cargo-test = {
               enable = true;
               entry = "cargo test";
-              files = "\\.rs$";
+              # Everything the tests read
+              files = "\\.rs$|^Cargo\\.(toml|lock)$|^docs/(guide|REFERENCE)\\.md$|^src/kind/kinds\\.json$|^tests/fixtures/";
               pass_filenames = false;
             };
             flake-check = {
               enable = true;
               entry = "nix flake check";
-              files = "\\.nix$|^Cargo\\.(toml|lock)$|^call/|^docs/(guide|REFERENCE)\\.md$|^src/kind/kinds\\.json$|^flake\\.lock$";
+              files = "\\.nix$|^Cargo\\.(toml|lock)$|^call/|^docs/guide\\.md$|^src/kind/kinds\\.json$|^flake\\.lock$";
               pass_filenames = false;
             };
           };

@@ -1,6 +1,5 @@
 { rustPlatform
 , lib
-, sqlite
 }:
 let
   manifest = (lib.importTOML ../../../Cargo.toml).package;
@@ -14,15 +13,13 @@ rustPlatform.buildRustPackage {
     "^Cargo.lock$"
     "^docs$"
     "^docs/guide.md$"
-    "^docs/REFERENCE.md$"
     "^src.*$"
-    "^tests.*$"
   ];
 
   cargoLock.lockFile = ../../../Cargo.lock;
 
-  # The OpenCode reader's tests run it
-  nativeCheckInputs = [ sqlite ];
+  # The pre-commit hook runs the tests in the development shell
+  doCheck = false;
 
   postInstall = ''
     install -Dm644 docs/guide.md $out/share/herdr-matrix/guide.md

@@ -13,7 +13,7 @@ Run `nix develop`, or `direnv allow`. The shell has the Rust toolchain and insta
 | Format | `nix fmt` |
 | Flake | `nix flake check`: formatting, the module checks, the advisory audit, the call helper's clippy and the gate VM test |
 
-There is no CI. The pre-commit hooks are the gate: they run the formatter, clippy and the tests when Rust files change (about 25 s), and `nix flake check` when Nix files or their inputs change (seconds when cached, about 2 min with the VM test). Never skip them.
+There is no CI. The pre-commit hooks are the gate: they run the formatter, clippy and the tests when Rust files or what the tests read change (about 25 s), and `nix flake check` when Nix files or the package's inputs change (seconds when cached, about 2 min with the VM test). The package build does not run the tests: the hook does. Never skip them.
 
 ## The call helper
 
