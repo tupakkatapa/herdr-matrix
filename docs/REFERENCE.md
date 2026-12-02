@@ -369,7 +369,7 @@ These options of `programs.herdr.matrix` set the bot and the own chats:
 | `ownChat.prefix` | `true` | Puts `displayName` before the agent's name in the name of the user of an own chat, as `herdr · repo`. An agent's `prefix` replaces it |
 | `ownChat.avatar` | `avatar` | The picture of the user of an own chat, a PNG. An agent's `avatar` replaces it |
 | `workspace` | `~/Workspace` | The folder whose folders `!new` lists and starts agents in |
-| `package` | `pkgs.callPackage ./package.nix { }` | The herdr-matrix package. It is in `home.packages`, so `herdr-matrix` works in an agent's pane |
+| `package` | `pkgs.callPackage ./nix/packages/herdr-matrix { }` | The herdr-matrix package. It is in `home.packages`, so `herdr-matrix` works in an agent's pane |
 
 ### Per agent
 

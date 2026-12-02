@@ -48,7 +48,7 @@ let
   # it each (empty for the directory itself), and the files in the state
   # directory that the kind reads as its own instructions (pi reads the
   # first that exists)
-  kinds = lib.importJSON ./src/kind/kinds.json;
+  kinds = lib.importJSON ../../../src/kind/kinds.json;
   code = name: "`${name}`";
   # The kinds as the descriptions name them
   kindNames = either (lib.catAttrs "name" (lib.attrValues kinds));
@@ -446,8 +446,8 @@ in
       enable = lib.mkEnableOption "a Matrix chat with the herdr agents, the user service `herdr-matrix`";
       package = lib.mkOption {
         type = lib.types.package;
-        default = pkgs.callPackage ./package.nix { };
-        defaultText = lib.literalExpression "pkgs.callPackage ./package.nix { }";
+        default = pkgs.callPackage ../../packages/herdr-matrix { };
+        defaultText = lib.literalExpression "pkgs.callPackage ./nix/packages/herdr-matrix { }";
         description = "The herdr-matrix package. It is in `home.packages`, so `herdr-matrix` works in an agent's pane.";
       };
       homeserver = lib.mkOption {
@@ -606,8 +606,8 @@ in
       };
       speak.package = lib.mkOption {
         type = lib.types.package;
-        default = pkgs.callPackage ./speak/package.nix { };
-        defaultText = lib.literalExpression "pkgs.callPackage ./speak/package.nix { }";
+        default = pkgs.callPackage ../../packages/audio-cpp { };
+        defaultText = lib.literalExpression "pkgs.callPackage ./nix/packages/audio-cpp { }";
         description = ''
           The audio.cpp server, with Gradium Phonon. It runs on the first Vulkan GPU, else on the CPU.
           A GPU that has no working Vulkan device makes it start again on the CPU, as the journal of `herdr-matrix-speak` says.
@@ -617,8 +617,8 @@ in
         enable = lib.mkEnableOption "joining the calls that the owner starts in the main chat or an agent's own chat: the bot hears the owner, and says the answers. Experimental";
         package = lib.mkOption {
           type = lib.types.nullOr lib.types.package;
-          default = pkgs.callPackage ./call/package.nix { };
-          defaultText = lib.literalExpression "pkgs.callPackage ./call/package.nix { }";
+          default = pkgs.callPackage ../../packages/herdr-matrix-call { };
+          defaultText = lib.literalExpression "pkgs.callPackage ./nix/packages/herdr-matrix-call { }";
           description = "The helper that carries the audio of a call. The bot starts it for each call and gives it the URL of the media server, a token, the start of the owner's identity in the call and a directory for its audio files on its stdin. The helper gets no Matrix token.";
         };
         serviceUrl = lib.mkOption {

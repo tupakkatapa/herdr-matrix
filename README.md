@@ -114,7 +114,7 @@ What works per kind. `Untested` means that no test and no real run showed it yet
    }
    ```
 
-   See [`module.nix`](module.nix) for every option.
+   See [`nix/homeModules/herdr-matrix`](nix/homeModules/herdr-matrix/default.nix) for every option.
 
 5. **Switch, then check the service.**
 
@@ -173,7 +173,8 @@ To give it to an agent, see [Agent guide](docs/REFERENCE.md#agent-guide).
 - [`docs/SECURITY.md`](docs/SECURITY.md): who can command the bot, the chat gate and confined agents
 - [`docs/guide.md`](docs/guide.md): the agent guide
 - [`CHANGELOG.md`](CHANGELOG.md): the changes of each release
-- [`module.nix`](module.nix): every option
+- [`AGENTS.md`](AGENTS.md): the checks, the layout and the conventions, for developers and coding agents
+- [`nix/homeModules/herdr-matrix`](nix/homeModules/herdr-matrix/default.nix): every option
 
 ## License
 

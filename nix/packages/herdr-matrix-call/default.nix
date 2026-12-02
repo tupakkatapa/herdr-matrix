@@ -5,19 +5,19 @@
 , pkg-config
 }:
 let
-  manifest = (lib.importTOML ./Cargo.toml).package;
+  manifest = (lib.importTOML ../../../call/Cargo.toml).package;
 in
 rustPlatform.buildRustPackage {
   pname = manifest.name;
   inherit (manifest) version;
 
-  src = lib.sourceByRegex ./. [
+  src = lib.sourceByRegex ../../../call [
     "^Cargo.toml$"
     "^Cargo.lock$"
     "^src.*$"
   ];
 
-  cargoLock.lockFile = ./Cargo.lock;
+  cargoLock.lockFile = ../../../call/Cargo.lock;
 
   # webrtc-sys links a static libwebrtc and reads glib from the sysroot of
   # its prebuilt download; nixpkgs ships a shared libwebrtc and no sysroot

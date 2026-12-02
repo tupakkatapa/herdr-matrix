@@ -3,13 +3,13 @@
 , sqlite
 }:
 let
-  manifest = (lib.importTOML ./Cargo.toml).package;
+  manifest = (lib.importTOML ../../../Cargo.toml).package;
 in
 rustPlatform.buildRustPackage {
   pname = manifest.name;
   inherit (manifest) version;
 
-  src = lib.sourceByRegex ./. [
+  src = lib.sourceByRegex ../../.. [
     "^Cargo.toml$"
     "^Cargo.lock$"
     "^docs$"
@@ -19,7 +19,7 @@ rustPlatform.buildRustPackage {
     "^tests.*$"
   ];
 
-  cargoLock.lockFile = ./Cargo.lock;
+  cargoLock.lockFile = ../../../Cargo.lock;
 
   # The OpenCode reader's tests run it
   nativeCheckInputs = [ sqlite ];
