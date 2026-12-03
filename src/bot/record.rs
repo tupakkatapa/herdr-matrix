@@ -15,6 +15,7 @@ use super::inbound::{failure, typed};
 use super::{Bot, To};
 use crate::gate::civil;
 use crate::state::Chat;
+use crate::voice::Heard;
 use crate::{Error, Result, files};
 
 /// Where the bot records the turns, and how many days it keeps a line;
@@ -40,6 +41,9 @@ fn stamp(now: f64) -> String {
         of_day % 60
     )
 }
+
+/// The longest pause, in ms, that the record leaves out
+const PAUSE_RECORDED: u64 = 500;
 
 /// An I/O failure on `path`, which it names.
 fn on(path: &Path) -> impl Fn(std::io::Error) -> Error {
@@ -152,11 +156,13 @@ impl Bot {
     /// Records that the owner said or wrote `heard` by `medium`, `call`,
     /// `voice` or `text`, or that the machine prompted it, `machine`, to the
     /// agent in `pane`, in `chat`; the id of the turn it starts. None without
-    /// a record.
+    /// a record. The words of `said`, with their times, go in the line, and
+    /// its pauses longer than [`PAUSE_RECORDED`].
     pub(super) fn record_heard(
         &mut self,
         medium: &str,
         heard: &str,
+        said: Option<&Heard>,
         pane: Option<&str>,
         chat: Option<&Chat>,
     ) -> Option<String> {
@@ -166,6 +172,15 @@ impl Bot {
         let mut line = self.record_line(&turn, medium, pane, "heard", heard);
         if a_key_or_command {
             line["became"] = json!(became);
+        }
+        if let Some(said) = said.filter(|said| said.words.iter().any(|w| w.start.is_some())) {
+            let pauses: Vec<_> = said
+                .pauses
+                .iter()
+                .filter(|p| p.ms > PAUSE_RECORDED)
+                .collect();
+            line["words"] = json!(said.words);
+            line["pauses"] = json!(pauses);
         }
         self.write_record(&line, chat);
         Some(turn)

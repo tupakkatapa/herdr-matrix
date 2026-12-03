@@ -179,7 +179,7 @@ impl Bot {
             })
             .collect();
         let recorded = files_prompt(&captions, &names);
-        let record = self.record_heard("text", &recorded, Some(pane), chat);
+        let record = self.record_heard("text", &recorded, None, Some(pane), chat);
         self.deliver(
             a,
             &agents,

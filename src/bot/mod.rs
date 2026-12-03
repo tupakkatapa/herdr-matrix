@@ -26,7 +26,7 @@ use crate::kind::{self, Kind, Unread};
 use crate::matrix::{Api as _, As, Matrix};
 use crate::render::{EVENT_MAX, chunks, cut, escape, md, plain, screen_size, size};
 use crate::state::{self, Away, Chat, State, Store, Thread};
-use crate::voice::{Audio, Runs};
+use crate::voice::{Audio, Heard, Runs};
 use crate::{Error, Result, files};
 
 pub use call::{DEVICE, LEAVE_DELAY, RESTART_EVERY, state_key};
@@ -84,7 +84,7 @@ const FOLLOW_UP: Duration = Duration::from_mins(2);
 
 /// What a recording says, and the runs that heard it; an utterance of a
 /// call is heard whole
-pub type Transcribe = Box<dyn Fn(&Path, bool) -> Result<(String, Runs)>>;
+pub type Transcribe = Box<dyn Fn(&Path, bool) -> Result<(Heard, Runs)>>;
 /// A text spoken, as `Audio` asks, and its length in ms
 pub type Speak = Box<dyn Fn(&str, Audio) -> Result<(Vec<u8>, u64)>>;
 /// What an agent did since the last prompt, read from its own record

@@ -1,0 +1,62 @@
+{
+	"systeminfo": "AVX = 1 | AVX2 = 1 | FMA = 1 | F16C = 1 | OPENMP = 1 | REPACK = 1 |",
+	"model": {
+		"type": "large v3 turbo",
+		"multilingual": true,
+		"vocab": 51866,
+		"audio": {"ctx": 1500, "state": 1280, "head": 20, "layer": 32},
+		"text": {"ctx": 448, "state": 1280, "head": 20, "layer": 4},
+		"mels": 128,
+		"ftype": 1
+	},
+	"params": {
+		"model": "ggml-large-v3-turbo.bin",
+		"language": "en",
+		"translate": false
+	},
+	"result": {
+		"language": "en"
+	},
+	"transcription": [
+		{
+			"timestamps": {"from": "00:00:00,000", "to": "00:00:00,700"},
+			"offsets": {"from": 0, "to": 700},
+			"text": " Read this.",
+			"tokens": [
+				{"text": "[_BEG_]", "timestamps": {"from": "00:00:00,000", "to": "00:00:00,000"}, "offsets": {"from": 0, "to": 0}, "id": 50365, "p": 0.98, "t_dtw": -1},
+				{"text": " Read", "timestamps": {"from": "00:00:00,000", "to": "00:00:00,300"}, "offsets": {"from": 0, "to": 300}, "id": 4485, "p": 0.95, "t_dtw": -1},
+				{"text": " this", "timestamps": {"from": "00:00:00,300", "to": "00:00:00,600"}, "offsets": {"from": 300, "to": 600}, "id": 341, "p": 0.97, "t_dtw": -1},
+				{"text": ".", "timestamps": {"from": "00:00:00,600", "to": "00:00:00,700"}, "offsets": {"from": 600, "to": 700}, "id": 13, "p": 0.9, "t_dtw": -1},
+				{"text": "[_TT_35]", "timestamps": {"from": "00:00:00,700", "to": "00:00:00,700"}, "offsets": {"from": 700, "to": 700}, "id": 50400, "p": 0.3, "t_dtw": -1}
+			]
+		},
+		{
+			"timestamps": {"from": "00:00:00,700", "to": "00:00:12,000"},
+			"offsets": {"from": 700, "to": 12000},
+			"text": " [BLANK_AUDIO]",
+			"tokens": [
+				{"text": "[_TT_35]", "timestamps": {"from": "00:00:00,700", "to": "00:00:00,700"}, "offsets": {"from": 700, "to": 700}, "id": 50400, "p": 0.4, "t_dtw": -1},
+				{"text": " [", "timestamps": {"from": "00:00:00,700", "to": "00:00:01,000"}, "offsets": {"from": 700, "to": 1000}, "id": 542, "p": 0.6, "t_dtw": -1},
+				{"text": "BL", "timestamps": {"from": "00:00:01,000", "to": "00:00:01,200"}, "offsets": {"from": 1000, "to": 1200}, "id": 9301, "p": 0.9, "t_dtw": -1},
+				{"text": "ANK", "timestamps": {"from": "00:00:01,200", "to": "00:00:01,400"}, "offsets": {"from": 1200, "to": 1400}, "id": 34580, "p": 0.9, "t_dtw": -1},
+				{"text": "_", "timestamps": {"from": "00:00:01,400", "to": "00:00:01,500"}, "offsets": {"from": 1400, "to": 1500}, "id": 62, "p": 0.9, "t_dtw": -1},
+				{"text": "AUD", "timestamps": {"from": "00:00:01,500", "to": "00:00:01,700"}, "offsets": {"from": 1500, "to": 1700}, "id": 38569, "p": 0.9, "t_dtw": -1},
+				{"text": "IO", "timestamps": {"from": "00:00:01,700", "to": "00:00:01,900"}, "offsets": {"from": 1700, "to": 1900}, "id": 15167, "p": 0.9, "t_dtw": -1},
+				{"text": "]", "timestamps": {"from": "00:00:01,900", "to": "00:00:12,000"}, "offsets": {"from": 1900, "to": 12000}, "id": 60, "p": 0.9, "t_dtw": -1},
+				{"text": "[_TT_600]", "timestamps": {"from": "00:00:12,000", "to": "00:00:12,000"}, "offsets": {"from": 12000, "to": 12000}, "id": 50965, "p": 0.5, "t_dtw": -1}
+			]
+		},
+		{
+			"timestamps": {"from": "00:00:12,400", "to": "00:00:13,100"},
+			"offsets": {"from": 12400, "to": 13100},
+			"text": " Now go.",
+			"tokens": [
+				{"text": "[_TT_620]", "timestamps": {"from": "00:00:12,400", "to": "00:00:12,400"}, "offsets": {"from": 12400, "to": 12400}, "id": 50985, "p": 0.6, "t_dtw": -1},
+				{"text": " Now", "timestamps": {"from": "00:00:12,400", "to": "00:00:12,700"}, "offsets": {"from": 12400, "to": 12700}, "id": 823, "p": 0.96, "t_dtw": -1},
+				{"text": " go", "timestamps": {"from": "00:00:12,700", "to": "00:00:13,000"}, "offsets": {"from": 12700, "to": 13000}, "id": 352, "p": 0.35, "t_dtw": -1},
+				{"text": ".", "timestamps": {"from": "00:00:13,000", "to": "00:00:13,100"}, "offsets": {"from": 13000, "to": 13100}, "id": 13, "p": 0.92, "t_dtw": -1},
+				{"text": "[_TT_655]", "timestamps": {"from": "00:00:13,100", "to": "00:00:13,100"}, "offsets": {"from": 13100, "to": 13100}, "id": 51020, "p": 0.4, "t_dtw": -1}
+			]
+		}
+	]
+}

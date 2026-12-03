@@ -19,7 +19,7 @@ use herdr_matrix::helper::{
 use herdr_matrix::inbox::{Prompt, queue};
 use herdr_matrix::matrix::{Api as _, As, CALL_EXPIRES, CALL_MEMBER, quote};
 use herdr_matrix::state::InCall;
-use herdr_matrix::voice::{Audio, Runs};
+use herdr_matrix::voice::{Audio, Heard, Pause, Runs, Word};
 use serde_json::{Value, json};
 
 const SERVICE: &str = "https://rtc.example.org/livekit/jwt";
@@ -1125,7 +1125,13 @@ fn delayed_leave_stays_put_off_while_whisper_takes_40_s() {
             beat(&threads);
         }
         kept.borrow_mut().push(restarts(&matrix) - before);
-        Ok(("run the tests".into(), Runs::default()))
+        Ok((
+            Heard {
+                text: "run the tests".into(),
+                ..Heard::default()
+            },
+            Runs::default(),
+        ))
     }));
     hear(&mut t, &rtc, 1, "run the tests");
     assert_eq!(*during.borrow(), [4]);
@@ -1526,6 +1532,60 @@ fn pause_inside_a_sentence_keeps_one_prompt() {
     assert_eq!(rtc.borrow().sent, [json!({"cue": "working"})]);
 }
 
+/// The helper heard the owner say `transcript` in the wav `<n>.wav` of
+/// `ms`, whose last sound was 0.7 s ago.
+fn hear_long(t: &mut T, rtc: &Rc<RefCell<Rtc>>, n: u32, transcript: &str, ms: u64) {
+    let path = dir(rtc).join(format!("{n}.wav"));
+    fs::write(&path, b"RIFF").expect("write");
+    *t.transcript.borrow_mut() = transcript.into();
+    let end = (t.now() - 0.7) * 1000.0;
+    let line = json!({"event": "heard", "path": path, "ms": ms, "end": end});
+    rtc.borrow_mut().lines.push(line.to_string());
+    t.sync();
+}
+
+#[test]
+fn pause_over_3_s_between_utterances_shows_its_length() {
+    let (mut t, rtc) = in_call();
+    hear_long(&mut t, &rtc, 1, "Read the plan,", 1000);
+    // A sound rises before the longer silence ends, and holds the text
+    t.advance(2.0);
+    rtc.borrow_mut().lines.push(fixture("rising"));
+    t.sync();
+    t.advance(3.0);
+    speaking(&mut t, &rtc);
+    // 4 s from the last sound of the first to the start of the second
+    hear_long(&mut t, &rtc, 2, "then fix it.", 1000);
+    t.advance(0.2);
+    hear_long(&mut t, &rtc, 3, "And test.", 1000);
+    assert_eq!(
+        silent(&mut t, 2.0),
+        ["Read the plan, [\u{2026} 4 s] then fix it. And test."]
+    );
+}
+
+#[test]
+fn pause_before_an_utterance_without_length_or_times_shows_no_length() {
+    let (mut t, rtc) = in_call();
+    for (n, said) in [(1, "Read the plan,"), (2, "then fix it.")] {
+        if n == 2 {
+            t.advance(2.0);
+            rtc.borrow_mut().lines.push(fixture("rising"));
+            t.sync();
+            t.advance(3.0);
+            speaking(&mut t, &rtc);
+        }
+        let path = dir(&rtc).join(format!("{n}.wav"));
+        fs::write(&path, b"RIFF").expect("write");
+        *t.transcript.borrow_mut() = said.into();
+        let end = (t.now() - 0.7) * 1000.0;
+        let line = json!({"event": "heard", "path": path, "end": end});
+        rtc.borrow_mut().lines.push(line.to_string());
+        t.sync();
+    }
+    assert_eq!(silent(&mut t, 2.0), ["Read the plan, then fix it."]);
+}
+
 /// The prompts after the owner is silent for `secs` more.
 fn silent(t: &mut T, secs: f64) -> Vec<String> {
     t.advance(secs);
@@ -1597,7 +1657,13 @@ fn what_was_heard_late_goes_in_the_same_look_once_due() {
     let clock = t.clock.clone();
     t.bot.deps_mut().transcribe = Some(Box::new(move |_, _| {
         clock.set(clock.get() + 2.0);
-        Ok(("Run the tests.".into(), Runs::default()))
+        Ok((
+            Heard {
+                text: "Run the tests.".into(),
+                ..Heard::default()
+            },
+            Runs::default(),
+        ))
     }));
     hear(&mut t, &rtc, 1, "");
     assert_eq!(t.prompts(), ["Run the tests."]);
@@ -1664,7 +1730,7 @@ fn owner_who_speaks_holds_what_was_heard() {
     t.sync();
     assert!(t.bot.heard_due().is_none());
     assert!(silent(&mut t, 5.0).is_empty());
-    hear(&mut t, &rtc, 2, " And the lints.");
+    hear_long(&mut t, &rtc, 2, " And the lints.", 5200);
     assert!(silent(&mut t, 0.75).is_empty());
     assert_eq!(silent(&mut t, 0.1), ["Run the tests. And the lints."]);
 }
@@ -1695,7 +1761,13 @@ fn timed_call_turn() -> T {
             whisper: vec![(120, true), (450, false)],
             load: vec![310],
         };
-        Ok(("Run the tests.".into(), runs))
+        Ok((
+            Heard {
+                text: "Run the tests.".into(),
+                ..Heard::default()
+            },
+            runs,
+        ))
     }));
     let clock = t.clock.clone();
     t.bot.deps_mut().speak = Some(Box::new(move |_, _| {
@@ -4581,6 +4653,166 @@ fn call_is_recorded_with_its_answers() {
     assert_ne!(lines[2]["turn"], turn);
     let logged = t.log_lines().join("\n");
     assert!(!logged.contains("run the tests") && !logged.contains("All tests"));
+}
+
+/// `text`, heard in one segment from the first of `words` to the last,
+/// each with its start and end in ms, with the pauses `pauses`, each after
+/// a word.
+fn timed(text: &str, words: &[(&str, u64, u64)], pauses: &[(usize, u64)]) -> Heard {
+    let span = words.first().zip(words.last()).map(|(a, b)| (a.1, b.2));
+    let words = words
+        .iter()
+        .map(|&(word, start, end)| Word {
+            word: word.into(),
+            start: Some(start),
+            end: Some(end),
+        })
+        .collect();
+    let pauses = pauses
+        .iter()
+        .map(|&(after, ms)| Pause { after, ms })
+        .collect();
+    Heard {
+        text: text.into(),
+        words,
+        pauses,
+        span,
+    }
+}
+
+/// A transcriber that hears each of `said` in turn.
+fn hears(t: &mut T, said: Vec<Heard>) {
+    let said = RefCell::new(said.into_iter());
+    t.bot.deps_mut().transcribe = Some(Box::new(move |_, _| {
+        let heard = said.borrow_mut().next().expect("something said");
+        Ok((heard, Runs::default()))
+    }));
+}
+
+#[test]
+fn record_keeps_the_times_of_the_words_and_their_pauses() {
+    let (mut t, rtc) = in_call();
+    let dir = t.dir.path().join("record");
+    record(&mut t, &dir, None);
+    hears(
+        &mut t,
+        vec![
+            timed(
+                "Read the plan,",
+                &[
+                    ("Read", 100, 300),
+                    ("the", 900, 1000),
+                    ("plan,", 1000, 1300),
+                ],
+                &[(0, 600)],
+            ),
+            timed(
+                "then fix it.",
+                &[("then", 800, 950), ("fix", 950, 1100), ("it.", 1100, 1300)],
+                &[],
+            ),
+            timed("Now.", &[("Now.", 200, 600)], &[(0, 300)]),
+            Heard {
+                text: "Again.".into(),
+                words: vec![Word {
+                    word: "Again.".into(),
+                    start: None,
+                    end: None,
+                }],
+                ..Heard::default()
+            },
+        ],
+    );
+    hear_long(&mut t, &rtc, 1, "", 1500);
+    t.advance(2.0);
+    rtc.borrow_mut().lines.push(fixture("rising"));
+    t.sync();
+    t.advance(3.0);
+    speaking(&mut t, &rtc);
+    // From the end of "plan," to the start of "then": 5 s
+    hear_long(&mut t, &rtc, 2, "", 1000);
+    assert_eq!(
+        silent(&mut t, 2.0),
+        ["Read the plan, [\u{2026} 5 s] then fix it."]
+    );
+    t.speak("unused");
+    t.speak("unused");
+    t.tell("and the lints");
+    let lines = recorded(&dir, "1970-01");
+    let word = |word: &str, start: u64, end: u64| json!({"word": word, "start": start, "end": end});
+    assert_eq!(
+        lines[0]["words"],
+        json!([
+            word("Read", 100, 300),
+            word("the", 900, 1000),
+            word("plan,", 1000, 1300),
+            word("then", 6300, 6450),
+            word("fix", 6450, 6600),
+            word("it.", 6600, 6800),
+        ])
+    );
+    assert_eq!(
+        lines[0]["pauses"],
+        json!([{"after": 0, "ms": 600}, {"after": 2, "ms": 5000}])
+    );
+    assert_eq!(lines[1]["medium"], "voice");
+    assert_eq!(lines[1]["words"], json!([word("Now.", 200, 600)]));
+    assert_eq!(lines[1]["pauses"], json!([]));
+    assert_eq!(lines[2]["text"], "Again.");
+    assert!(lines[2].get("words").is_none());
+    assert_eq!(lines[3]["medium"], "text");
+    assert!(lines[3].get("words").is_none() && lines[3].get("pauses").is_none());
+    let logged = t.log_lines().join("\n");
+    assert!(
+        !logged.contains("6300") && !logged.contains("\"words\""),
+        "{logged}"
+    );
+}
+
+#[test]
+fn words_count_from_the_first_utterance_with_a_time() {
+    let (mut t, rtc) = in_call();
+    let kept = t.dir.path().join("record");
+    record(&mut t, &kept, None);
+    hears(
+        &mut t,
+        vec![
+            Heard {
+                text: "Read the plan,".into(),
+                ..Heard::default()
+            },
+            timed(
+                "then fix it.",
+                &[("then", 800, 950), ("it.", 950, 1300)],
+                &[],
+            ),
+        ],
+    );
+    let path = dir(&rtc).join("1.wav");
+    fs::write(&path, b"RIFF").expect("write");
+    let end = (t.now() - 0.7) * 1000.0;
+    let line = json!({"event": "heard", "path": path, "end": end});
+    rtc.borrow_mut().lines.push(line.to_string());
+    t.sync();
+    t.advance(2.0);
+    rtc.borrow_mut().lines.push(fixture("rising"));
+    t.sync();
+    t.advance(3.0);
+    speaking(&mut t, &rtc);
+    hear_long(&mut t, &rtc, 2, "", 1000);
+    assert_eq!(
+        silent(&mut t, 2.0),
+        ["Read the plan, [\u{2026} 5 s] then fix it."]
+    );
+    let lines = recorded(&kept, "1970-01");
+    assert_eq!(
+        lines[0]["words"],
+        json!([
+
+            {"word": "then", "start": 800, "end": 950},
+            {"word": "it.", "start": 950, "end": 1300},
+        ])
+    );
 }
 
 #[test]

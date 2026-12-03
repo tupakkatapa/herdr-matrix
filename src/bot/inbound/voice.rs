@@ -8,7 +8,7 @@ use crate::commands::spoken;
 use crate::matrix::{Api as _, Inbound, Media, What};
 use crate::render::{cut, escape, transcript};
 use crate::state::Chat;
-use crate::voice::no_words;
+use crate::voice::{Heard, no_words};
 use crate::{Result, files};
 
 /// The lead of the text of a voice message or a call: a speaking head
@@ -18,7 +18,7 @@ impl Bot {
     /// What the owner says in a voice message `id` to the agent in `to`, as
     /// typed, and its turn in the record; None when nothing. The message
     /// shows read, and the chat typing, while it is heard. The record keeps
-    /// what was heard.
+    /// what was heard, with its word times.
     pub(super) fn listen(
         &mut self,
         media: &Media,
@@ -36,13 +36,13 @@ impl Bot {
         self.mark_read(id, chat)?;
         self.show_typing(chat, true);
         let typed = self.hear(media).and_then(|heard| {
-            if no_words(&heard) {
+            if no_words(&heard.text) {
                 let said = "Could not understand the voice message. Say it again, or write it.";
                 self.say(said, To::chat(chat))?;
                 return Ok(None);
             }
-            let record = self.record_heard("voice", &heard, to, chat);
-            let typed = self.echo(&heard, id, chat, self.state.transcript)?;
+            let record = self.record_heard("voice", &heard.text, Some(&heard), to, chat);
+            let typed = self.echo(&heard.text, id, chat, self.state.transcript)?;
             Ok(Some((typed, record)))
         });
         self.show_typing(chat, false);
@@ -80,10 +80,10 @@ impl Bot {
     /// What the owner said in the call in `chat`, the own chat of the agent
     /// in pane `own_pane` or the main chat: handled as a voice message, in
     /// the main timeline. A refusal shows what was heard. A failure is said
-    /// in the chat. The record keeps what was heard.
+    /// in the chat. The record keeps what was heard, with its word times.
     pub(in crate::bot) fn said_in_call(
         &mut self,
-        heard: &str,
+        said: &Heard,
         chat: Option<&Chat>,
         own_pane: Option<&str>,
     ) {
@@ -92,7 +92,8 @@ impl Bot {
         let to = own_pane
             .map(str::to_owned)
             .or_else(|| self.attached(&self.listed).map(|a| a.pane_id.clone()));
-        let record = self.record_heard("call", heard, to.as_deref(), chat);
+        let heard = said.text.as_str();
+        let record = self.record_heard("call", heard, Some(said), to.as_deref(), chat);
         let (as_typed, became) = typed(heard);
         let shown = self.state.transcript || became;
         // A prompt goes before the chat shows it, a key or command after
@@ -136,12 +137,12 @@ impl Bot {
     }
 
     /// What a voice message says.
-    fn hear(&mut self, media: &Media) -> Result<String> {
+    fn hear(&mut self, media: &Media) -> Result<Heard> {
         let dir = self.deps.files.clone();
         let path = self.keep(media, &dir)?;
         let heard = self.deps.transcribe.as_ref().map_or_else(
-            || Ok(String::new()),
-            |hear| hear(&path, false).map(|(text, _)| text),
+            || Ok(Heard::default()),
+            |hear| hear(&path, false).map(|(heard, _)| heard),
         );
         if let Err(err) = files::remove(&path) {
             self.log(&format!("error: {}: {err}", path.display()));

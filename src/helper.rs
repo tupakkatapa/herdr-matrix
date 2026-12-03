@@ -99,9 +99,12 @@ pub enum Event {
     Fizzled,
     /// The owner started to speak
     Speaking,
-    /// The wav of one utterance, the time of its last sound and of the line
+    /// The wav of one utterance, its length in ms, the time of its last
+    /// sound and of the line
     Heard {
         path: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ms: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         end: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -421,6 +424,7 @@ mod tests {
                 "heard",
                 Event::Heard {
                     path: "/d/1.wav".into(),
+                    ms: Some(1200),
                     end: Some(1_700_000_000_000.0),
                     at: Some(1_700_000_000_700.0),
                 },

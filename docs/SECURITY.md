@@ -56,7 +56,7 @@ With `call.enable`, the bot joins calls ([Calls](REFERENCE.md#calls)).
 
 With `record.enable`, off by default, the bot keeps a local record of each turn through it: what you say or write to an agent, the prompts from the machine, and the answers ([Record of the turns](REFERENCE.md#record-of-the-turns)).
 
-- It holds your words as whisper heard them or as you wrote them, the key or command that they became, the captions and names of your files, the prompts from the machine, and the last message of the agent's answer. Each line names the time, the turn, the medium, the agent and its folder.
+- It holds your words as whisper heard them or as you wrote them, the approximate times of the spoken words, the times of your pauses between them, the key or command that they became, the captions and names of your files, the prompts from the machine, and the last message of the agent's answer. Each line names the time, the turn, the medium, the agent and its folder.
 - It holds whatever you write to an agent, also a password or a token that you paste. Treat it as you treat your chat history.
 - In a call, the microphone is open all the time. The record can hold words of people near you.
 - It holds no audio, no content of a file, no command, no edit and no reaction.

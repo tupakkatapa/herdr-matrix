@@ -16,7 +16,7 @@ use crate::herdr::Agent;
 use crate::matrix::{Api as _, As, CALL_EXPIRES, CallMember, Sync, unrecognized};
 use crate::render::{Speech, speech};
 use crate::state::{self, Chat, InCall, sha256_hex};
-use crate::voice::{Audio, Runs, no_words};
+use crate::voice::{Audio, Heard, Runs, no_words};
 use crate::{Error, Result, files};
 
 /// The device of the bot in a call
@@ -155,8 +155,8 @@ struct Joined {
     logged: BTreeSet<&'static str>,
     /// The causes of failure that the call said once
     told: BTreeSet<&'static str>,
-    /// What the owner said that waits for his silence, and when it goes
-    kept: Option<(String, f64)>,
+    /// What the owner said that waits for his silence
+    kept: Option<Kept>,
     /// Since when the owner speaks, until the helper heard it, lost it, or
     /// the longest utterance and `SPEECH_MARGIN` passed
     speaking: Option<f64>,
@@ -193,6 +193,24 @@ struct Joined {
     /// Where his words dropped an answer of the agent in this pane, for
     /// his next prompt to it
     cut: Option<(String, String)>,
+}
+
+/// What the owner said in a call that waits for his silence, with the
+/// times of its words from `start`: when it goes, when its first utterance
+/// with a time started, and when its last word ended, in seconds since
+/// 1970.
+struct Kept {
+    heard: Heard,
+    due: f64,
+    start: Option<f64>,
+    last: f64,
+}
+
+/// `secs`, at least 0, in whole ms.
+fn millis(secs: f64) -> u64 {
+    Duration::try_from_secs_f64(secs).map_or(0, |d| {
+        u64::try_from((d.as_micros() + 500) / 1000).unwrap_or(u64::MAX)
+    })
 }
 
 /// A sentence the helper is to say: its file, made or to make, and what
@@ -1283,8 +1301,8 @@ impl Bot {
         }
         self.log(&format!("{at} call left: {why}"));
         self.post_unsaid(room, joined.pane.as_deref(), unsaid, true);
-        if let Some((text, _)) = kept {
-            self.post_unheard(room, joined.pane.as_deref(), &text);
+        if let Some(kept) = kept {
+            self.post_unheard(room, joined.pane.as_deref(), &kept.heard.text);
         }
         self.save_calls();
     }
@@ -1332,10 +1350,10 @@ impl Bot {
             .rtc
             .joined
             .get_mut(room)
-            .and_then(|j| Some((j.pane.clone(), j.kept.take()?.0)));
+            .and_then(|j| Some((j.pane.clone(), j.kept.take()?.heard)));
         self.hang_up(room, why);
-        if let Some((pane, text)) = kept {
-            self.deliver_heard(&text, pane.as_deref());
+        if let Some((pane, heard)) = kept {
+            self.deliver_heard(&heard, pane.as_deref());
         }
     }
 
@@ -1593,7 +1611,7 @@ impl Bot {
         for (line, event) in lines {
             match event {
                 Some(Event::Heard { .. }) if crowded => {}
-                Some(Event::Heard { path, end, at }) => self.heard(room, &path, end, at, now),
+                Some(heard @ Event::Heard { .. }) => self.heard(room, heard, now),
                 Some(Event::Speaking) => {
                     if let Some(joined) = self.rtc.joined.get_mut(room) {
                         (joined.speaking, joined.rising) = (Some(now), None);
@@ -1678,14 +1696,19 @@ impl Bot {
     }
 
     /// The helper of the call in `room` heard the owner say what the wav
-    /// `path` holds, as its `heard` line, which the bot read at `read`,
-    /// says: the utterance ended at `end`, and the helper wrote the line at
-    /// `wrote`, in ms. whisper hears it, the file goes, and the bot keeps
-    /// the text. The utterance ended when the helper stamped, else the
-    /// silence that ends an utterance before `read`. A path that is not a
-    /// regular file in the call's directory, such as a symlink, is refused;
-    /// a transcript without words is dropped.
-    fn heard(&mut self, room: &str, path: &Path, end: Option<f64>, wrote: Option<f64>, read: f64) {
+    /// `path` holds, as its `heard` line `heard`, which the bot read at
+    /// `read`, says: the wav lasts `ms`, the utterance ended at `end`, and
+    /// the helper wrote the line at `at`, in ms. whisper hears it, the file
+    /// goes, and the bot keeps the text. The utterance ended when the
+    /// helper stamped, else the silence that ends an utterance before
+    /// `read`. A path that is not a regular file in the call's directory,
+    /// such as a symlink, is refused; a transcript without words is
+    /// dropped.
+    fn heard(&mut self, room: &str, heard: Event, read: f64) {
+        let Event::Heard { path, ms, end, at } = heard else {
+            return;
+        };
+        let (path, wrote) = (path.as_path(), at);
         let Some(joined) = self.rtc.joined.get_mut(room) else {
             return;
         };
@@ -1705,13 +1728,7 @@ impl Bot {
             self.barge_in_over(room, false);
             return;
         }
-        let started = self.now();
-        let heard = self.deps.transcribe.as_ref().map(|hear| hear(path, true));
-        let took = self.now() - started;
-        if let Err(err) = files::remove(path) {
-            self.log(&format!("error: {}: {err}", path.display()));
-        }
-        let Some(heard) = heard else {
+        let Some((heard, took)) = self.hear_utterance(path) else {
             self.call_once(room, "no transcriber; nothing said in it is heard");
             self.barge_in_over(room, false);
             return;
@@ -1732,8 +1749,9 @@ impl Bot {
         // A key or a command over the bot, such as "stop", is shorter than
         // the speech that makes the helper hush. "Attach" may be the bot's
         // own voice, and is refused while it plays; so may a word it says
+        let text = heard.as_ref().ok().map(|(heard, _)| heard.text.as_str());
         let stop = playing
-            && heard.as_ref().is_ok_and(|(text, _)| {
+            && text.is_some_and(|text| {
                 let (typed, became) = typed(text);
                 became
                     && !filler(text, playing)
@@ -1741,9 +1759,8 @@ impl Bot {
                     && !self.own_word(room, text, end)
             });
         // What the helper hushed plays again when he meant no words to it
-        let quiet = heard.as_ref().is_ok_and(|(text, _)| {
-            no_words(text) || filler(text, playing) && !self.call_asks(room)
-        });
+        let quiet = text
+            .is_some_and(|text| no_words(text) || filler(text, playing) && !self.call_asks(room));
         let hushed = self
             .rtc
             .joined
@@ -1758,7 +1775,7 @@ impl Bot {
                 bot.own_voice(room, text, end)
             }
         };
-        let own_heard = heard.as_ref().is_ok_and(|(text, _)| own(self, text));
+        let own_heard = text.is_some_and(|text| own(self, text));
         let keep = quiet || own_heard && self.first_echo(room);
         if stop {
             self.tell_helper(room, &Command::Hush);
@@ -1773,15 +1790,15 @@ impl Bot {
                     self.log(&format!("error: {err}"));
                 }
             }
-            Ok((text, _)) if no_words(&text) => {}
-            Ok((text, _)) if filler(&text, playing) && !self.call_asks(room) => {
+            Ok((heard, _)) if no_words(&heard.text) => {}
+            Ok((heard, _)) if filler(&heard.text, playing) && !self.call_asks(room) => {
                 self.log(&format!("{at} call heard a filler"));
             }
             Ok(_) if own_heard => {
                 self.log(&format!("{at} call heard its own voice"));
             }
-            Ok((text, runs)) => {
-                self.log(&format!("{at} call heard {}", text.chars().count()));
+            Ok((heard, runs)) => {
+                self.log(&format!("{at} call heard {}", heard.text.chars().count()));
                 if let Some(joined) = self.rtc.joined.get_mut(room) {
                     let times = &mut joined.hearing;
                     (times.spoke, times.read) = (end, read);
@@ -1789,19 +1806,33 @@ impl Bot {
                     times.runs.add(&runs);
                     times.hear += took;
                 }
-                self.keep_heard(room, &text, end);
+                self.keep_heard(room, &heard, ms, end);
             }
         }
     }
 
-    /// Keeps `text`, which the owner said in the call in `room` until
-    /// `end`, after what it keeps, with a space: it goes to the agent once
-    /// he was silent for the silence of `Calls` from `end`, the longer one
-    /// when it ends with no full stop. The helper says at once that a sound
-    /// rises, which holds the text until it fizzles or is heard, so a pause
-    /// as long as the silence holds the text. A key alone goes at once
-    /// while the agent of the call waits on a choice.
-    fn keep_heard(&mut self, room: &str, text: &str, end: f64) {
+    /// What whisper hears in the wav of an utterance, `path`, which then
+    /// goes, and how long whisper took, in seconds; none without a
+    /// transcriber.
+    fn hear_utterance(&mut self, path: &Path) -> Option<(Result<(Heard, Runs)>, f64)> {
+        let started = self.now();
+        let heard = self.deps.transcribe.as_ref().map(|hear| hear(path, true));
+        let took = self.now() - started;
+        if let Err(err) = files::remove(path) {
+            self.log(&format!("error: {}: {err}", path.display()));
+        }
+        heard.map(|heard| (heard, took))
+    }
+
+    /// Keeps what the owner said in the call in `room`, in a wav of `ms`
+    /// whose last sound was at `end`, after what it keeps, with a space,
+    /// or with the mark of a pause longer than [`crate::voice::PAUSE_SHOWN`]: it goes to
+    /// the agent once he was silent for the silence of `Calls` from `end`,
+    /// the longer one when it ends with no full stop. The helper says at
+    /// once that a sound rises, which holds the text until it fizzles or is
+    /// heard, so a pause as long as the silence holds the text. A key alone
+    /// goes at once while the agent of the call waits on a choice.
+    fn keep_heard(&mut self, room: &str, heard: &Heard, ms: Option<u64>, end: f64) {
         let pane = match self.rtc.joined.get(room).map(|j| j.pane.clone()) {
             Some(Some(pane)) => Some(pane),
             Some(None) => self.attached(&self.listed).map(|a| a.pane_id.clone()),
@@ -1814,22 +1845,44 @@ impl Bot {
         let Some(joined) = self.rtc.joined.get_mut(room) else {
             return;
         };
-        let (typed, became) = typed(text);
-        let text = match joined.kept.take() {
+        let (typed, became) = typed(&heard.text);
+        // Without its length, the wav ends with its last segment; without
+        // either, its start is not known
+        let secs = |ms: u64| Duration::from_millis(ms).as_secs_f64();
+        let length = ms.or_else(|| heard.span.map(|(_, to)| to));
+        let start = length.map(|length| end - secs(length));
+        let (from, to) = heard.span.unwrap_or((0, length.unwrap_or(0)));
+        let first = start.map(|start| start + secs(from));
+        let last = start.map_or(end, |start| start + secs(to));
+        let (heard, start) = match joined.kept.take() {
             None if asked && became && !typed.starts_with('!') => {
                 let pane = joined.pane.clone();
-                self.deliver_heard(text, pane.as_deref());
+                self.deliver_heard(heard, pane.as_deref());
                 return;
             }
-            None => text.to_owned(),
-            Some((kept, _)) => format!("{} {}", kept.trim_end(), text.trim_start()),
+            None => (heard.clone(), start),
+            Some(mut kept) => {
+                let pause = first.map(|first| millis(first - kept.last));
+                // The time line starts with the first utterance that has one
+                let origin = kept.start.or(start);
+                let shift = origin
+                    .zip(start)
+                    .map_or(0, |(origin, start)| millis(start - origin));
+                kept.heard.extend(heard.clone(), pause, "", shift);
+                (kept.heard, origin)
+            }
         };
-        let silence = if unfinished(&text) {
+        let silence = if unfinished(&heard.text) {
             calls.unfinished_silence
         } else {
             calls.silence
         };
-        joined.kept = Some((text, end + silence.as_secs_f64()));
+        joined.kept = Some(Kept {
+            heard,
+            due: end + silence.as_secs_f64(),
+            start,
+            last,
+        });
     }
 
     /// True when `text`, which the owner's microphone in the call in `room`
@@ -2051,24 +2104,24 @@ impl Bot {
         let Some(joined) = self.rtc.joined.get_mut(room) else {
             return;
         };
-        if !joined.quiet() || !joined.kept.as_ref().is_some_and(|(_, at)| now >= *at) {
+        if !joined.quiet() || !joined.kept.as_ref().is_some_and(|kept| now >= kept.due) {
             return;
         }
         let pane = joined.pane.clone();
-        if let Some((text, _)) = joined.kept.take() {
-            self.deliver_heard(&text, pane.as_deref());
+        if let Some(kept) = joined.kept.take() {
+            self.deliver_heard(&kept.heard, pane.as_deref());
         }
     }
 
-    /// Gives the agent `text`, which the owner said in a call in the own
+    /// Gives the agent `heard`, what the owner said in a call in the own
     /// chat of the agent in `pane`, or in the main chat; dropped when that
     /// own chat ended.
-    fn deliver_heard(&mut self, text: &str, pane: Option<&str>) {
+    fn deliver_heard(&mut self, heard: &Heard, pane: Option<&str>) {
         let chat = self.call_chat(pane);
         if pane.is_some() && chat.is_none() {
             return;
         }
-        self.said_in_call(text, chat.as_ref(), pane);
+        self.said_in_call(heard, chat.as_ref(), pane);
     }
 
     /// How long until what the owner said in a call goes to the agent;
@@ -2081,7 +2134,7 @@ impl Bot {
             .values()
             .filter(|j| j.quiet())
             .filter_map(|j| j.kept.as_ref())
-            .map(|(_, at)| Duration::try_from_secs_f64(at - now).unwrap_or_default())
+            .map(|kept| Duration::try_from_secs_f64(kept.due - now).unwrap_or_default())
             .min()
     }
 

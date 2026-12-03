@@ -10,7 +10,7 @@ use herdr_matrix::Error;
 use herdr_matrix::bot::To;
 use herdr_matrix::inbox::{Prompt, queue};
 use herdr_matrix::state::{Chat, Speaking};
-use herdr_matrix::voice::Runs;
+use herdr_matrix::voice::{Heard, Runs};
 use serde_json::{Value, json};
 
 #[test]
@@ -275,7 +275,13 @@ fn transcript_outlives_a_failed_delete() {
     t.set("wA:p1", "idle");
     t.bot.deps_mut().transcribe = Some(Box::new(|path, _| {
         std::fs::remove_file(path)?;
-        Ok(("hello there".into(), Runs::default()))
+        Ok((
+            Heard {
+                text: "hello there".into(),
+                ..Heard::default()
+            },
+            Runs::default(),
+        ))
     }));
     t.speak("unused");
     assert_eq!(

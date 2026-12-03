@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::process::{Ran, run_bounded};
 use crate::{Error, Result, files};
@@ -152,7 +152,7 @@ impl Transcriber {
     ///
     /// # Errors
     /// [`Error::Refused`] while the model downloads; else as [`whisper`].
-    pub fn hear(&self, audio: &Path, whole: bool) -> Result<(String, Runs)> {
+    pub fn hear(&self, audio: &Path, whole: bool) -> Result<(Heard, Runs)> {
         if !self.model.exists() {
             return Err(Error::Refused(
                 "the model is still downloading; try again in a few minutes".into(),
@@ -309,6 +309,9 @@ const PAD: u64 = 200;
 const MAX_PAUSES: usize = 8;
 /// What marks a pause in the text
 const MARK: &str = "…";
+/// The longest pause, in ms, that the text shows as `…` at most; a longer
+/// one shows its length
+pub const PAUSE_SHOWN: u64 = 3000;
 /// A silence that starts this near, in ms, to the start of a recording, or
 /// ends this near to its end, is cut and is no pause
 const EDGE: u64 = 100;
@@ -322,6 +325,103 @@ const UNSURE: f64 = 0.4;
 /// 224 tokens of its prompt and drops the first ones beyond; 600
 /// characters stay below that also for names that split into many tokens.
 pub const HINT_MAX: usize = 600;
+
+/// The mark of a pause of `ms`, in whole seconds: `[… 12 s]`.
+#[must_use]
+pub fn pause_mark(ms: u64) -> String {
+    format!("[{MARK} {} s]", ms.saturating_add(500) / 1000)
+}
+
+/// A word that whisper heard, with its start and end in ms from the start
+/// of the recording when whisper gave them. Inside its segment of whisper,
+/// the times are approximate.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Word {
+    pub word: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end: Option<u64>,
+}
+
+/// A pause of `ms` after the word `after` of the words of a [`Heard`]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Pause {
+    pub after: usize,
+    pub ms: u64,
+}
+
+/// What is said in a recording: its text, with the marks of the bot; the
+/// words of whisper, with times when it gave them; the pauses between its
+/// segments of whisper, stretches or utterances; and the start of its
+/// first segment and the end of its last one, in ms.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Heard {
+    pub text: String,
+    pub words: Vec<Word>,
+    pub pauses: Vec<Pause>,
+    pub span: Option<(u64, u64)>,
+}
+
+impl Heard {
+    /// Adds `part` to the text, after a space.
+    fn push(&mut self, part: &str) {
+        let part = part.trim();
+        if part.is_empty() {
+            return;
+        }
+        self.text.truncate(self.text.trim_end().len());
+        if !self.text.is_empty() {
+            self.text.push(' ');
+        }
+        self.text.push_str(part);
+    }
+
+    /// Adds a pause of `ms` after what it holds, none before its first
+    /// word: to its pauses, and to its text as its mark when longer than
+    /// [`PAUSE_SHOWN`], else as `short`.
+    fn pause(&mut self, ms: u64, short: &str) {
+        if self.text.is_empty() {
+            return;
+        }
+        if let Some(after) = self.words.len().checked_sub(1) {
+            self.pauses.push(Pause { after, ms });
+        }
+        if ms > PAUSE_SHOWN {
+            self.push(&pause_mark(ms));
+        } else {
+            self.push(short);
+        }
+    }
+
+    /// Adds `other`, whose times count from `shift` ms after the start of
+    /// this one, after a pause of `pause` ms when it is known; one no longer
+    /// than [`PAUSE_SHOWN`] shows as `short`.
+    pub fn extend(&mut self, other: Self, pause: Option<u64>, short: &str, shift: u64) {
+        if other.text.trim().is_empty() {
+            return;
+        }
+        if let Some(ms) = pause {
+            self.pause(ms, short);
+        }
+        let before = self.words.len();
+        self.push(&other.text);
+        self.pauses.extend(other.pauses.into_iter().map(|p| Pause {
+            after: p.after + before,
+            ms: p.ms,
+        }));
+        self.words.extend(other.words.into_iter().map(|w| Word {
+            start: w.start.map(|start| start + shift),
+            end: w.end.map(|end| end + shift),
+            ..w
+        }));
+        let span = other.span.map(|(from, to)| (from + shift, to + shift));
+        self.span = match (self.span, span) {
+            (Some((from, _)), Some((_, to))) => Some((from, to)),
+            (span, other) => span.or(other),
+        };
+    }
+}
 
 /// The vocabulary for whisper from a file with one word or phrase a line,
 /// `#` starting a comment: the words, in file order, that fit in
@@ -489,7 +589,9 @@ fn seconds(ms: u64) -> String {
 
 /// What is said in a recording, by whisper.cpp in `language`, with the
 /// words of `hint` as its prompt, within `hearing.timeout`. A pause shows
-/// as `…`; silence at the start and end is cut. A stretch in which the VAD
+/// as `…`, one longer than [`PAUSE_SHOWN`] as its length, `[… 12 s]`;
+/// silence at the start and end is cut. The square brackets of what whisper
+/// heard are round: only the bot marks in them. A stretch in which the VAD
 /// model of `hearing` hears no speech is left out. With
 /// `hearing.mark_unsure`, a word that whisper is unsure of shows as
 /// `[word?]`.
@@ -514,28 +616,33 @@ pub fn whisper(
     hint: &str,
     whole: bool,
     log: &dyn Fn(&str),
-) -> Result<(String, Runs)> {
+) -> Result<(Heard, Runs)> {
     let deadline = Instant::now() + hearing.timeout;
     let copy = private_copy(audio, &hearing.work)?;
     let audio = copy.as_path();
     let wav = suffixed(audio, ".wav");
     let mut pieces = Vec::new();
     let mut runs = Runs::default();
-    let split = if whole {
-        Ok(None)
+    let parts = if whole {
+        Ok(Vec::new())
     } else {
-        split(hearing, audio, &wav, &mut pieces, &mut runs, deadline).map(Some)
+        split(hearing, audio, &wav, &mut pieces, &mut runs, deadline)
     };
-    let heard = split.and_then(|one| {
-        let inputs: Vec<&Path> = match one {
-            None => vec![audio],
-            Some(true) => vec![&wav],
-            Some(false) => pieces.iter().map(PathBuf::as_path).collect(),
+    let heard = parts.and_then(|parts| {
+        let inputs: Vec<(&Path, (u64, u64))> = if whole {
+            vec![(audio, (0, 0))]
+        } else if pieces.is_empty() {
+            parts
+                .into_iter()
+                .map(|part| (wav.as_path(), part))
+                .collect()
+        } else {
+            pieces.iter().map(PathBuf::as_path).zip(parts).collect()
         };
         let said = transcribe(hearing, &inputs, model, language, hint, log, deadline);
-        said.map(|(text, heard)| {
+        said.map(|(said, heard)| {
             runs.add(&heard);
-            text
+            said
         })
     });
     let removed = remove_all([&copy, &wav].into_iter().chain(&pieces));
@@ -594,9 +701,9 @@ fn remove_all<'a>(files: impl IntoIterator<Item = &'a PathBuf>) -> Result<()> {
 }
 
 /// Converts `audio` to `wav` and cuts each stretch of speech in it to a
-/// file in `pieces`; true when the one stretch is the whole `wav`, with no
-/// pieces. Each run of ffmpeg ends by `deadline`, and its time goes to
-/// `runs`.
+/// file in `pieces`; the stretches, start and end in ms. When the one
+/// stretch is the whole `wav`, there are no pieces. Each run of ffmpeg
+/// ends by `deadline`, and its time goes to `runs`.
 fn split(
     hearing: &Hearing,
     audio: &Path,
@@ -604,7 +711,7 @@ fn split(
     pieces: &mut Vec<PathBuf>,
     runs: &mut Runs,
     deadline: Instant,
-) -> Result<bool> {
+) -> Result<Vec<(u64, u64)>> {
     let started = Instant::now();
     let wav_arg = wav.to_string_lossy().into_owned();
     let filter = format!("silencedetect=noise={NOISE}:d={PAUSE},ametadata=mode=print:file=-");
@@ -636,25 +743,27 @@ fn split(
     let length = fs::metadata(wav)?.len() / BYTES_PER_MS;
     let parts = stretches(&silences(&ran.stdout), length);
     if parts == [(0, length)] {
-        return Ok(true);
+        return Ok(parts);
     }
     let started = Instant::now();
     cut(hearing, audio, &wav_arg, &parts, length, pieces, deadline)?;
     runs.cut = ms_since(started);
-    Ok(false)
+    Ok(parts)
 }
 
 /// What whisper-cli hears in `inputs`, one run each, all by `deadline`,
-/// joined by the mark of a pause; and the runs of whisper-cli.
+/// joined by the mark of the pause between them; and the runs of
+/// whisper-cli. Each input holds the stretch of the recording, start and
+/// end in ms, that comes with it.
 fn transcribe(
     hearing: &Hearing,
-    inputs: &[&Path],
+    inputs: &[(&Path, (u64, u64))],
     model: &str,
     language: &str,
     hint: &str,
     log: &dyn Fn(&str),
     deadline: Instant,
-) -> Result<(String, Runs)> {
+) -> Result<(Heard, Runs)> {
     let runs = RefCell::new(Runs::default());
     let timed = |args: &[&str]| {
         let started = Instant::now();
@@ -681,18 +790,18 @@ fn transcribe(
     // whisper-cli's own 100 ms of silence and 30 ms of pad cut words apart
     // in phone recordings
     let (pause, pad) = ((PAUSE * 1000).to_string(), PAD.to_string());
-    let mut said = Vec::new();
-    for input in inputs {
+    let mut heard = Heard::default();
+    let mut before: Option<u64> = None;
+    for &(input, (start, end)) in inputs {
         let input = input.to_string_lossy();
+        // The JSON goes to stdout in place of the text. `-nt` would also
+        // stop whisper from decoding timestamps, and leave the times of the
+        // words a guess
         let mut args = vec![
-            "-m", model, "-f", &input, "-l", language, "-nt", "-t", &threads,
+            "-m", model, "-f", &input, "-l", language, "-t", &threads, "-ojf", "-of", "-",
         ];
         if !hint.is_empty() {
             args.extend(["--prompt", hint]);
-        }
-        // The JSON goes to stdout in place of the text
-        if hearing.mark_unsure {
-            args.extend(["-ojf", "-of", "-"]);
         }
         // A VAD model that fails, such as a corrupt one or one that the build
         // cannot use, must not lose the recording
@@ -719,28 +828,57 @@ fn transcribe(
                 }
             },
         };
-        let heard = if hearing.mark_unsure {
-            marked(&ran.stdout)?
-        } else {
-            ran.stdout
-        };
-        let heard = heard.replace("[BLANK_AUDIO]", "");
-        let heard = heard.split_whitespace().collect::<Vec<_>>().join(" ");
-        if !heard.is_empty() {
-            said.push(heard);
+        let said = transcript(&ran.stdout, hearing.mark_unsure)?;
+        // The stretches keep `PAD` of the silence at each cut. A stretch
+        // without words is part of the pause around it
+        let pause = before.map(|before| (start + 2 * PAD).saturating_sub(before));
+        if !said.text.is_empty() {
+            before = Some(end);
         }
+        heard.extend(said, pause, MARK, start);
     }
-    Ok((said.join(&format!(" {MARK} ")), runs.into_inner()))
+    Ok((heard, runs.into_inner()))
+}
+
+/// What one run of whisper-cli heard, by the JSON it printed, with times
+/// from the start of its input; an unsure word as `[word?]` when
+/// `mark_unsure`. A pause shows only between two segments, whose times are
+/// those of the input: whisper times the tokens in the time it heard, which
+/// VAD shortens.
+fn transcript(json: &str, mark_unsure: bool) -> Result<Heard> {
+    let mut heard = Heard::default();
+    for s in spoken(json)? {
+        if let Some(ms) = s.pause {
+            heard.pause(ms, "");
+        }
+        heard.push(&if mark_unsure && s.unsure {
+            mark(&s.word)
+        } else {
+            s.word.clone()
+        });
+        if let Some((from, to)) = s.segment {
+            heard.span = Some((heard.span.map_or(from, |(start, _)| start), to));
+        }
+        heard.words.push(Word {
+            word: s.word,
+            start: s.span.map(|(start, _)| start),
+            end: s.span.map(|(_, end)| end),
+        });
+    }
+    Ok(heard)
 }
 
 /// What whisper-cli prints with `-ojf -of -`.
 #[derive(Deserialize)]
-struct Heard {
+struct Printed {
     transcription: Vec<Segment>,
 }
 
 #[derive(Deserialize)]
 struct Segment {
+    /// Its start and end in ms
+    #[serde(default)]
+    offsets: Option<Offsets>,
     text: String,
     #[serde(default)]
     tokens: Vec<Token>,
@@ -750,55 +888,124 @@ struct Segment {
 struct Token {
     text: String,
     p: f64,
+    /// Its start and end in ms, when whisper gives them
+    #[serde(default)]
+    offsets: Option<Offsets>,
 }
 
-/// The text of the JSON that whisper-cli printed, with each word it is
-/// unsure of as `[word?]`.
-fn marked(json: &str) -> Result<String> {
-    let heard: Heard =
-        serde_json::from_str(json).map_err(|err| Error::Tool(format!("whisper-cli: {err}")))?;
+#[derive(Clone, Copy, Deserialize)]
+struct Offsets {
+    from: u64,
+    to: u64,
+}
+
+/// A word of one run of whisper-cli: as heard, true when whisper is unsure
+/// of it, and its start and end in ms in the run, when whisper gave them;
+/// the pause before it, when it is the first word of a segment; and the
+/// start and end of its segment.
+#[derive(Debug, PartialEq)]
+struct Spoken {
+    word: String,
+    unsure: bool,
+    span: Option<(u64, u64)>,
+    pause: Option<u64>,
+    segment: Option<(u64, u64)>,
+}
+
+/// The words of the JSON that whisper-cli printed, a control character in
+/// it a space. Its square brackets become round ones, so that no word can
+/// pass for a mark of the bot; a word that is only `[BLANK_AUDIO]` goes.
+fn spoken(json: &str) -> Result<Vec<Spoken>> {
+    // whisper-cli escapes only `"` and `\` in its strings
+    let json = json.replace(char::is_control, " ");
+    let printed: Printed =
+        serde_json::from_str(&json).map_err(|err| Error::Tool(format!("whisper-cli: {err}")))?;
     let mut said = Vec::new();
-    for segment in &heard.transcription {
+    let mut before: Option<u64> = None;
+    for segment in &printed.transcription {
+        let bounds = segment.offsets.map(|o| (o.from, o.to));
+        let mut pause = before
+            .zip(bounds)
+            .map(|(end, (start, _))| start.saturating_sub(end));
+        let count = said.len();
         let words: Vec<&str> = segment.text.split_whitespace().collect();
-        let sure = sureness(&segment.tokens);
+        let timed = token_words(&segment.tokens);
         // A character split over two tokens is no character in either: a
         // split space joins two words
-        let sure = if sure.len() == words.len() {
-            sure
+        let timed = if timed.len() == words.len() {
+            timed
         } else {
-            vec![1.0; words.len()]
+            vec![(1.0, None); words.len()]
         };
-        for (word, p) in words.into_iter().zip(sure) {
-            let word = word.replace("[BLANK_AUDIO]", "");
-            said.push(if p < UNSURE { mark(&word) } else { word });
+        let first = timed
+            .iter()
+            .find_map(|(_, span)| span.map(|(from, _)| from));
+        for (word, (p, span)) in words.into_iter().zip(timed) {
+            let span = span
+                .zip(bounds)
+                .zip(first)
+                .map(|(((from, to), (start, _)), first)| {
+                    (
+                        start + from.saturating_sub(first),
+                        start + to.saturating_sub(first),
+                    )
+                });
+            let word: String = word
+                .replace("[BLANK_AUDIO]", "")
+                .chars()
+                .map(|c| match c {
+                    '[' | '\u{ff3b}' => '(',
+                    ']' | '\u{ff3d}' => ')',
+                    c => c,
+                })
+                .collect();
+            if !word.is_empty() {
+                said.push(Spoken {
+                    word,
+                    unsure: p < UNSURE,
+                    span,
+                    pause: pause.take(),
+                    segment: bounds,
+                });
+            }
+        }
+        // A segment without words, such as `[BLANK_AUDIO]` or a cough, is
+        // part of the pause around it
+        if said.len() > count {
+            before = bounds.map(|(_, end)| end);
         }
     }
-    Ok(said.join(" "))
+    Ok(said)
 }
 
-/// The probability of each word of `tokens`: that of its least probable
-/// token with a letter or a digit, else 1. A special token, such as
+/// Each word of `tokens`: the probability of its least probable token
+/// with a letter or a digit, else 1, and its start and end in ms, when
+/// whisper gave them for each of its tokens. A special token, such as
 /// `[_BEG_]`, is no part of a word.
-fn sureness(tokens: &[Token]) -> Vec<f64> {
-    let mut sure: Vec<f64> = Vec::new();
+fn token_words(tokens: &[Token]) -> Vec<(f64, Option<(u64, u64)>)> {
+    let mut words: Vec<(f64, Option<(u64, u64)>)> = Vec::new();
     let mut open = false;
     for token in tokens.iter().filter(|t| !t.text.starts_with("[_")) {
         let counts = token.text.chars().any(char::is_alphanumeric);
+        let span = token.offsets.map(|o| (o.from, o.to));
         for c in token.text.chars() {
             if c.is_whitespace() {
                 open = false;
                 continue;
             }
             if !open {
-                sure.push(1.0);
+                words.push((1.0, span));
                 open = true;
             }
-            if counts && let Some(p) = sure.last_mut() {
-                *p = p.min(token.p);
+            if let Some((p, timed)) = words.last_mut() {
+                if counts {
+                    *p = p.min(token.p);
+                }
+                *timed = timed.zip(span).map(|((from, _), (_, to))| (from, to));
             }
         }
     }
-    sure
+    words
 }
 
 /// `word` as `[word?]`, with the punctuation around it outside.
@@ -1232,13 +1439,192 @@ whisper_print_timings:    total time =  1104.95 ms
         }
     }
 
+    /// The text of `json`, as whisper-cli prints it, with unsure words
+    /// marked.
+    fn said(json: &str) -> String {
+        transcript(json, true).expect("read").text
+    }
+
+    /// A segment of whisper-cli, its start and end in ms, and its words,
+    /// each with its start and end in ms
+    type Printed<'a> = ((u64, u64), &'a [(&'a str, u64, u64)]);
+
+    /// What whisper-cli prints for `segments`, each word sure.
+    fn printed(segments: &[Printed]) -> String {
+        let segments: Vec<serde_json::Value> = segments
+            .iter()
+            .map(|&((from, to), words)| {
+                let tokens: Vec<serde_json::Value> = words
+                    .iter()
+                    .map(|(word, from, to)| {
+                        serde_json::json!({"text": format!(" {word}"), "p": 0.9,
+                            "offsets": {"from": from, "to": to}})
+                    })
+                    .collect();
+                let text: String = words.iter().flat_map(|(word, ..)| [" ", word]).collect();
+                serde_json::json!({"offsets": {"from": from, "to": to}, "text": text,
+                    "tokens": tokens})
+            })
+            .collect();
+        serde_json::json!({"transcription": segments}).to_string()
+    }
+
     #[test]
     fn words_that_tokens_split_apart_are_left_unmarked() {
         let json = r#"{"transcription": [{"text": " a\u00a0b", "tokens": [
             {"text": " a", "p": 0.1}, {"text": "\ufffd", "p": 0.1}, {"text": "\ufffdb", "p": 0.1}
         ]}]}"#;
-        assert_eq!(marked(json).expect("read"), "a b");
-        assert_eq!(marked(r#"{"transcription": []}"#).expect("read"), "");
+        assert_eq!(said(json), "a b");
+        assert_eq!(said(r#"{"transcription": []}"#), "");
+    }
+
+    #[test]
+    fn pause_mark_rounds_to_whole_seconds() {
+        assert_eq!(pause_mark(3001), "[\u{2026} 3 s]");
+        assert_eq!(pause_mark(12_499), "[\u{2026} 12 s]");
+        assert_eq!(pause_mark(12_500), "[\u{2026} 13 s]");
+    }
+
+    #[test]
+    fn pause_longer_than_shown_between_segments_shows_its_length() {
+        let json = printed(&[
+            ((0, 700), &[("Read", 0, 300), ("this.", 300, 700)]),
+            (
+                (12_400, 20_000),
+                &[
+                    ("Now", 12_400, 12_700),
+                    ("go", 17_700, 17_900),
+                    ("on.", 17_900, 18_200),
+                ],
+            ),
+            ((22_900, 23_200), &[("Yes.", 22_900, 23_200)]),
+        ]);
+        assert_eq!(said(&json), "Read this. [\u{2026} 12 s] Now go on. Yes.");
+    }
+
+    #[test]
+    fn segment_without_words_is_part_of_the_pause() {
+        let json = include_str!("../tests/fixtures/whisper/segments.json");
+        let heard = transcript(json, true).expect("read");
+        assert_eq!(heard.text, "Read this. [\u{2026} 12 s] Now [go?].");
+        assert_eq!(
+            heard.pauses,
+            [Pause {
+                after: 1,
+                ms: 11_700
+            }]
+        );
+        let words: Vec<_> = heard
+            .words
+            .iter()
+            .map(|w| {
+                (
+                    w.word.as_str(),
+                    w.start.expect("timed"),
+                    w.end.expect("timed"),
+                )
+            })
+            .collect();
+        assert_eq!(
+            words,
+            [
+                ("Read", 0, 300),
+                ("this.", 300, 700),
+                ("Now", 12_400, 12_700),
+                ("go.", 12_700, 13_100)
+            ]
+        );
+        assert_eq!(heard.span, Some((0, 13_100)));
+    }
+
+    #[test]
+    fn pause_comes_after_the_word_before_it_with_times_or_not() {
+        let json = r#"{"transcription": [
+            {"offsets": {"from": 0, "to": 300}, "text": " a", "tokens": [
+                {"text": " a", "p": 0.9, "offsets": {"from": 0, "to": 300}}]},
+            {"offsets": {"from": 400, "to": 700}, "text": " b c", "tokens": [
+                {"text": " b", "p": 0.9}, {"text": "�", "p": 0.9}, {"text": "�c", "p": 0.9}]},
+            {"offsets": {"from": 5000, "to": 5300}, "text": " d", "tokens": [
+                {"text": " d", "p": 0.9, "offsets": {"from": 5000, "to": 5300}}]}
+        ]}"#;
+        let heard = transcript(json, true).expect("read");
+        assert_eq!(heard.text, "a b c [\u{2026} 4 s] d");
+        let pauses = [Pause { after: 0, ms: 100 }, Pause { after: 2, ms: 4300 }];
+        assert_eq!(heard.pauses, pauses);
+        let words: Vec<_> = heard.words.iter().map(|w| w.word.as_str()).collect();
+        assert_eq!(words, ["a", "b", "c", "d"]);
+    }
+
+    #[test]
+    fn word_without_times_has_none() {
+        let json = r#"{"transcription": [{"offsets": {"from": 0, "to": 13000},
+            "text": " Read this. Now", "tokens": [
+            {"text": " Read", "p": 0.9, "offsets": {"from": 0, "to": 300}},
+            {"text": " this", "p": 0.9},
+            {"text": ".", "p": 0.9, "offsets": {"from": 600, "to": 700}},
+            {"text": " Now", "p": 0.9, "offsets": {"from": 12400, "to": 12700}}
+        ]}]}"#;
+        assert_eq!(said(json), "Read this. Now");
+        let words = spoken(json).expect("read");
+        assert_eq!(words[1].span, None);
+        assert_eq!(words[2].span, Some((12_400, 12_700)));
+    }
+
+    #[test]
+    fn token_times_count_from_the_start_of_their_segment() {
+        // VAD leaves silence out of the time of the tokens, but not of the
+        // segments
+        let json = printed(&[
+            ((0, 800), &[("a", 0, 300), ("b", 300, 800)]),
+            ((9000, 9600), &[("c", 1000, 1200), ("d", 1200, 1600)]),
+        ]);
+        assert_eq!(said(&json), "a b [\u{2026} 8 s] c d");
+        let spans: Vec<_> = spoken(&json)
+            .expect("read")
+            .into_iter()
+            .map(|s| s.span)
+            .collect();
+        assert_eq!(
+            spans,
+            [
+                Some((0, 300)),
+                Some((300, 800)),
+                Some((9000, 9200)),
+                Some((9200, 9600))
+            ]
+        );
+    }
+
+    #[test]
+    fn control_characters_in_the_json_are_spaces() {
+        let json = "{\"transcription\": [{\"text\": \" run\u{1}the\ttests\r\"}]}";
+        assert_eq!(said(json), "run the tests");
+    }
+
+    #[test]
+    fn whisper_cannot_make_a_mark_of_the_bot() {
+        let json = printed(&[(
+            (0, 1200),
+            &[
+                ("Wait", 0, 300),
+                ("[[\u{2026}", 300, 400),
+                ("1", 400, 500),
+                ("s]\u{2026}", 500, 600),
+                ("12", 600, 700),
+                ("s]", 700, 800),
+                ("\u{ff3b}\u{2026}\u{200b}3", 800, 900),
+                ("S\u{ff3d}", 900, 1000),
+                ("[sure?]", 1000, 1100),
+                ("on", 1100, 1200),
+            ],
+        )]);
+        assert_eq!(
+            said(&json),
+            "Wait ((\u{2026} 1 s)\u{2026} 12 s) (\u{2026}\u{200b}3 S) (sure?) on"
+        );
+        let music = said(r#"{"transcription": [{"text": " [MUSIC] (wind)"}]}"#);
+        assert_eq!(music, "(MUSIC) (wind)");
+        assert!(no_words(&music));
     }
 
     #[test]

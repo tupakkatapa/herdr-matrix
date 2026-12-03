@@ -66,7 +66,21 @@ fn whisper(
     language: &str,
     hint: &str,
 ) -> Result<String, Error> {
-    voice::whisper(hearing, audio, model, language, hint, false, &|_| {}).map(|(text, _)| text)
+    voice::whisper(hearing, audio, model, language, hint, false, &|_| {})
+        .map(|(heard, _)| heard.text)
+}
+
+/// A whisper-cli that runs `body` in `sh` and prints what it wrote, its
+/// lines joined, as the text of the JSON of `-ojf -of -`.
+fn whisper_cli(dir: &Path, body: &str) -> PathBuf {
+    script(
+        dir,
+        "whisper-cli",
+        &format!(
+            "said=$(\n{body}\n) || exit\n\
+             printf '{{\"transcription\": [{{\"text\": \"%s\"}}]}}' \"$(printf '%s' \"$said\" | tr '\\n' ' ')\""
+        ),
+    )
 }
 
 /// An ffmpeg that writes its last argument.
@@ -83,9 +97,8 @@ fn whisper_cleans_up() {
     let _serial = serial();
     let dir = TempDir::new();
     script(dir.path(), "ffmpeg", FFMPEG);
-    script(
+    whisper_cli(
         dir.path(),
-        "whisper-cli",
         r#"echo " [BLANK_AUDIO]"; echo " Hello,"; echo " world.""#,
     );
     let audio = audio(dir.path());
@@ -101,14 +114,13 @@ fn whisper_hears_an_utterance_of_a_call_whole_without_ffmpeg() {
     let _serial = serial();
     let dir = TempDir::new();
     script(dir.path(), "ffmpeg", "exit 1");
-    script(
+    whisper_cli(
         dir.path(),
-        "whisper-cli",
         r#"for a; do case "$prev" in -f) test -s "$a" || exit 2;; esac; prev=$a; done; echo " Hello.""#,
     );
     let utterance = dir.path().join("1.wav");
     fs::write(&utterance, "RIFF").expect("write");
-    let (text, runs) = voice::whisper(
+    let (heard, runs) = voice::whisper(
         &hearing(dir.path()),
         &utterance,
         "model",
@@ -118,7 +130,7 @@ fn whisper_hears_an_utterance_of_a_call_whole_without_ffmpeg() {
         &|_| {},
     )
     .expect("whisper");
-    assert_eq!(text, "Hello.");
+    assert_eq!(heard.text, "Hello.");
     assert_eq!((runs.convert, runs.cut, runs.whisper.len()), (0, 0, 1));
     assert!(utterance.exists());
     assert_eq!(leftovers(dir.path()), [utterance]);
@@ -128,16 +140,15 @@ fn whisper_hears_an_utterance_of_a_call_whole_without_ffmpeg() {
 fn whisper_load_time_comes_from_its_timings() {
     let _serial = serial();
     let dir = TempDir::new();
-    script(
+    whisper_cli(
         dir.path(),
-        "whisper-cli",
         "echo ' Hello.'\n\
          echo 'whisper_print_timings:     load time =   412.62 ms' >&2\n\
          echo 'whisper_print_timings:    total time =  1104.95 ms' >&2",
     );
     let utterance = dir.path().join("1.wav");
     fs::write(&utterance, "RIFF").expect("write");
-    let (text, runs) = voice::whisper(
+    let (heard, runs) = voice::whisper(
         &hearing(dir.path()),
         &utterance,
         "model",
@@ -147,7 +158,7 @@ fn whisper_load_time_comes_from_its_timings() {
         &|_| {},
     )
     .expect("whisper");
-    assert_eq!(text, "Hello.");
+    assert_eq!(heard.text, "Hello.");
     assert_eq!(runs.load, [413]);
 }
 
@@ -156,7 +167,7 @@ fn recording_larger_than_the_limit_is_not_copied() {
     let _serial = serial();
     let dir = TempDir::new();
     script(dir.path(), "ffmpeg", FFMPEG);
-    script(dir.path(), "whisper-cli", r#"echo " Hello.""#);
+    whisper_cli(dir.path(), r#"echo " Hello.""#);
     for whole in [false, true] {
         let big = dir.path().join("1.wav");
         fs::File::create(&big)
@@ -178,13 +189,61 @@ fn recording_larger_than_the_limit_is_not_copied() {
 }
 
 #[test]
+fn whisper_gets_its_arguments_with_timestamps_on() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    let args = dir.path().join("args");
+    script(
+        dir.path(),
+        "whisper-cli",
+        &format!(
+            "printf '%s\\n' \"$@\" > {}\necho '{{\"transcription\": []}}'",
+            args.display()
+        ),
+    );
+    let utterance = dir.path().join("1.wav");
+    fs::write(&utterance, "RIFF").expect("write");
+    voice::whisper(
+        &hearing(dir.path()),
+        &utterance,
+        "model",
+        "en",
+        "",
+        true,
+        &|_| {},
+    )
+    .expect("whisper");
+    let args = fs::read_to_string(&args).expect("args");
+    let mut args: Vec<&str> = args.lines().collect();
+    assert!(args[3].ends_with("1.wav"), "{args:?}");
+    args[3] = "<wav>";
+    assert!(args[7].parse::<usize>().is_ok(), "{args:?}");
+    args[7] = "<threads>";
+    assert_eq!(
+        args,
+        [
+            "-m",
+            "model",
+            "-f",
+            "<wav>",
+            "-l",
+            "en",
+            "-t",
+            "<threads>",
+            "-ojf",
+            "-of",
+            "-"
+        ]
+    );
+}
+
+#[test]
 fn whisper_takes_a_language() {
     let _serial = serial();
     let dir = TempDir::new();
     script(dir.path(), "ffmpeg", FFMPEG);
-    script(
+    whisper_cli(
         dir.path(),
-        "whisper-cli",
         r#"while [ "$1" != -l ]; do shift; done; echo " Language $2.""#,
     );
     let audio = audio(dir.path());
@@ -204,7 +263,7 @@ fn ffmpeg_opens_local_files_only() {
         "ffmpeg",
         &format!("printf '%s\\n' \"$@\" > {}\n{FFMPEG}", args.display()),
     );
-    script(dir.path(), "whisper-cli", "echo Hello");
+    whisper_cli(dir.path(), "echo Hello");
     whisper(
         &hearing(dir.path()),
         &audio(dir.path()),
@@ -229,7 +288,7 @@ fn failed_whisper_cleans_up() {
     let _serial = serial();
     let dir = TempDir::new();
     script(dir.path(), "ffmpeg", FFMPEG);
-    script(dir.path(), "whisper-cli", "echo err >&2\nexit 1");
+    whisper_cli(dir.path(), "echo err >&2\nexit 1");
     let audio = audio(dir.path());
     let err = whisper(&hearing(dir.path()), &audio, "model", "auto", "").expect_err("fails");
     assert_eq!(err.to_string(), "whisper-cli: err");
@@ -246,11 +305,7 @@ fn failed_ffmpeg_cleans_up_and_hears_nothing() {
         "ffmpeg",
         r#"for a; do out=$a; done; echo part > "$out"; echo "bad input" >&2; exit 1"#,
     );
-    script(
-        dir.path(),
-        "whisper-cli",
-        &format!("echo ran >> {}", log.display()),
-    );
+    whisper_cli(dir.path(), &format!("echo ran >> {}", log.display()));
     let audio = audio(dir.path());
     let err = whisper(&hearing(dir.path()), &audio, "model", "auto", "").expect_err("fails");
     assert_eq!(err.to_string(), "ffmpeg: bad input");
@@ -331,11 +386,11 @@ fn pauses_show_as_marks() {
         "'frame:60 pts:61440' lavfi.silence_start=3.0 lavfi.silence_end=4.5 \
          lavfi.silence_duration=1.5 lavfi.silence_start=6.0 lavfi.silence_end=7.25",
     );
-    script(dir.path(), "whisper-cli", STRETCHES);
+    whisper_cli(dir.path(), STRETCHES);
     let audio = audio(dir.path());
     assert_eq!(
         whisper(&hearing(dir.path()), &audio, "model", "auto", "").expect("whisper"),
-        "first … second"
+        "first [… 4 s] second"
     );
     let runs = fs::read_to_string(&runs).expect("runs");
     let cut = runs.lines().nth(1).expect("a second run");
@@ -349,6 +404,88 @@ fn pauses_show_as_marks() {
     assert_eq!(leftovers(dir.path()), Vec::<PathBuf>::new());
 }
 
+/// A whisper-cli that hears in the `n`th stretch the word of `n`, with
+/// times from 100 to 300 ms.
+const TIMED_STRETCHES: &str = r#"while [ "$1" != -f ]; do shift; done
+case "$2" in
+  *.0.wav) word=zero;;
+  *.1.wav) word=one;;
+  *) word=two;;
+esac
+printf '{"transcription": [{"offsets": {"from": 100, "to": 300}, "text": " %s", "tokens": [{"text": " %s", "p": 0.9, "offsets": {"from": 100, "to": 300}}]}]}' $word $word"#;
+
+#[test]
+fn pause_over_3_s_between_stretches_shows_its_length() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    pausing_ffmpeg(
+        dir.path(),
+        &dir.path().join("runs"),
+        "lavfi.silence_start=3.0 lavfi.silence_end=4.5 \
+         lavfi.silence_start=6.0 lavfi.silence_end=9.6",
+    );
+    script(dir.path(), "whisper-cli", TIMED_STRETCHES);
+    let (heard, _) = voice::whisper(
+        &hearing(dir.path()),
+        &audio(dir.path()),
+        "model",
+        "auto",
+        "",
+        false,
+        &|_| {},
+    )
+    .expect("whisper");
+    assert_eq!(heard.text, "zero … one [\u{2026} 4 s] two");
+    let words: Vec<(&str, u64, u64)> = heard
+        .words
+        .iter()
+        .map(|w| {
+            (
+                w.word.as_str(),
+                w.start.expect("timed"),
+                w.end.expect("timed"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        words,
+        [("zero", 100, 300), ("one", 4400, 4600), ("two", 9500, 9700)]
+    );
+    let pauses: Vec<(usize, u64)> = heard.pauses.iter().map(|p| (p.after, p.ms)).collect();
+    assert_eq!(pauses, [(0, 1500), (1, 3600)]);
+    assert_eq!(heard.span, Some((100, 9700)));
+}
+
+#[test]
+fn stretches_cannot_join_into_a_mark_of_the_bot() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    pausing_ffmpeg(
+        dir.path(),
+        &dir.path().join("runs"),
+        "lavfi.silence_start=3.0 lavfi.silence_end=4.5",
+    );
+    whisper_cli(
+        dir.path(),
+        r#"while [ "$1" != -f ]; do shift; done
+case "$2" in
+  *.0.wav) echo " wait [";;
+  *) echo " 12 s] go";;
+esac"#,
+    );
+    assert_eq!(
+        whisper(
+            &hearing(dir.path()),
+            &audio(dir.path()),
+            "model",
+            "auto",
+            ""
+        )
+        .expect("whisper"),
+        "wait ( \u{2026} 12 s) go"
+    );
+}
+
 #[test]
 fn silence_at_the_ends_is_cut_without_marks() {
     let _serial = serial();
@@ -359,7 +496,7 @@ fn silence_at_the_ends_is_cut_without_marks() {
         &runs,
         "lavfi.silence_start=-0.01 lavfi.silence_end=1.5 lavfi.silence_start=8.0",
     );
-    script(dir.path(), "whisper-cli", STRETCHES);
+    whisper_cli(dir.path(), STRETCHES);
     let audio = audio(dir.path());
     assert_eq!(
         whisper(&hearing(dir.path()), &audio, "model", "auto", "").expect("whisper"),
@@ -379,7 +516,7 @@ fn recording_without_silence_is_heard_whole() {
     let dir = TempDir::new();
     let runs = dir.path().join("runs");
     pausing_ffmpeg(dir.path(), &runs, "");
-    script(dir.path(), "whisper-cli", STRETCHES);
+    whisper_cli(dir.path(), STRETCHES);
     let audio = audio(dir.path());
     assert_eq!(
         whisper(&hearing(dir.path()), &audio, "model", "auto", "").expect("whisper"),
@@ -398,9 +535,8 @@ fn failed_whisper_of_a_stretch_cleans_up() {
         &dir.path().join("runs"),
         "lavfi.silence_start=3.0 lavfi.silence_end=4.5",
     );
-    script(
+    whisper_cli(
         dir.path(),
-        "whisper-cli",
         "case \"$*\" in *.1.wav*) echo err >&2; exit 1;; esac",
     );
     let audio = audio(dir.path());
@@ -418,7 +554,7 @@ fn whisper_runs_share_one_timeout() {
         &dir.path().join("runs"),
         "lavfi.silence_start=3.0 lavfi.silence_end=4.5",
     );
-    script(dir.path(), "whisper-cli", "sleep 0.6; echo heard");
+    whisper_cli(dir.path(), "sleep 0.6; echo heard");
     let audio = audio(dir.path());
     let hearing = Hearing {
         timeout: Duration::from_secs(1),
@@ -438,7 +574,7 @@ fn whisper_writes_through_no_link_beside_the_recording() {
         &dir.path().join("runs"),
         "lavfi.silence_start=3.0 lavfi.silence_end=4.5",
     );
-    script(dir.path(), "whisper-cli", "echo heard");
+    whisper_cli(dir.path(), "echo heard");
     let call = dir.path().join("call");
     fs::create_dir(&call).expect("mkdir");
     let audio = call.join("1.wav");
@@ -459,7 +595,7 @@ fn recording_that_is_a_symlink_is_refused() {
     let dir = TempDir::new();
     let runs = dir.path().join("runs");
     pausing_ffmpeg(dir.path(), &runs, "");
-    script(dir.path(), "whisper-cli", "echo heard");
+    whisper_cli(dir.path(), "echo heard");
     let secret = dir.path().join("secret");
     fs::write(&secret, "").expect("write");
     let audio = dir.path().join("a.wav");
@@ -480,7 +616,7 @@ fn ffmpeg_and_whisper_share_one_timeout() {
     let ffmpeg = dir.path().join("ffmpeg");
     let body = fs::read_to_string(&ffmpeg).expect("read");
     fs::write(&ffmpeg, body.replacen('\n', "\nsleep 0.6\n", 1)).expect("write");
-    script(dir.path(), "whisper-cli", "echo heard");
+    whisper_cli(dir.path(), "echo heard");
     let hearing = Hearing {
         timeout: Duration::from_secs(1),
         ..hearing(dir.path())
@@ -495,9 +631,8 @@ fn whisper_runs_on_the_gpu_that_is_set() {
     let _serial = serial();
     let dir = TempDir::new();
     script(dir.path(), "ffmpeg", FFMPEG);
-    script(
+    whisper_cli(
         dir.path(),
-        "whisper-cli",
         r#"while [ $# -gt 0 ] && [ "$1" != -dev ]; do shift; done; echo "device $2""#,
     );
     let hearing = Hearing {
@@ -515,9 +650,8 @@ fn failed_gpu_run_is_heard_on_the_cpu() {
     let _serial = serial();
     let dir = TempDir::new();
     script(dir.path(), "ffmpeg", FFMPEG);
-    script(
+    whisper_cli(
         dir.path(),
-        "whisper-cli",
         r#"case " $* " in *" -ng "*) echo "on the CPU";; *) echo "no device" >&2; exit 1;; esac"#,
     );
     let hearing = Hearing {
@@ -535,9 +669,8 @@ fn no_gpu_set_leaves_the_choice_to_whisper() {
     let _serial = serial();
     let dir = TempDir::new();
     script(dir.path(), "ffmpeg", FFMPEG);
-    script(
+    whisper_cli(
         dir.path(),
-        "whisper-cli",
         r#"case " $* " in *" -dev "*|*" -ng "*) echo set;; *) echo unset;; esac"#,
     );
     assert_eq!(
@@ -558,9 +691,8 @@ fn whisper_gets_the_hint() {
     let _serial = serial();
     let dir = TempDir::new();
     script(dir.path(), "ffmpeg", FFMPEG);
-    script(
+    whisper_cli(
         dir.path(),
-        "whisper-cli",
         r#"while [ $# -gt 0 ] && [ "$1" != --prompt ]; do shift; done; echo " $2""#,
     );
     let audio = audio(dir.path());
@@ -582,9 +714,8 @@ fn empty_hint_is_no_prompt() {
     let _serial = serial();
     let dir = TempDir::new();
     script(dir.path(), "ffmpeg", FFMPEG);
-    script(
+    whisper_cli(
         dir.path(),
-        "whisper-cli",
         r#"case " $* " in *" --prompt "*) echo prompt;; *) echo none;; esac"#,
     );
     let audio = audio(dir.path());
@@ -645,7 +776,7 @@ fn unsure_words_are_marked() {
 }
 
 #[test]
-fn unmarked_text_is_plain() {
+fn unmarked_text_has_no_marks() {
     let _serial = serial();
     let dir = TempDir::new();
     script(dir.path(), "ffmpeg", FFMPEG);
@@ -659,7 +790,7 @@ fn unmarked_text_is_plain() {
             ""
         )
         .expect("whisper"),
-        "plain"
+        "Restart herdr on Vladow, now."
     );
 }
 
@@ -669,11 +800,14 @@ fn unreadable_json_fails() {
     let dir = TempDir::new();
     script(dir.path(), "ffmpeg", FFMPEG);
     script(dir.path(), "whisper-cli", "echo plain");
-    let hearing = Hearing {
-        mark_unsure: true,
-        ..hearing(dir.path())
-    };
-    let err = whisper(&hearing, &audio(dir.path()), "model", "auto", "").expect_err("no JSON");
+    let err = whisper(
+        &hearing(dir.path()),
+        &audio(dir.path()),
+        "model",
+        "auto",
+        "",
+    )
+    .expect_err("no JSON");
     assert!(err.to_string().starts_with("whisper-cli: "), "{err}");
     assert_eq!(leftovers(dir.path()), Vec::<PathBuf>::new());
 }
@@ -687,7 +821,7 @@ fn vad_model_is_used_once_it_is_there() {
     let _serial = serial();
     let dir = TempDir::new();
     script(dir.path(), "ffmpeg", FFMPEG);
-    script(dir.path(), "whisper-cli", VAD_ARGS);
+    whisper_cli(dir.path(), VAD_ARGS);
     let vad = dir.path().join("silero.bin");
     let with_vad = Hearing {
         vad: Some(vad.clone()),
@@ -714,9 +848,8 @@ fn failed_vad_run_is_heard_without_vad() {
     let _serial = serial();
     let dir = TempDir::new();
     script(dir.path(), "ffmpeg", FFMPEG);
-    script(
+    whisper_cli(
         dir.path(),
-        "whisper-cli",
         r#"case " $* " in *" --vad "*) echo "bad VAD model" >&2; exit 1;; *) echo heard;; esac"#,
     );
     let vad = dir.path().join("silero.bin");
@@ -739,7 +872,7 @@ fn failed_vad_run_is_heard_without_vad() {
             &log,
         )
         .expect("whisper");
-        assert_eq!(heard, "heard", "{gpu:?}");
+        assert_eq!(heard.text, "heard", "{gpu:?}");
         let failed: Vec<bool> = runs.whisper.iter().map(|(_, failed)| *failed).collect();
         assert_eq!(failed, [true, false], "{gpu:?}");
         assert_eq!(
@@ -777,9 +910,8 @@ fn vocabulary_is_read_at_each_voice_message() {
     let _serial = serial();
     let dir = TempDir::new();
     script(dir.path(), "ffmpeg", FFMPEG);
-    script(
+    whisper_cli(
         dir.path(),
-        "whisper-cli",
         r#"while [ $# -gt 0 ] && [ "$1" != --prompt ]; do shift; done; echo " $2""#,
     );
     let file = dir.path().join("vocabulary");
@@ -789,6 +921,7 @@ fn vocabulary_is_read_at_each_voice_message() {
             .hear(&audio(dir.path()), false)
             .expect("heard")
             .0
+            .text
     };
     fs::write(&file, "zorblat\n").expect("write");
     assert_eq!(hear(), "zorblat");
@@ -816,7 +949,7 @@ fn missing_vad_model_is_logged_once() {
     let _serial = serial();
     let dir = TempDir::new();
     script(dir.path(), "ffmpeg", FFMPEG);
-    script(dir.path(), "whisper-cli", "echo heard");
+    whisper_cli(dir.path(), "echo heard");
     let vad = dir.path().join("silero.bin");
     let (transcriber, lines) = transcriber(dir.path(), None, Some(vad.clone()));
     let hear = || {
@@ -824,6 +957,7 @@ fn missing_vad_model_is_logged_once() {
             .hear(&audio(dir.path()), false)
             .expect("heard")
             .0
+            .text
     };
     assert_eq!(hear(), "heard");
     assert_eq!(hear(), "heard");
@@ -840,7 +974,7 @@ fn missing_model_is_said_to_be_downloading_until_it_is_there() {
     let _serial = serial();
     let dir = TempDir::new();
     script(dir.path(), "ffmpeg", FFMPEG);
-    script(dir.path(), "whisper-cli", "echo heard");
+    whisper_cli(dir.path(), "echo heard");
     let model = dir.path().join("ggml.bin");
     let transcriber = Transcriber::new(
         hearing(dir.path()),
@@ -859,7 +993,8 @@ fn missing_model_is_said_to_be_downloading_until_it_is_there() {
         transcriber
             .hear(&audio(dir.path()), false)
             .expect("heard")
-            .0,
+            .0
+            .text,
         "heard"
     );
 }
@@ -873,9 +1008,8 @@ fn stretch_without_speech_is_left_out() {
         &dir.path().join("runs"),
         "lavfi.silence_start=2.0 lavfi.silence_end=3.5 lavfi.silence_start=6.0 lavfi.silence_end=7.25",
     );
-    script(
+    whisper_cli(
         dir.path(),
-        "whisper-cli",
         r#"case "$*" in
   *.0.wav*--vad*) ;;
   *.0.wav*) echo " Sous-titrage Société Radio-Canada";;

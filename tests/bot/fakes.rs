@@ -12,7 +12,7 @@ use herdr_matrix::herdr::Herdr;
 use herdr_matrix::kind::Turn;
 use herdr_matrix::matrix::{Matrix, Source, quote};
 use herdr_matrix::state::{Away, Store};
-use herdr_matrix::voice::Runs;
+use herdr_matrix::voice::{Heard, Runs};
 use herdr_matrix::{Error, Result};
 use indexmap::IndexMap;
 use serde_json::{Value, json};
@@ -841,7 +841,13 @@ impl T {
                 }),
                 transcribe: Some(Box::new(move |path, _| {
                     heard.borrow_mut().push(std::fs::read(path)?);
-                    Ok((transcript.borrow().clone(), Runs::default()))
+                    Ok((
+                        Heard {
+                            text: transcript.borrow().clone(),
+                            ..Heard::default()
+                        },
+                        Runs::default(),
+                    ))
                 })),
                 speak: None,
                 sleep: Box::new({

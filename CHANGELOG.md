@@ -46,6 +46,8 @@ All notable changes to this project are in this file. The format follows [Keep a
 
 ### Added
 
+- A pause of more than 3 s in what you say shows its length to the agent, as `[… 12 s]`. The guide tells the agent that what follows can be a new thought. Square brackets in what whisper hears become round brackets, such as `(MUSIC)`, so only the marks of the bot use square brackets.
+- The `heard` line of the record of a call or a voice message holds the times of the words, as `words`, and the pauses of more than 0.5 s between them, as `pauses`.
 - The join notice of a call that the bot speaks in says to check the audio output when you hear nothing.
 - The `call turn:` line shows whisper's load time of each run, as `load`.
 - The journal logs the stages of a tick that has a stage of more than 500 ms, as `slow tick:`.
