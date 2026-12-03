@@ -59,7 +59,7 @@ impl Bot {
         chat: Option<&Chat>,
         shown: bool,
     ) -> Result<String> {
-        let (typed, became) = typed(heard);
+        let (typed, became) = self.typed(heard);
         if !became && !shown {
             return Ok(typed);
         }
@@ -112,7 +112,7 @@ impl Bot {
             .or_else(|| self.attached(&self.listed).map(|a| a.pane_id.clone()));
         let heard = said.text.as_str();
         let record = self.record_heard("call", heard, Some(said), to.as_deref(), chat);
-        let (as_typed, became) = typed(heard);
+        let (as_typed, became) = self.typed(heard);
         let shown = self.state.transcript || became;
         // A prompt goes before the chat shows it, a key or command after
         let late = shown && !became;
@@ -196,14 +196,20 @@ impl Bot {
     }
 }
 
-/// What the owner said, as typed, and true when it became a key or a
-/// command. A command comes only from a spoken one: the `!` and `/` that
-/// lead what was heard are dropped.
-pub(in crate::bot) fn typed(heard: &str) -> (String, bool) {
-    let bare = heard.trim_start_matches(['!', '/']);
-    let typed = spoken(bare);
-    let became = typed != bare && typed != heard;
-    (typed, became)
+impl Bot {
+    /// What the owner said, as typed, and true when it became a key or a
+    /// command. A command comes only from a spoken one: the `!` and `/`
+    /// that lead what was heard are dropped. The mode of a call is a
+    /// command only where keyword mode is set up.
+    pub(in crate::bot) fn typed(&self, heard: &str) -> (String, bool) {
+        let bare = heard.trim_start_matches(['!', '/']);
+        let typed = spoken(bare);
+        if typed.starts_with("!listen") && !self.setup().keywords() {
+            return (bare.to_owned(), false);
+        }
+        let became = typed != bare && typed != heard;
+        (typed, became)
+    }
 }
 
 /// Bytes of a part of a transcript as body and HTML.

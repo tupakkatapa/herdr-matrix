@@ -9,16 +9,18 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::inbound::{failure, typed};
+use super::inbound::failure;
 use super::{Bot, Here, RETRY_FIRST, Spoken, To, Transcript, due};
+use crate::commands::end_phrase;
 use crate::helper::{Command, Event, Helper, Join, Keepalive, Tone, UTTERANCE_END, UTTERANCE_MAX};
 use crate::herdr::Agent;
 use crate::matrix::{Api as _, As, CALL_EXPIRES, CallMember, Sync, unrecognized};
 use crate::render::{Speech, speech};
-use crate::state::{self, Chat, InCall, sha256_hex};
+use crate::state::{self, Chat, InCall, Listen, sha256_hex};
 use crate::voice::{Audio, Heard, Runs, no_words};
 use crate::{Error, Result, files};
 
+mod listen;
 mod music;
 
 /// The device of the bot in a call
@@ -208,6 +210,8 @@ struct Joined {
     music_until: f64,
     /// The pane of the agent that played the last music
     music_of: Option<String>,
+    /// What keyword mode keeps of the window
+    window: listen::Window,
 }
 
 /// An utterance of the owner that whisper hears: its job, its wav, its
@@ -233,6 +237,9 @@ struct Kept {
     last: f64,
     /// True when the owner's microphone may have heard the music in it
     over_music: bool,
+    /// In keyword mode, true when its first utterance started with the
+    /// keyword
+    keyed: bool,
 }
 
 impl Kept {
@@ -249,6 +256,7 @@ impl Kept {
         let first = start.map(|start| start + secs(from));
         let last = start.map_or(end, |start| start + secs(to));
         let kept_over_music = kept.as_ref().is_some_and(|kept| kept.over_music);
+        let keyed = kept.as_ref().is_some_and(|kept| kept.keyed);
         let (heard, start) = match kept {
             None => (heard.clone(), start),
             Some(mut kept) => {
@@ -268,6 +276,7 @@ impl Kept {
             start,
             last,
             over_music: kept_over_music,
+            keyed,
         }
     }
 }
@@ -1125,6 +1134,11 @@ impl Bot {
         } else {
             said.to_owned()
         };
+        let keyword = self.keyword_greeting(pane.as_deref());
+        let said = match &keyword {
+            Some((chat, _)) => format!("{said} {chat}"),
+            None => said,
+        };
         let ready = hear_ready && (!voiced || voice_ready);
         let chat = self.call_chat(pane.as_deref());
         let to = To::chat(chat.as_ref());
@@ -1133,9 +1147,10 @@ impl Bot {
             Some(pane) => self.known_name(pane),
             None => self.attached(&self.listed).map(|a| a.name.clone()),
         };
-        let greeting = match name {
-            Some(name) => format!("Hello. You talk to {name}."),
-            None => self.no_agent_line().to_owned(),
+        let greeting = match (name, keyword) {
+            (Some(name), Some((_, call))) => format!("Hello. You talk to {name}. {call}"),
+            (Some(name), None) => format!("Hello. You talk to {name}."),
+            (None, _) => self.no_agent_line().to_owned(),
         };
         self.call_line(chat.as_ref(), &greeting);
         self.join_turn(pane.as_deref(), chat.as_ref());
@@ -1222,7 +1237,7 @@ impl Bot {
         self.rtc.joins += 1;
         let name = format!("{}-{}", &sha256_hex(room.as_bytes())[..16], self.rtc.joins);
         let dir = self.deps.files.join("calls").join(name);
-        let start = self.helper_join(room, by, me, &content, dir.clone())?;
+        let start = self.helper_join((room, pane), by, me, &content, dir.clone())?;
         files::private_dir(&dir)?;
         let key = state_key(me, DEVICE);
         let delay = self.delayed_leave(room, by, &key)?;
@@ -1297,22 +1312,26 @@ impl Bot {
                 music: None,
                 music_until: 0.0,
                 music_of: None,
+                window: listen::Window::default(),
             },
         );
         Ok(())
     }
 
-    /// The join line of a helper for the call in `room` that `content`, a
+    /// The join line of a helper for the call in `room`, in the own chat of
+    /// the agent in `pane` or in the main chat, that `content`, a
     /// membership, names, for `me` as `by`: a token of the call's service
-    /// for the media server, and `dir`, the directory of the call's audio.
+    /// for the media server, `dir`, the directory of the call's audio, and
+    /// the mode with the keyword of the call's agent.
     fn helper_join(
         &mut self,
-        room: &str,
+        (room, pane): (&str, Option<&str>),
         by: As,
         me: &str,
         content: &Value,
         dir: PathBuf,
     ) -> Result<Join> {
+        let keyword = self.keyword_tokens(pane);
         let service = self.service(content)?;
         let token = self.matrix.openid(me, by)?;
         let ask = json!({"room": room, "openid_token": token, "device_id": DEVICE});
@@ -1333,6 +1352,11 @@ impl Bot {
             owner: format!("{}:", self.deps.owner),
             dir,
             echo_coupling: calls.echo_coupling,
+            listen: self.call_mode(),
+            keyword,
+            keyword_model: calls.keyword_model.clone(),
+            keyword_threshold: calls.keyword_threshold,
+            follow_ms: u64::try_from(calls.follow_up.as_millis()).unwrap_or(u64::MAX),
         })
     }
 
@@ -1358,14 +1382,21 @@ impl Bot {
         if !due(now, down, RESPAWN_AFTER) {
             return true;
         }
-        let (user, me, content, dir) = (
+        let (user, me, content, dir, pane) = (
             joined.user.clone(),
             joined.me.clone(),
             joined.membership.clone(),
             joined.dir.clone(),
+            joined.pane.clone(),
         );
         let started = self
-            .helper_join(room, by(user.as_deref()), &me, &content, dir)
+            .helper_join(
+                (room, pane.as_deref()),
+                by(user.as_deref()),
+                &me,
+                &content,
+                dir,
+            )
             .and_then(|start| (self.deps.calls.as_ref().ok_or_else(calls_off)?.start)(&start));
         let helper = match started {
             Ok(helper) => helper,
@@ -1429,6 +1460,7 @@ impl Bot {
         let gone = std::mem::take(&mut joined.saying);
         let unsaid = std::mem::take(&mut joined.unsaid);
         joined.held.clear();
+        joined.window.asked.clear();
         joined.over = Over::No;
         (joined.heard_to, joined.cut, joined.muted) = (None, None, None);
         let pane = joined.pane.clone();
@@ -1926,6 +1958,9 @@ impl Bot {
                     self.hushed(room);
                 }
                 Some(event) if is_crowded(&event) => {}
+                Some(event @ (Event::Woke { .. } | Event::Slept { .. })) => {
+                    self.window_line(room, &at, &event);
+                }
                 Some(Event::Error { message }) => {
                     if let Some(joined) = self.rtc.joined.get_mut(room) {
                         joined.speaking = None;
@@ -2041,6 +2076,8 @@ impl Bot {
     /// `transcript` says: the file goes, and the bot keeps the text. A
     /// transcript without words is dropped.
     fn heard_utterance(&mut self, room: &str, utterance: Utterance, (heard, took): Transcript) {
+        let mut heard = heard;
+        let keyed = self.strip_keyword(room, &mut heard);
         let Utterance {
             job,
             path,
@@ -2071,15 +2108,17 @@ impl Bot {
             (saying, saying || music::music_heard(j, end))
         });
         // A key or a command over the bot, such as "stop", is shorter than
-        // the speech that makes the helper hush. "Attach" may be the bot's
-        // own voice, and is refused while it plays; so may a word it says
+        // the speech that makes the helper hush. "Attach" and a mode may be
+        // the bot's own voice, and are refused while it plays; so may a
+        // word it says
         let text = heard.as_ref().ok().map(|(heard, _)| heard.text.as_str());
         let stop = saying
             && text.is_some_and(|text| {
-                let (typed, became) = typed(text);
+                let (typed, became) = self.typed(text);
                 became
                     && !filler(text, playing)
                     && !typed.starts_with("!attach")
+                    && !typed.starts_with("!listen")
                     && !self.own_word(room, text, end)
             });
         // What the helper hushed plays again when he meant no words to it
@@ -2137,7 +2176,7 @@ impl Bot {
                     times.runs.add(&runs);
                     times.hear += took;
                 }
-                self.keep_heard(room, &heard, ms, end);
+                self.keep_heard(room, (&heard, keyed), ms, end);
             }
         }
     }
@@ -2150,20 +2189,26 @@ impl Bot {
     /// once that a sound rises, which holds the text until it fizzles or is
     /// heard, so a pause as long as the silence holds the text. A key alone
     /// goes at once while the agent of the call waits on a choice.
-    fn keep_heard(&mut self, room: &str, heard: &Heard, ms: Option<u64>, end: f64) {
+    fn keep_heard(
+        &mut self,
+        room: &str,
+        (heard, keyed): (&Heard, bool),
+        ms: Option<u64>,
+        end: f64,
+    ) {
         let pane = match self.rtc.joined.get(room).map(|j| j.pane.clone()) {
             Some(Some(pane)) => Some(pane),
             Some(None) => self.attached(&self.listed).map(|a| a.pane_id.clone()),
             None => return,
         };
         let asked = pane.is_some_and(|p| self.state.asked.contains_key(&p));
+        let (typed, became) = self.typed(&heard.text);
         let Some(calls) = self.deps.calls.as_ref() else {
             return;
         };
         let Some(joined) = self.rtc.joined.get_mut(room) else {
             return;
         };
-        let (typed, became) = typed(&heard.text);
         // An utterance that started while the music played is over it
         let start = ms.map_or(end, |ms| end - Duration::from_millis(ms).as_secs_f64());
         let over_music = music::music_heard(joined, start);
@@ -2172,8 +2217,10 @@ impl Bot {
             self.deliver_heard(heard, pane.as_deref());
             return;
         }
+        let first = joined.kept.is_none();
         let mut kept = Kept::add(joined.kept.take(), heard, ms, end);
         kept.over_music |= over_music;
+        kept.keyed |= first && keyed;
         let silence = if unfinished(&kept.heard.text) {
             calls.unfinished_silence
         } else {
@@ -2591,17 +2638,28 @@ impl Bot {
             return;
         };
         let text = kept.heard.text.as_str();
-        if self.music_word(room, text) {
+        if self.call_mode() == Listen::Keyword && end_phrase(text) {
+            self.tell_helper(room, &Command::Sleep);
+            self.log(&format!(
+                "{} call heard the end",
+                place(pane.as_deref(), room)
+            ));
+            return;
+        }
+        if self.open_refused(room, text, kept.keyed) || self.music_word(room, text) {
             return;
         }
         // What the music may have said: a stop always goes, and words go
         // as words to the agent that plays it
-        let (typed, became) = typed(text);
+        let (typed, became) = self.typed(text);
         let other =
             self.rtc.joined.get(room).and_then(|j| j.music_of.clone()) != self.call_agent(room);
         if kept.over_music && typed != "!stop" && (became || other || self.call_asks(room)) {
             self.over_music(room, text);
         } else {
+            if !became {
+                self.asked_in_window(room);
+            }
             self.deliver_heard(&kept.heard, pane.as_deref());
         }
     }
@@ -2703,6 +2761,9 @@ impl Bot {
             .partition(|unsaid| unsaid.files.contains(&saying.file));
         joined.unsaid = kept;
         let pane = joined.pane.clone();
+        if let Of::Answer(of) = &saying.of {
+            self.answer_dropped(room, of);
+        }
         self.remove_made(&[saying]);
         self.post_unsaid(room, pane.as_deref(), unsaid, false);
     }
@@ -2719,6 +2780,7 @@ impl Bot {
         let Saying {
             file, sentence, of, ..
         } = joined.saying.remove(i);
+        let answer = of.clone();
         joined.held.retain(|held| *held != file);
         let chars = sentence.chars().count();
         let until = self.now() + ECHO_AFTER.as_secs_f64();
@@ -2741,6 +2803,7 @@ impl Bot {
             self.log(&format!("error: {}: {err}", file.display()));
         }
         self.log(&format!("{at} call said {chars}"));
+        self.answer_said(room, &answer);
     }
 
     /// What the owner said over the helper of the call in `room` dropped
@@ -2772,6 +2835,11 @@ impl Bot {
             let heard = joined.heard_to.take().filter(|(p, _)| *p == pane);
             let note = cut_note(heard.as_ref().map(|(_, s)| s.as_str()), unheard);
             joined.cut = Some((pane.clone(), note));
+        }
+        for s in &dropped {
+            if let Of::Answer(pane) = &s.of {
+                joined.window.asked.remove(pane);
+            }
         }
         joined.held = kept.iter().map(|s| s.file.clone()).collect();
         joined.saying = kept;

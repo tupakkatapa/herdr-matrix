@@ -23,10 +23,25 @@ pub const THUMBS_UP: &str = "\u{1F44D}";
 pub struct Setup {
     pub transcribe: bool,
     pub speak: bool,
-    pub calls: bool,
+    pub calls: Calls,
+}
+
+/// Whether the bot joins calls, and with a keyword model for keyword mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Calls {
+    #[default]
+    Off,
+    On,
+    Keyword,
 }
 
 impl Setup {
+    /// True when keyword mode is set up.
+    #[must_use]
+    pub fn keywords(self) -> bool {
+        self.calls == Calls::Keyword
+    }
+
     /// The help on voice messages and calls, each where it is set up.
     fn voice(self) -> String {
         let mut said = String::new();
@@ -36,7 +51,7 @@ impl Setup {
                  became a key or a command, or always after !transcript on.",
             );
         }
-        if self.calls {
+        if self.calls != Calls::Off {
             said.push_str(" Call this chat to talk to the agent by voice.");
         }
         said
@@ -91,6 +106,7 @@ pub enum Cmd {
     Here,
     Speak,
     Transcript,
+    Listen,
     Help,
 }
 
@@ -107,6 +123,7 @@ impl Cmd {
         match self {
             Self::Speak => setup.speak,
             Self::Transcript => setup.transcribe,
+            Self::Listen => setup.keywords(),
             _ => true,
         }
     }
@@ -152,7 +169,7 @@ const fn both(cmd: Cmd, name: &'static str, spoken: &'static str, help: &'static
     }
 }
 
-pub const COMMANDS: [Command; 14] = [
+pub const COMMANDS: [Command; 15] = [
     Command {
         cmd: Cmd::Agents,
         name: "agents",
@@ -237,8 +254,48 @@ pub const COMMANDS: [Command; 14] = [
             "!transcript [on|off] - show the text of each voice message, or only of keys and commands",
         ),
     },
+    both(
+        Cmd::Listen,
+        "listen",
+        "(?:open|keyword)",
+        "!listen [open|keyword] - in a call, hear all you say, or only after the keyword of the agent",
+    ),
     both(Cmd::Help, "help", "", "!help - this text"),
 ];
+
+/// The words that, alone in an utterance, set the mode of a call: to
+/// keyword mode, and to open, after punctuation and capitals go.
+static KEYWORD_MODE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(?:please )?(?:listen keyword|keyword (?:mode|on|only)|(?:(?:change|set|switch)(?: it| the (?:options?|mode|settings?))? )?(?:so )?(?:that )?(?:you )?(?:need|require|use) a keyword)(?: please)?$",
+    )
+    .expect("a valid pattern")
+});
+static OPEN_MODE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(?:please )?(?:listen open|open (?:mic|microphone)|keyword off|no keyword|you (?:do not|dont) need a keyword(?: anymore)?|listen to everything)(?: please)?$",
+    )
+    .expect("a valid pattern")
+});
+/// The words that, alone in an utterance, close the window of keyword mode
+static END: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:(?:thanks|thank you) )?(?:thats all|that is all|go to sleep|stop listening)$")
+        .expect("a valid pattern")
+});
+
+/// `heard` in lower case, without punctuation, one space between words.
+fn cleaned(heard: &str) -> String {
+    static NOISE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[^\w\s:-]").expect("a valid pattern"));
+    let lower = NOISE.replace_all(heard, "").to_lowercase();
+    lower.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// True when all of `heard` asks to close the window of keyword mode.
+#[must_use]
+pub fn end_phrase(heard: &str) -> bool {
+    END.is_match(&cleaned(heard))
+}
 
 /// Other names of commands, and the command each stands for.
 const ALIASES: [(&str, &str); 4] = [
@@ -289,7 +346,8 @@ pub fn suggest(word: &str, place: Place, setup: Setup) -> Option<&'static str> {
 }
 
 /// The Levenshtein distance between two words.
-fn edits(a: &str, b: &str) -> usize {
+#[must_use]
+pub fn edits(a: &str, b: &str) -> usize {
     let b: Vec<char> = b.chars().collect();
     let mut row: Vec<usize> = (0..=b.len()).collect();
     for (i, x) in a.chars().enumerate() {
@@ -410,9 +468,13 @@ pub fn named(key: &str) -> bool {
 /// stays as heard.
 #[must_use]
 pub fn spoken(heard: &str) -> String {
-    static NOISE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"[^\w\s:-]").expect("a valid pattern"));
-    let cleaned = NOISE.replace_all(heard, "").to_lowercase();
+    let cleaned = cleaned(heard);
+    if KEYWORD_MODE.is_match(&cleaned) {
+        return "!listen keyword".into();
+    }
+    if OPEN_MODE.is_match(&cleaned) {
+        return "!listen open".into();
+    }
     let words: Vec<&str> = cleaned.split_whitespace().collect();
     if let [word] | ["number" | "option", word] = words[..] {
         if let Some(key) = spoken_key(word) {
@@ -461,9 +523,15 @@ mod tests {
         let all = Setup {
             transcribe: true,
             speak: true,
-            calls: true,
+            calls: Calls::Keyword,
+        };
+        let calls = Setup {
+            calls: Calls::On,
+            ..none
         };
         for place in [Place::Main, Place::Own] {
+            assert!(!helps(place, calls).contains("!listen"));
+            assert!(helps(place, all).contains("\n!listen [open|keyword] - "));
             assert!(!helps(place, none).contains("!speak"));
             assert!(!helps(place, none).contains("!transcript"));
             assert!(helps(place, all).contains("\n!speak [on|off|voice] - "));
@@ -491,6 +559,62 @@ mod tests {
         assert_eq!(spoken("Back."), "!back");
         assert_eq!(spoken("Away off."), "!away off");
         assert_eq!(spoken("Away, please."), "Away, please.");
+    }
+
+    #[test]
+    fn spoken_mode_change_is_only_a_whole_utterance() {
+        for form in [
+            "Listen keyword.",
+            "Keyword mode.",
+            "Keyword mode, please.",
+            "Keyword on.",
+            "Keyword only!",
+            "Please change the settings so that you need a keyword.",
+            "Switch the mode so you require a keyword.",
+            "Set it so that you use a keyword",
+            "You need a keyword.",
+            "Need a keyword.",
+        ] {
+            assert_eq!(spoken(form), "!listen keyword", "{form}");
+        }
+        for form in [
+            "Listen open.",
+            "Open mic.",
+            "Open microphone.",
+            "Open microphone, please.",
+            "Keyword off.",
+            "No keyword.",
+            "You do not need a keyword.",
+            "You don't need a keyword anymore.",
+            "Listen to everything.",
+        ] {
+            assert_eq!(spoken(form), "!listen open", "{form}");
+        }
+        for near in [
+            "Explain how the keyword works.",
+            "Keyword mode is broken in the parser.",
+            "Open the microphone settings file.",
+            "Does it need a keyword file?",
+            "Listen to the logs and fix it.",
+        ] {
+            assert_eq!(spoken(near), near);
+        }
+    }
+
+    #[test]
+    fn end_phrase_is_only_a_whole_utterance() {
+        for phrase in [
+            "That's all.",
+            "Thanks, that's all.",
+            "Thank you, that is all!",
+            "Go to sleep.",
+            "Stop listening.",
+        ] {
+            assert!(end_phrase(phrase), "{phrase}");
+        }
+        for near in ["That's all for the tests, run them.", "Stop the server."] {
+            assert!(!end_phrase(near), "{near}");
+        }
     }
 
     #[test]

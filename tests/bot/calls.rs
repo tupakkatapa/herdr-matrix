@@ -16,7 +16,8 @@ use herdr_matrix::bot::{
     CALL_STEP, DEVICE, LEAVE_DELAY, MIN_TICK, RESTART_EVERY, Record, state_key,
 };
 use herdr_matrix::helper::{
-    Calls, Command, Event, Helper, Join, Keepalive, SILENCE, UNFINISHED_SILENCE,
+    Calls, Command, Event, FOLLOW_UP, Helper, Join, KEYWORD_THRESHOLD, Keepalive, SILENCE,
+    UNFINISHED_SILENCE,
 };
 use herdr_matrix::inbox::{Prompt, queue};
 use herdr_matrix::matrix::{Api as _, As, CALL_EXPIRES, CALL_MEMBER, quote};
@@ -217,6 +218,9 @@ fn calls_on(t: &mut T, service: &str) -> Rc<RefCell<Rtc>> {
         silence: SILENCE,
         unfinished_silence: UNFINISHED_SILENCE,
         echo_coupling: -25.0,
+        keyword_model: None,
+        keyword_threshold: KEYWORD_THRESHOLD,
+        follow_up: FOLLOW_UP,
     });
     rtc
 }
@@ -386,7 +390,8 @@ fn owner_call_in_the_main_chat_is_joined() {
         rtc.borrow().started,
         [
             json!({"url": "wss://sfu.example.org", "token": "J", "owner": format!("{OWNER}:"),
-            "dir": dir, "echo_coupling": -25.0})
+            "dir": dir, "echo_coupling": -25.0, "listen": "open", "keyword": null,
+            "keyword_model": null, "keyword_threshold": 0.25, "follow_ms": 8000})
         ]
     );
     assert!(dir.is_dir() && dir.starts_with(t.files().join("calls")));
@@ -5870,4 +5875,5 @@ fn outside_answer_dropped_at_a_barge_in_goes_to_the_chat() {
     assert_eq!(t.new_msgs(), ["Outside the call: Two new mails."]);
 }
 
+mod keyword;
 mod music;

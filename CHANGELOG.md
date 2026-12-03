@@ -6,6 +6,7 @@ All notable changes to this project are in this file. The format follows [Keep a
 
 ### Added
 
+- Keyword mode: `!listen keyword` makes a call hear you only after the keyword of its agent, such as "Hey Nora", set by `agents.<id>.call.keyword`. Before the keyword, the call helper keeps 2 s of audio in memory and writes and sends nothing. A wake and a sleep tone mark the window, which closes after `call.followUp` (8 s) of quiet, or on "that's all". After an answer, the window opens again with a soft note; the windows after one keyword last 2 minutes together. A spoken "open microphone" needs the keyword in the same utterance. `!listen open`, the default, hears all, as before. The spotter is sherpa-onnx with an Apache-2.0 English model, fetched at build time only while an agent has a keyword. See [Keyword mode](docs/REFERENCE.md#keyword-mode).
 - `herdr-matrix play <file> [caption]...` plays an audio file in your call, under the voice of the bot. Say "pause the music", "resume the music" and "stop the music" to control it; "stop" alone stops the agent and the music. A confined agent needs `allow.sendFiles`. With the module, the ffmpeg that converts the file runs in a sandbox without network. See [Music](docs/REFERENCE.md#music).
 
 ### Changed

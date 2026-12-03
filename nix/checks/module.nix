@@ -537,6 +537,50 @@ in
       needs-safe-service = fails "programs.herdr.matrix.call.livekitServiceUrl = ${builtins.toJSON plain}: the bot sends an OpenID token to it, so the URL must be https://, or http:// to localhost, 127.0.0.1 or [::1]. Use the https:// URL of the service."
         (withCall { call = call // { livekitServiceUrl = plain; }; });
     };
+  # Keyword mode: without a keyword, nothing changes; with one, the unit
+  # names the model, the threshold and the follow-up, and the agents file
+  # the keyword with its tokens, made at build time. A keyword is two to
+  # four words of letters
+  module-keyword =
+    let
+      model = { url = "https://e.org/ggml.bin"; hash = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="; };
+      call = { enable = true; package = pkgs.writeShellScriptBin "herdr-matrix-call" ""; livekitServiceUrl = "https://rtc.example.org/livekit/jwt"; };
+      with' = settings: keyword: eval {
+        programs.herdr = {
+          enable = true;
+          matrix = matrix // { transcribe = { enable = true; inherit model; vad = model; }; agents.nora = { cwd = "/w/n"; call = { inherit keyword; }; }; } // settings;
+        };
+      };
+      none = with' { inherit call; } null;
+      nora = with' { inherit call; } "Hey Nora";
+      callless = with' { } "Hey Nora";
+      env = config: (service config).Service.Environment;
+      keyed = config: lib.any (lib.hasPrefix "\"HERDR_MATRIX_CALL_KEYWORD") (env config);
+      file = config: lib.removeSuffix "\"" (lib.removePrefix "\"HERDR_MATRIX_AGENTS=" (agentsFile config));
+      bad = keyword: fails "programs.herdr.matrix.agents.nora.call.keyword = ${builtins.toJSON keyword}: the keyword is two to four words of English letters, such as \"Hey Nora\". One name alone is too short for the spotter to tell from speech."
+        (with' { inherit call; } keyword);
+    in
+    assert holds
+      {
+        none-unit = !keyed none;
+        callless-unit = !keyed callless;
+        model = lib.elem "\"HERDR_MATRIX_CALL_KEYWORD_MODEL=${self'.packages.keyword-model}\"" (env nora);
+        threshold = lib.elem "\"HERDR_MATRIX_CALL_KEYWORD_THRESHOLD=0.250000\"" (env nora);
+        follow-up = lib.elem "\"HERDR_MATRIX_CALL_FOLLOW_UP=8\"" (env nora);
+        follow-up-set = lib.elem "\"HERDR_MATRIX_CALL_FOLLOW_UP=12\"" (env (with' { call = call // { followUp = 12; }; } "Hey Nora"));
+        follow-up-max = !(builtins.tryEval (with' { call = call // { followUp = 61; }; } "Hey Nora").programs.herdr.matrix.call.followUp).success;
+        nora-ok = ok nora;
+        one-word = bad "Nora";
+        five-words = bad "hey there my dear Nora";
+        punctuation = bad "Hey, Nora";
+      };
+    pkgs.runCommand "herdr-matrix-module-keyword" { nativeBuildInputs = [ pkgs.jq ]; } ''
+      jq -e '.[0] | has("keyword") | not' ${file none}
+      jq -e '.[0] | has("keyword") | not' ${file callless}
+      jq -e '.[0].keyword.text == "Hey Nora"' ${file nora}
+      test "$(cat "$(jq -r '.[0].keyword.tokens' ${file nora})")" = "▁HE Y ▁NO RA"
+      touch $out
+    '';
   # The helper runs in bubblewrap, which binds the store, what TLS and name
   # lookups read and the directory of the calls, and nothing else. The bot
   # puts the calls under the cache home that the wrapper binds

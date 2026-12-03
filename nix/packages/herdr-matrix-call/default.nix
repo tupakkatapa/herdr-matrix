@@ -3,10 +3,14 @@
 , glib
 , livekit-libwebrtc
 , pkg-config
+, sherpa-onnx
 }:
 let
   manifest = (lib.importTOML ../../../call/Cargo.toml).package;
 in
+# call/src/spot.rs writes the structs of the C API by hand, as 1.12 has them
+assert lib.assertMsg (lib.versions.majorMinor sherpa-onnx.version == "1.12")
+  "sherpa-onnx ${sherpa-onnx.version}: call/src/spot.rs writes the structs of the C API of sherpa-onnx 1.12 by hand. Compare them with include/sherpa-onnx/c-api/c-api.h of ${sherpa-onnx.version}, then change the version in nix/packages/herdr-matrix-call/default.nix.";
 rustPlatform.buildRustPackage {
   pname = manifest.name;
   inherit (manifest) version;
@@ -25,6 +29,9 @@ rustPlatform.buildRustPackage {
 
   cargoLock.lockFile = ../../../call/Cargo.lock;
 
+  # `checks.call-test` runs the tests, with the keyword model they hear
+  doCheck = false;
+
   # webrtc-sys links a static libwebrtc and reads glib from the sysroot of
   # its prebuilt download; nixpkgs ships a shared libwebrtc and no sysroot
   postPatch = ''
@@ -35,7 +42,8 @@ rustPlatform.buildRustPackage {
   '';
 
   nativeBuildInputs = [ pkg-config ];
-  buildInputs = [ glib ];
+  # sherpa-onnx: the C API of the keyword spotter
+  buildInputs = [ glib sherpa-onnx ];
 
   env.LK_CUSTOM_WEBRTC = livekit-libwebrtc;
 

@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::Result;
+use crate::state::Listen;
 
 /// How long the helper may take to quit before it is killed
 const GRACE: Duration = Duration::from_secs(2);
@@ -22,6 +23,10 @@ const KEPT: [&str; 3] = ["PATH", "HOME", "LANG"];
 /// The first line to the helper: the media server, its token, the start
 /// of the owner's identity, `<user id>:`, the directory of the call's
 /// audio, and how far below what it plays its echo can be heard, in dB.
+/// In keyword mode, it hears only after the keyword: its tokens, none when
+/// the agent has none, and the helper then hears nothing; the directory of
+/// the model, the score at which the spotter hears it, from 0 to 1, and
+/// the quiet in ms after which the window closes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Join {
     pub url: String,
@@ -29,6 +34,11 @@ pub struct Join {
     pub owner: String,
     pub dir: PathBuf,
     pub echo_coupling: f64,
+    pub listen: Listen,
+    pub keyword: Option<String>,
+    pub keyword_model: Option<PathBuf>,
+    pub keyword_threshold: f64,
+    pub follow_ms: u64,
 }
 
 /// A tone the helper plays.
@@ -66,6 +76,12 @@ pub enum Command {
     Music(Music),
     /// Stop what it plays, and drop what waits
     Hush,
+    /// Hear all, or only after this keyword, tokens of the model
+    Listen(Listen, Option<String>),
+    /// Close the window
+    Sleep,
+    /// Open the window for the follow-up, without the wake
+    Follow,
     /// Leave the room and exit
     Quit,
 }
@@ -75,6 +91,12 @@ impl Command {
     #[must_use]
     pub fn line(&self) -> Value {
         match self {
+            Self::Listen(Listen::Open, _) => json!({"listen": "open"}),
+            Self::Listen(Listen::Keyword, keyword) => {
+                json!({"listen": "keyword", "keyword": keyword})
+            }
+            Self::Sleep => json!({"sleep": true}),
+            Self::Follow => json!({"follow": true}),
             Self::Say(path) => json!({"say": path}),
             Self::Cue(Tone::Working) => json!({"cue": "working"}),
             Self::Cue(Tone::Failed) => json!({"cue": "failed"}),
@@ -179,6 +201,16 @@ pub enum Event {
     Listening,
     /// The owner cannot hear the call: each connection of his is lost
     NotListening,
+    /// In keyword mode, he said the keyword, and the window opened
+    Woke {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<f64>,
+    },
+    /// The window closed: after the follow-up of quiet, at its limit, or as
+    /// the bot said
+    Slept {
+        why: String,
+    },
     /// The media server rates the connection of this participant of the
     /// owner anew
     Quality {
@@ -225,6 +257,14 @@ pub const SILENCE_MAX: Duration = Duration::from_secs(10);
 pub const ECHO_COUPLING: f64 = -15.0;
 pub const ECHO_COUPLING_MIN: f64 = -40.0;
 pub const ECHO_COUPLING_MAX: f64 = 0.0;
+/// The quiet after which the window of keyword mode closes, by default,
+/// and the bounds of that
+pub const FOLLOW_UP: Duration = Duration::from_secs(8);
+pub const FOLLOW_UP_MIN: Duration = Duration::from_secs(2);
+pub const FOLLOW_UP_MAX: Duration = Duration::from_mins(1);
+/// The score at which the helper hears the keyword, from 0 to 1, by
+/// default
+pub const KEYWORD_THRESHOLD: f64 = 0.25;
 
 /// What the bot needs to join a call.
 pub struct Calls {
@@ -240,6 +280,12 @@ pub struct Calls {
     pub unfinished_silence: Duration,
     /// How far below what the helper plays its echo can be heard, in dB
     pub echo_coupling: f64,
+    /// The directory of the keyword model; none leaves keyword mode deaf
+    pub keyword_model: Option<PathBuf>,
+    /// The score at which the helper hears the keyword, from 0 to 1
+    pub keyword_threshold: f64,
+    /// The quiet after which the window of keyword mode closes
+    pub follow_up: Duration,
 }
 
 /// Puts off a delayed leave on a timer of its own, so slow work of the bot
@@ -423,11 +469,20 @@ mod tests {
             helper.send(&Command::Music(music)).expect("sent");
         }
         helper.send(&Command::Hush).expect("sent");
+        let keyword = Some("▁HE Y ▁NO RA".to_owned());
+        for command in [
+            Command::Listen(Listen::Keyword, keyword),
+            Command::Listen(Listen::Open, None),
+            Command::Sleep,
+            Command::Follow,
+        ] {
+            helper.send(&command).expect("sent");
+        }
         helper.stop();
         assert!(!helper.running());
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut got = Vec::new();
-        while got.len() < 11 && Instant::now() < deadline {
+        while got.len() < 15 && Instant::now() < deadline {
             got.extend(helper.lines());
             thread::sleep(Duration::from_millis(10));
         }
@@ -442,6 +497,10 @@ mod tests {
             "music_resume",
             "music_stop",
             "hush",
+            "listen",
+            "listen_open",
+            "sleep",
+            "follow",
             "quit",
         ];
         assert_eq!(got, lines.map(fixture));
@@ -550,6 +609,20 @@ mod tests {
             ("left", Event::Left),
         ];
         for (name, event) in events {
+            let read: Event = serde_json::from_str(&fixture(name)).expect(name);
+            assert_eq!(read, event, "{name}");
+        }
+    }
+
+    #[test]
+    fn keyword_lines_of_the_helper_are_read() {
+        let woke = Event::Woke {
+            at: Some(1_700_000_000_000.0),
+        };
+        let slept = Event::Slept {
+            why: "quiet".into(),
+        };
+        for (name, event) in [("woke", woke), ("slept", slept)] {
             let read: Event = serde_json::from_str(&fixture(name)).expect(name);
             assert_eq!(read, event, "{name}");
         }

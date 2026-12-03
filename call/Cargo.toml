@@ -19,6 +19,7 @@ tokio = { version = "1", features = [
   "io-util",
   "macros",
   "rt-multi-thread",
+  "time",
 ] }
 # The last webrtc-sys on the m137 branch, the libwebrtc release of nixpkgs' livekit-libwebrtc
 webrtc-sys = "=0.3.25"

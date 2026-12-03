@@ -1,1 +1,1 @@
-{"url":"wss://sfu.example.org","token":"J","owner":"@alice:example.org:","dir":"/d","echo_coupling":-15.0}
+{"url":"wss://sfu.example.org","token":"J","owner":"@alice:example.org:","dir":"/d","echo_coupling":-15.0,"listen":"keyword","keyword":"▁HE Y ▁NO RA","keyword_model":"/m","keyword_threshold":0.25,"follow_ms":8000}

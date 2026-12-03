@@ -91,6 +91,7 @@
           packages = {
             herdr-matrix = pkgs.callPackage ./nix/packages/herdr-matrix { };
             herdr-matrix-call = pkgs.callPackage ./nix/packages/herdr-matrix-call { };
+            keyword-model = pkgs.callPackage ./nix/packages/keyword-model { };
             audio-cpp = pkgs.callPackage ./nix/packages/audio-cpp { };
             default = self'.packages.herdr-matrix;
           };

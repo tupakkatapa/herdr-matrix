@@ -56,6 +56,25 @@ impl<'de> Deserialize<'de> for Speaking {
     }
 }
 
+/// What a call hears of the owner: all he says, or only what follows the
+/// keyword of its agent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Listen {
+    #[default]
+    Open,
+    Keyword,
+}
+
+impl<'de> Deserialize<'de> for Listen {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(match Value::deserialize(deserializer)?.as_str() {
+            Some("keyword") => Self::Keyword,
+            _ => Self::Open,
+        })
+    }
+}
+
 /// The call that says the last message of a turn, besides the chat. The
 /// file holds `true` and `"aloud"`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -104,6 +123,9 @@ pub struct State {
     /// Each voice message shows its text
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub transcript: bool,
+    /// What a call hears of the owner
+    #[serde(skip_serializing_if = "is_default")]
+    pub listen: Listen,
     pub control: Option<String>,
     pub owner: Option<String>,
     pub attached: Option<String>,
@@ -421,7 +443,14 @@ impl Store {
                     Err("not an object".into())
                 }
             })
-            .and_then(|v| serde_json::from_value::<State>(v).map_err(|err| err.to_string()));
+            .and_then(|v| {
+                if let Some(listen) = v.get("listen").filter(|l| *l != "open" && *l != "keyword") {
+                    log(&format!(
+                        "state: listen {listen} is not open or keyword; it is open"
+                    ));
+                }
+                serde_json::from_value::<State>(v).map_err(|err| err.to_string())
+            });
         match parsed {
             Ok(state) => Ok(state),
             Err(err) => {
@@ -611,6 +640,28 @@ mod tests {
     }
 
     #[test]
+    fn keyword_mode_is_kept_and_open_is_left_out() {
+        let state: State =
+            serde_json::from_value(serde_json::json!({"since": "s"})).expect("a state");
+        assert_eq!(state.listen, Listen::Open);
+        let json = serde_json::to_value(&state).expect("JSON");
+        assert_eq!(json.get("listen"), None);
+        for (file, listen) in [("keyword", Listen::Keyword), ("other", Listen::Open)] {
+            let state: State =
+                serde_json::from_value(serde_json::json!({"listen": file})).expect("a state");
+            assert_eq!(state.listen, listen, "{file}");
+        }
+        let keyword = State {
+            listen: Listen::Keyword,
+            ..State::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&keyword).expect("JSON")["listen"],
+            "keyword"
+        );
+    }
+
+    #[test]
     fn delivered_is_left_out_while_empty() {
         let state: State =
             serde_json::from_value(serde_json::json!({"since": "s"})).expect("a state");
@@ -675,6 +726,22 @@ mod tests {
         assert_eq!(again["override"], saved["override"]);
         let state = store.load(&|line| panic!("{line}")).expect("a state");
         assert_eq!(state.earlier.iter().collect::<Vec<_>>(), ["$a", "$b"]);
+    }
+
+    #[test]
+    fn unknown_listen_mode_is_open_and_logged() {
+        let dir = crate::testutil::TempDir::new();
+        let path = dir.path().join("state.json");
+        fs::write(&path, r#"{"listen": "deaf"}"#).expect("write");
+        let logged = std::cell::RefCell::new(Vec::new());
+        let state = Store::new(path)
+            .load(&|line| logged.borrow_mut().push(line.to_owned()))
+            .expect("a state");
+        assert_eq!(state.listen, Listen::Open);
+        assert_eq!(
+            logged.into_inner(),
+            ["state: listen \"deaf\" is not open or keyword; it is open"]
+        );
     }
 
     #[test]

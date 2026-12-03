@@ -24,7 +24,6 @@ use crate::{Error, Result};
 pub(super) use deliver::NO_AGENT_LINE;
 use held::files_prompt;
 use helpers::fold_edits;
-pub(super) use voice::typed;
 
 /// What a message from the chat became for its agent, or what a note of
 /// the owner tells it.

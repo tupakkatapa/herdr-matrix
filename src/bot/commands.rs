@@ -12,13 +12,13 @@ use super::{
     not_running, same_dir,
 };
 use crate::Result;
-use crate::commands::{Cmd, Place, Setup, command, help, helps, instead, own_help, suggest};
+use crate::commands::{Calls, Cmd, Place, Setup, command, help, helps, instead, own_help, suggest};
 use crate::files;
 use crate::herdr::{self, Agent, Status};
 use crate::kind::Turn;
 use crate::matrix::Inbound;
 use crate::render::render;
-use crate::state::{Away, Chat, Origin, Speaking};
+use crate::state::{Away, Chat, Listen, Origin, Speaking};
 
 /// Folders `!new` lists at most
 const FOLDERS_SHOWN: usize = 20;
@@ -118,6 +118,7 @@ impl Bot {
             Cmd::Here => self.set_away(Away::Off, to)?,
             Cmd::Speak => return self.set_speaking(rest, to).map(|()| None),
             Cmd::Transcript => return self.set_transcript(rest, to).map(|()| None),
+            Cmd::Listen => return self.set_listen(rest, chat, to),
             Cmd::Help => {
                 self.help(place, mine, to)?;
                 "The commands are in the chat.".into()
@@ -151,7 +152,11 @@ impl Bot {
         Setup {
             transcribe: self.deps.transcribe.is_some(),
             speak: self.deps.speak.is_some(),
-            calls: self.deps.calls.is_some(),
+            calls: match &self.deps.calls {
+                None => Calls::Off,
+                Some(calls) if calls.keyword_model.is_some() => Calls::Keyword,
+                Some(_) => Calls::On,
+            },
         }
     }
 
@@ -170,6 +175,13 @@ impl Bot {
         }
         if self.deps.transcribe.is_some() {
             modes.push(format!("transcript {}", on(self.state.transcript)));
+        }
+        if self.setup().keywords() {
+            let listen = match self.call_mode() {
+                Listen::Open => "open",
+                Listen::Keyword => "keyword",
+            };
+            modes.push(format!("listen {listen}"));
         }
         modes.join(" · ")
     }

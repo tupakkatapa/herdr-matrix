@@ -124,6 +124,16 @@ pub struct AgentSettings {
     pub chat: bool,
     /// Started once when the bot comes up and it does not run
     pub autostart: bool,
+    /// What the owner says first in a call in keyword mode
+    pub keyword: Option<Keyword>,
+}
+
+/// The keyword of an agent: as the owner says it, and the file of its
+/// tokens, as the keyword model spells them.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Keyword {
+    pub text: String,
+    pub tokens: PathBuf,
 }
 
 /// The places of a confined agent, which `herdr-matrix-agent-<id>` binds
@@ -772,6 +782,7 @@ impl Bot {
         self.attached_name = Some((a.pane_id.clone(), a.name.clone()));
         self.save()?;
         self.music_follows_the_call();
+        self.keyword_follows_the_attach();
         self.nick();
         Ok(())
     }

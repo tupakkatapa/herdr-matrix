@@ -83,6 +83,7 @@ The table of [Using the chat](../README.md#using-the-chat) lists the commands.
 - `!exit` asks first. `!exit now` then works for that agent for 2 minutes. For another agent, or later, `!exit` asks again.
 - `!speak` works, and `!help` lists it, once [`speak.enable`](#spoken-answers) is set. `!speak` alone says which answers are spoken.
 - `!transcript` works, and `!help` lists it, once [`transcribe.enable`](#voice-model) is set. `!transcript` alone says whether the text shows.
+- `!listen` works, and `!help` and the modes line show it, once an agent has [`call.keyword`](#keyword-mode) and `call.enable` is set. `!listen` alone says the mode.
 - [Starting agents](#starting-agents) gives the rules of `!new`, and [Away](#away) those of `!away` and `!here`. [Own chats](#own-chats) says which commands work in an own chat.
 - Small slips are understood: `!stop.`, `! stop` and `!Stop` all work. For an unknown command, the bot names the nearest one that works in that chat and is set up.
 - Other names of the commands work too. See [Also understood](#also-understood).
@@ -382,6 +383,8 @@ programs.herdr.matrix.call = {
   silence = 1.5; # the pause in seconds that does not end a turn; default: 1.5
   unfinishedSilence = 3; # the same when it ends with no full stop; default: 3
   echoCoupling = -15; # how far below what the bot plays its echo comes back, in dB; default: -15
+  followUp = 8; # in keyword mode, the quiet in seconds that closes the window; default: 8
+  keywordThreshold = 0.25; # the score from 0 to 1 at which the call hears the keyword; default: 0.25
 };
 ```
 
@@ -398,6 +401,7 @@ programs.herdr.matrix.call = {
 - When the bot cannot join for another reason, it says once in that chat `Could not join the call: <why>`, for example `its service <url> is not call.livekitServiceUrl`. A helper that cannot start at all, as when its program is missing, gives this message too. The bot tries again when you start a new call.
 - When the helper joined the room, the bot says what works as a quiet notice: `Joined the call: I hear you and say each answer.` Without `speak.enable`, it says `Joined the call: I hear you; answers come as text only.` Without transcription, it says `Joined the call, but I cannot hear you: set transcribe.enable.` Only a bot without the module can say this: evaluation refuses `call.enable` without `transcribe.enable`. When the bot hears you and the voice server is ready, the notice ends with `If you hear nothing, check the audio output of the call.`
 - Then the bot greets you in the call with the name of the agent: "Hello. You talk to <agent>.", or "No agent is attached; say attach and its name."
+- In [keyword mode](#keyword-mode), the notice ends with `Keyword mode: I hear you only after "<keyword>".`, and the greeting with "Say <keyword> first." When the agent has no keyword, the notice ends with `Keyword mode, but <agent> has no keyword: I hear nothing. Type !listen open.`
 - When the model of `transcribe.model` is not there yet, or the voice server does not run, the notice says so and notifies: `Joined the call, but I cannot hear you yet: the model is still downloading.`, or `Joined the call: I hear you, but the voice is not ready yet; answers come as text until it is.` When both hold, the first notice ends with `The voice is not ready yet either.`
 - The bot leaves the call in these cases:
   - You hang up, or your membership expires.
@@ -568,6 +572,34 @@ herdr-matrix play <file> [caption]...
 - The journal says `<room or pane> call music <ms>` when the music starts, and `<room or pane> call music paused`, `resumed`, `stopped`, `ended` or `failed`. It never shows the name.
 - The record gets no line for the music, or for a word to it.
 
+### Keyword mode
+
+In keyword mode, a call hears you only after the keyword of its agent, such as "Hey Nora". Use it for a call that stays up all day, with one earbud in, among other people.
+
+```nix
+programs.herdr.matrix.agents.nora.call.keyword = "Hey Nora"; # default: null
+```
+
+- `call.keyword` is two to four words of English letters. Evaluation fails with one word, with more than four, or with other characters. "Hey" and a name works well. A name with a common spelling is heard best.
+- `!listen keyword` sets keyword mode, `!listen open` sets the open microphone, the default. The mode is for all calls, and stays after a restart of the bot. `!listen` alone says the mode. The modes line of `!agents` and `!help` shows `listen open` or `listen keyword`.
+- `!listen keyword` works once `call.enable` is set and an agent has `call.keyword`. `!listen open` works whenever `call.enable` is set. Without a keyword in the configuration, a call hears all you say, also when the state of the bot still says keyword mode.
+- A call in an own chat hears the keyword of that agent. A call in the main chat hears the keyword of the attached agent, and `!attach` gives the call the keyword of the new agent.
+- `!listen keyword` is refused while the agent of a call has no keyword: `Not changed: <agent> has no keyword. Set its call.keyword.` After `!attach` to such an agent, the call hears nothing. The chat says `Keyword mode, but <agent> has no keyword: I hear nothing. Type !listen open.`, and the call says "Keyword mode, but <agent> has no keyword. I hear nothing now."
+- Until you say the keyword, the call is asleep. The helper hears only the keyword. It keeps the last 2 s of your audio in memory, for the keyword. It writes no file, and the bot gets no line of it.
+- When you say the keyword, the helper plays the wake, two rising notes, at once, before what waits to play. The window opens. What you say from the start of the keyword on goes to the agent, as in an open call. "Hey Nora, run the tests" in one breath works. The bot takes the keyword off the start of what whisper heard, so the agent and the record do not get it. In the first utterance after the wake, the name alone is enough: "Hi Nora, stop" gives "stop".
+- The window closes after `call.followUp` seconds (8 s by default) in which you do not speak and the call plays no sentence or cue. The music does not keep it open. It also closes when you say "that's all", "thanks, that's all", "go to sleep" or "stop listening" alone. The helper then plays the sleep, one soft low note.
+- After the call said the answer to what you said in the window, the window opens again for `call.followUp`, with one soft note, so you can reply without the keyword. An answer to a typed prompt, to a timer or to a prompt from outside the call opens no window, and neither does an answer that the call did not say whole.
+- The windows after one keyword share 2 minutes. The time asleep while the agent works does not count. When the 2 minutes are over, the window closes, and only the keyword opens it again.
+- Speech over the bot while the call is asleep does not stop it. Say the keyword first. The keyword over what the call plays wakes it only when it is 10 dB louder than the echo of the call, the gate of `call.echoCoupling`, so the bot's own voice and the music do not wake it.
+- You change the mode by voice too, with the whole utterance only:
+  - To keyword mode: "listen keyword", "keyword mode", "keyword on", "keyword only", "you need a keyword", "change the settings so that you need a keyword".
+  - To the open microphone: "listen open", "open mic", "open microphone", "keyword off", "no keyword", "you don't need a keyword", "listen to everything". In keyword mode, the same utterance must start with the keyword: "Hey Nora, open microphone". Without it, also in a window after an answer, the bot refuses: `Not changed: say <keyword> first to open the microphone.`
+  - The call answers "Keyword mode. Say <keyword> first." or "Open microphone. I hear all you say." A sentence about the keyword, such as "explain how the keyword works", goes to the agent.
+  - While the call plays a sentence of the bot or music, the bot refuses a spoken change: `Mode not changed: say it again when the call is quiet.` The voice of the agent could say the words. The agent has no command for the mode.
+- `call.keywordThreshold` (0.25 by default) is the score at which the call hears the keyword. Raise it when the journal shows `call woke` with nothing heard after it. Lower it when the call misses the keyword.
+- The spotter is the open-vocabulary English keyword spotter of sherpa-onnx, `sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01` (Apache-2.0). The build fetches it and makes the tokens of each keyword. It uses about 2 % of one CPU core while the call is asleep.
+- The journal says `<room or pane> call woke`, `<room or pane> call slept <quiet, limit or bot>`, and `<room or pane> call heard the end` for an end phrase. It never shows the text. A mode in the state of the bot that is not `open` or `keyword` is open, and the journal says `state: listen <value> is not open or keyword; it is open`.
+
 ### Files and journal
 
 - The helper writes each utterance to a directory of the call, `calls/<id>` in the files directory, one for each join (see [Troubleshooting](#troubleshooting)). The bot writes there what it says, and the music.
@@ -622,12 +654,15 @@ The bot and the helper exchange JSON lines: the bot writes to the helper's stdin
 
 | Line | Direction | Fields | What follows |
 |---|---|---|---|
-| Join | Bot to helper, the first line | `url`: the media server. `token`: the token of the media server. `owner`: the start of the owner's identity, `<user id>:`. `dir`: the directory of the call's audio. `echo_coupling`: `call.echoCoupling`, from −40 to 0; −15 without it | The helper joins the room and hears only the owner |
+| Join | Bot to helper, the first line | `url`: the media server. `token`: the token of the media server. `owner`: the start of the owner's identity, `<user id>:`. `dir`: the directory of the call's audio. `echo_coupling`: `call.echoCoupling`, from −40 to 0; −15 without it. `listen`: `"open"` or `"keyword"`; open without it. `keyword`: the tokens of the keyword of the call's agent, or `null`. `keyword_model`: the directory of the keyword model, or `null`. `keyword_threshold`: `call.keywordThreshold`, from 0 to 1; 0.25 without it. `follow_ms`: `call.followUp` in ms, from 2000 to 60000; 8000 without it | The helper joins the room and hears only the owner. In keyword mode it starts asleep; without a keyword or a model that loads, it hears nothing |
 | Say | Bot to helper | `say`: the path of a wav in `dir` | The helper plays the files in order |
 | Cue | Bot to helper | `cue`: `"working"`, `"failed"` or `"notice"` | The helper plays the cue, the failure tone, or the tone of a line of the bot |
 | Music | Bot to helper | `music`: the path of a wav in `dir` | The helper plays the wav as the music, under the Say wavs and the cues, in place of the music before. See [Music](#music) |
 | Music control | Bot to helper | `music`: `"pause"`, `"resume"` or `"stop"` | The helper pauses the music and keeps its place, plays it on from there, or drops it |
 | Hush | Bot to helper | `hush`: `true` | The helper stops the Say wav or the cue that plays and drops its queue. It writes no `said` for those wavs. The music plays on |
+| Listen | Bot to helper | `listen`: `"open"` or `"keyword"`, `keyword`: tokens or `null` | The helper hears all, or goes asleep until the keyword. In keyword mode it ends the utterance under way first. In keyword mode again, it takes the new keyword and keeps the window as it is |
+| Sleep | Bot to helper | `sleep`: `true` | The helper closes the window with the sleep, and writes `slept` with `bot`. Asleep, it does nothing |
+| Follow | Bot to helper | `follow`: `true` | The bot said the answer to a prompt of the window. The window opens with one soft note, or stays open, for `follow_ms`. The windows since the keyword share 2 minutes: once they are over, the window stays closed. Without a keyword, nothing |
 | Quit | Bot to helper | `quit`: `true` | The helper stops what it plays, leaves the room and exits. A closed stdin does the same |
 | `joined` | Helper to bot | `event`, `room`, `identity`: the helper's own identity, `end_ms`: the silence that ends an utterance, `max_ms`: the longest utterance | The bot is in the call, logs the line and says so in the chat. A `heard` line without `end` ended `end_ms` before the bot read it |
 | `participants` | Helper to bot | `event`, `count`: the participants beside the helper, the owner too, `strangers`: those of them whose identity does not start with `owner` | At the join, and when a participant comes or goes. With `count` above 1 or any `strangers`, the bot leaves the call, drops the `heard` lines that came with it, sends Hush and makes no more sentences. At 0 for 2 minutes, the bot leaves the call |
@@ -648,9 +683,12 @@ The bot and the helper exchange JSON lines: the bot writes to the helper's stdin
 | `not_listening` | Helper to bot | `event` | The media server rates the connection of each participant of the owner as lost, so he may not hear the helper. The bot logs it, and posts the answers to the chat too. See [Speaking](#speaking) |
 | `listening` | Helper to bot | `event` | After `not_listening`: a participant of the owner has a connection that is not lost, or a new one joined. The bot logs it, and posts the next answers only when the call does not say them whole |
 | `quality` | Helper to bot | `event`, `participant`: the identity of a participant of the owner, `quality`: `excellent`, `good`, `poor` or `lost` | The media server rated the connection of that participant anew. The helper writes the line only when that rating changed, or for the first rating after the participant joined. The bot logs it |
+| `woke` | Helper to bot | `event`, `at`: the time in ms since 1970 | In keyword mode, the owner said the keyword, and the window opened with the wake. The lines of his speech from the keyword on follow. The bot logs `call woke` |
+| `slept` | Helper to bot | `event`, `why`: `quiet` after `follow_ms` of quiet, `limit` once the windows since the keyword lasted 2 minutes, `bot` after a Sleep line | The window closed with the sleep. An utterance under way at the limit comes before it as `heard`. The bot logs `call slept <why>` |
 | `left` | Helper to bot | `event` | The helper left the room. The bot starts a new helper once, else leaves the call. See [Joining](#joining) |
 
-- The helper ignores a line that is not JSON, or that is none of Say, Cue, Music, Hush and Quit, such as `{"cue": "other"}`, `{"music": "music-1.wav"}` or `{"quit": false}`. A Say line whose wav the helper cannot read or play gives an `error` line and a `failed` line. A Music line whose wav it cannot read gives an `error` line and a `music_failed` line.
+- The helper ignores a line that is not JSON, or that is none of Say, Cue, Music, Hush, Listen, Sleep, Follow and Quit, such as `{"cue": "other"}`, `{"music": "music-1.wav"}`, `{"listen": "other"}` or `{"quit": false}`.
+- A join line whose `follow_ms` or `keyword_threshold` is out of its bounds gives an `error` line, and the helper exits with code 1. A keyword with a token that the model does not know gives an `error` line, and the helper hears nothing in keyword mode. A Say line whose wav the helper cannot read or play gives an `error` line and a `failed` line. A Music line whose wav it cannot read gives an `error` line and a `music_failed` line.
 - A join line that the helper cannot read, one with an empty `owner`, or one whose `url` is not `wss://` and not `ws://` to this host, gives an `error` line, and the helper exits with code 1.
 - The bot logs each line of the helper that it does not act on as `<room or pane> call helper: <line>`: `joined`, `participant`, `error`, `reconnecting`, `reconnected`, `quality`, `left`, `participants` of 1 or less, an unknown event, an event without a field it needs, and a line that is not JSON.
 - The bot ignores a `said` line whose path it did not give the helper. It refuses a `heard` path that is not a regular file in `dir`. See [Files and journal](#files-and-journal).
@@ -734,6 +772,8 @@ These options of `programs.herdr.matrix` set voice messages, spoken answers, cal
 | [`call.silence`](#hearing) | `1.5` | The pause in seconds that does not end a turn in a call: 0.7 to 10 |
 | [`call.unfinishedSilence`](#hearing) | `3` | The same when the text ends with no full stop: 0.7 to 10, and not less than `call.silence` |
 | [`call.echoCoupling`](#speaking) | `-15` | How far below what the bot plays its echo comes back in your audio, in dB: −40 to 0 |
+| [`call.followUp`](#keyword-mode) | `8` | In keyword mode, the quiet in seconds that closes the window: 2 to 60 |
+| [`call.keywordThreshold`](#keyword-mode) | `0.25` | The score at which the call hears the keyword: 0 to 1 |
 | [`record.enable`](#record-of-the-turns) | `false` | A local record of each turn: what you say or write, the prompts from the machine, and the answers |
 | [`record.keepDays`](#record-of-the-turns) | `null`: a line stays until you delete it | The days the record keeps a line. Needs `record.enable` |
 
@@ -756,6 +796,7 @@ These options of `programs.herdr.matrix` set voice messages, spoken answers, cal
   - The bot starts the agent once in a run of the bot. It does not start it again after the agent exits, or after a start that fails.
   - When `cwd` is missing, the bot logs it and does not start the agent.
 - Each `prompts.<name>` is a user service and timer `herdr-matrix-prompt-<id>-<name>`. See [Prompts from the machine](#prompts-from-the-machine).
+- `call.keyword` is what you say first in a call with the agent in keyword mode. See [Keyword mode](#keyword-mode).
 - `kind` and `sandbox` are in [Agent kinds](#agent-kinds) and [Confined agents](SECURITY.md#confined-agents).
 
 ```nix
@@ -766,6 +807,7 @@ programs.herdr.matrix.agents.assistant = {
   avatar = ./kate.png; # default: ownChat.avatar
   chat = false; # default: true
   autostart = true; # default: false
+  call.keyword = "Hey Kate"; # default: null
   prompts.wake = {
     text = "Check the mail. When nothing is new, answer NOOP only.";
     onCalendar = "hourly";

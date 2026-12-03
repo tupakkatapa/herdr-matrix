@@ -5,7 +5,7 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::{ECHO_AFTER, Joined, place, typed, words};
+use super::{ECHO_AFTER, Joined, place, words};
 use crate::bot::{Bot, Here, MusicMade, To};
 use crate::helper::{Command, Event, Music, Tone};
 use crate::inbox::Upload;
@@ -350,7 +350,7 @@ impl Bot {
         }
         let pane = joined.pane.clone();
         let at = place(pane.as_deref(), room);
-        if typed(text).0 == "!stop" {
+        if self.typed(text).0 == "!stop" {
             self.music_gone(room);
             self.tell_helper(room, &Command::Music(Music::Stop));
             self.log(&format!("{at} call music stopped"));

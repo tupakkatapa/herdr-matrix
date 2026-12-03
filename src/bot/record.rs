@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::inbound::{failure, typed};
+use super::inbound::failure;
 use super::{Bot, To};
 use crate::gate::civil;
 use crate::state::Chat;
@@ -168,7 +168,7 @@ impl Bot {
     ) -> Option<String> {
         self.deps.record.as_ref()?;
         let turn = files::random_name();
-        let (became, a_key_or_command) = typed(heard);
+        let (became, a_key_or_command) = self.typed(heard);
         let mut line = self.record_line(&turn, medium, pane, "heard", heard);
         if a_key_or_command {
             line["became"] = json!(became);

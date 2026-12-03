@@ -22,7 +22,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use herdr_matrix::bot::{Bot, Deps};
 use herdr_matrix::helper::{
-    Calls, Command, ECHO_COUPLING, Helper, Keepalive, SILENCE, UNFINISHED_SILENCE,
+    Calls, Command, ECHO_COUPLING, FOLLOW_UP, Helper, KEYWORD_THRESHOLD, Keepalive, SILENCE,
+    UNFINISHED_SILENCE,
 };
 use herdr_matrix::herdr::Herdr;
 use herdr_matrix::kind;
@@ -239,6 +240,9 @@ fn calls(s: &S, deps: &mut Deps, wake: &mpsc::Sender<()>) {
         silence: SILENCE,
         unfinished_silence: UNFINISHED_SILENCE,
         echo_coupling: ECHO_COUPLING,
+        keyword_model: None,
+        keyword_threshold: KEYWORD_THRESHOLD,
+        follow_up: FOLLOW_UP,
     });
     deps.voice = Some(Box::new(Worker::spawn(
         wake.clone(),

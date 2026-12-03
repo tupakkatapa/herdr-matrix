@@ -210,6 +210,15 @@ let
           The bot drops a prompt when no agent or more than one works in {option}`programs.herdr.matrix.agents.<name>.cwd`, when the agent works or waits on a choice, or when the bot is down for 10 minutes; `journalctl --user -u herdr-matrix` says why.
         '';
       };
+      call.keyword = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "Hey Nora";
+        description = ''
+          What the owner says first in a call with this agent in keyword mode (`!listen keyword`): two to four words of English letters. "Hey" and a name works well; a name with a common spelling is heard best.
+          The build turns it into the tokens of the keyword model. Unset, keyword mode hears nothing in a call with this agent, and the chat says so.
+        '';
+      };
       sandbox = lib.mkOption {
         type = sandbox config.kind;
         default = { };
@@ -363,11 +372,19 @@ let
         --setenv LANG "''${LANG:-C.UTF-8}" \
         ${run} "$@"
     '');
+  # Two to four words of letters, as the keyword model spells them
+  keywordText = text: builtins.match "[A-Za-z]+( [A-Za-z]+){1,3}" text != null;
+  # The model is in the closure only while an agent has a keyword: the build
+  # makes the tokens of each keyword from it
+  keywordModel = pkgs.callPackage ../../packages/keyword-model { };
+  keywords = cfg.matrix.call.enable && lib.any (a: a.call.keyword != null) (lib.attrValues cfg.matrix.agents);
   agentsFile = pkgs.writeText "herdr-matrix-agents.json" (builtins.toJSON (lib.mapAttrsToList
     (id: a: {
       inherit (a) cwd prefix chat kind;
       name = a.displayName;
       avatar = if a.avatar == null then null else "${a.avatar}";
+    } // lib.optionalAttrs (keywords && a.call.keyword != null && keywordText a.call.keyword) {
+      keyword = { text = a.call.keyword; tokens = "${keywordModel.tokens a.call.keyword}"; };
     } // lib.optionalAttrs a.autostart {
       inherit (a) autostart;
     } // lib.optionalAttrs a.sandbox.enable {
@@ -799,6 +816,21 @@ in
             The journal line `call hushed` shows the `gate` and the `level` of each stop, to tune it.
           '';
         };
+        followUp = lib.mkOption {
+          type = lib.types.numbers.between 2 60;
+          default = 8;
+          description = ''
+            In keyword mode, the quiet in seconds after which the call stops hearing the owner until the keyword: no speech of his and nothing that the call plays.
+            After the call says the answer to what he said in the window, it hears him for this long again without the keyword.
+          '';
+        };
+        keywordThreshold = lib.mkOption {
+          type = lib.types.numbers.between 0 1;
+          default = 0.25;
+          description = ''
+            The score from 0 to 1 at which the call hears the keyword. Raise it when the call wakes on other speech (`call woke` in the journal with nothing heard after it); lower it when it misses the keyword.
+          '';
+        };
       };
       record = {
         enable = lib.mkOption {
@@ -956,6 +988,10 @@ in
               message = "${cwd}: the folder must be an absolute path, as herdr reports it. Use a path such as \"\${config.home.homeDirectory}/Workspace/${id}\".";
             }
             {
+              assertion = a.call.keyword == null || keywordText a.call.keyword;
+              message = "${agent}.call.keyword = ${show a.call.keyword}: the keyword is two to four words of English letters, such as \"Hey Nora\". One name alone is too short for the spotter to tell from speech.";
+            }
+            {
               assertion = a.prompts == { } || unitName id;
               message = "${agent}: the attribute name of an agent with prompts goes into systemd unit names, so it takes only ${unitChars}. Rename it, such as ${show (rename id)}.";
             }
@@ -1108,6 +1144,11 @@ in
           }
           // lib.optionalAttrs (cfg.matrix.call.enable && cfg.matrix.call.livekitServiceUrl != null) {
             HERDR_MATRIX_CALL_SERVICE = cfg.matrix.call.livekitServiceUrl;
+          }
+          // lib.optionalAttrs keywords {
+            HERDR_MATRIX_CALL_KEYWORD_MODEL = "${keywordModel}";
+            HERDR_MATRIX_CALL_KEYWORD_THRESHOLD = toString cfg.matrix.call.keywordThreshold;
+            HERDR_MATRIX_CALL_FOLLOW_UP = toString cfg.matrix.call.followUp;
           }
           // lib.optionalAttrs cfg.matrix.record.enable {
             HERDR_MATRIX_RECORD = "${config.xdg.stateHome}/herdr-matrix/record";

@@ -85,6 +85,56 @@ impl Bot {
         self.route(ev, own_pane, chat.as_ref(), &text, files, how)
     }
 
+    /// Runs `command`, the text after `!` of the owner's message `ev`, come
+    /// as `kind`, from the chat or from the own chat of the agent in
+    /// `own_pane`. A command that fails says so quietly, as it answers.
+    fn route_command(
+        &mut self,
+        ev: &Inbound,
+        (own_pane, chat): (Option<&str>, Option<&Chat>),
+        command: &str,
+        kind: Delivery,
+    ) -> Result<()> {
+        // A space after `!`, trailing punctuation and capitals are slips
+        let command = command.trim_start();
+        let (word, rest) = command
+            .split_once(char::is_whitespace)
+            .unwrap_or((command, ""));
+        let word = format!(
+            "!{}",
+            word.trim_end_matches(|c: char| c.is_ascii_punctuation())
+                .to_lowercase()
+        );
+        // The voice of an agent can come back through the microphone
+        let refused = match word.as_str() {
+            "!attach" => Some("Not attached: say attach again when the call is quiet."),
+            "!listen" => Some("Mode not changed: say it again when the call is quiet."),
+            _ => None,
+        };
+        if kind == Delivery::Call
+            && let Some(said) = refused
+            && self.call_plays(chat)
+        {
+            self.say(said, To::chat(chat).quiet())?;
+            return Ok(());
+        }
+        let ran = self.agents().and_then(|agents| {
+            let mine = own_pane.and_then(|c| agents.iter().find(|a| a.pane_id == c));
+            self.command(&word, rest.trim(), &agents, ev, own_pane, mine)
+        });
+        match ran {
+            Err(err) => {
+                self.failed(&format!("run {word}"), &err, To::chat(chat).quiet());
+                if kind == Delivery::Call {
+                    self.call_failed(chat, "command", "That did not work; see the chat.");
+                }
+            }
+            Ok(Some(line)) if kind == Delivery::Call => self.call_line(chat, &line),
+            Ok(_) => {}
+        }
+        Ok(())
+    }
+
     /// The text or files of the owner's message `ev`, come as `how`, from the
     /// chat or from the own chat of the agent in pane `own_pane`: a command,
     /// else for that agent. A command that fails says so quietly, as it
@@ -99,38 +149,8 @@ impl Bot {
         how: How,
     ) -> Result<()> {
         let kind = how.kind;
-        // A space after `!`, trailing punctuation and capitals are slips
         if let Some(command) = text.strip_prefix('!') {
-            let command = command.trim_start();
-            let (word, rest) = command
-                .split_once(char::is_whitespace)
-                .unwrap_or((command, ""));
-            let word = format!(
-                "!{}",
-                word.trim_end_matches(|c: char| c.is_ascii_punctuation())
-                    .to_lowercase()
-            );
-            // The voice of an agent can come back through the microphone
-            if kind == Delivery::Call && word == "!attach" && self.call_plays(chat) {
-                let said = "Not attached: say attach again when the call is quiet.";
-                self.say(said, To::chat(chat).quiet())?;
-                return Ok(());
-            }
-            let ran = self.agents().and_then(|agents| {
-                let mine = own_pane.and_then(|c| agents.iter().find(|a| a.pane_id == c));
-                self.command(&word, rest.trim(), &agents, ev, own_pane, mine)
-            });
-            match ran {
-                Err(err) => {
-                    self.failed(&format!("run {word}"), &err, To::chat(chat).quiet());
-                    if kind == Delivery::Call {
-                        self.call_failed(chat, "command", "That did not work; see the chat.");
-                    }
-                }
-                Ok(Some(line)) if kind == Delivery::Call => self.call_line(chat, &line),
-                Ok(_) => {}
-            }
-            return Ok(());
+            return self.route_command(ev, (own_pane, chat), command, kind);
         }
         let agents = self.agents()?;
         let mine = own_pane.and_then(|c| agents.iter().find(|a| a.pane_id == c));

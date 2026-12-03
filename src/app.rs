@@ -63,10 +63,20 @@ pub struct Settings {
     pub call_unfinished_silence: Duration,
     /// How far below what the call plays its echo can be heard, in dB
     pub call_echo_coupling: f64,
+    pub call_keyword: CallKeyword,
     /// The ffmpeg that makes the music of a call of an agent's file
     pub music_ffmpeg: PathBuf,
     /// The local record of the turns; none keeps none
     pub record: Option<Record>,
+}
+
+/// Keyword mode in a call: the keyword model, the score at which the call
+/// hears the keyword, and the quiet that closes the window.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CallKeyword {
+    pub model: Option<PathBuf>,
+    pub threshold: f64,
+    pub follow_up: Duration,
 }
 
 impl fmt::Debug for Settings {
@@ -95,6 +105,7 @@ impl fmt::Debug for Settings {
             .field("call_silence", &self.call_silence)
             .field("call_unfinished_silence", &self.call_unfinished_silence)
             .field("call_echo_coupling", &self.call_echo_coupling)
+            .field("call_keyword", &self.call_keyword)
             .field("music_ffmpeg", &self.music_ffmpeg)
             .field("record", &self.record)
             .finish()
@@ -278,6 +289,7 @@ pub fn settings(env: &dyn Fn(&str) -> Option<String>) -> Result<Settings> {
         call_silence,
         call_unfinished_silence,
         call_echo_coupling,
+        call_keyword: keyword(env)?,
         music_ffmpeg: env("HERDR_MATRIX_MUSIC_FFMPEG")
             .filter(|path| !path.is_empty())
             .map_or_else(|| PathBuf::from("ffmpeg"), PathBuf::from),
@@ -370,6 +382,54 @@ fn echo_coupling(env: &dyn Fn(&str) -> Option<String>) -> Result<f64> {
                 helper::ECHO_COUPLING_MAX
             ))
         })
+}
+
+/// The keyword model of a call, an absolute path; the score at which the
+/// call hears the keyword, from 0 to 1; and the quiet in seconds that
+/// closes the window of keyword mode.
+///
+/// # Errors
+/// When one is set and not such.
+fn keyword(env: &dyn Fn(&str) -> Option<String>) -> Result<CallKeyword> {
+    let set = |name: &str| env(name).filter(|s| !s.is_empty());
+    let model = match set("HERDR_MATRIX_CALL_KEYWORD_MODEL") {
+        Some(path) if !path.starts_with('/') => {
+            return Err(Error::Setting(format!(
+                "HERDR_MATRIX_CALL_KEYWORD_MODEL {path} is not an absolute path"
+            )));
+        }
+        path => path.map(PathBuf::from),
+    };
+    let name = "HERDR_MATRIX_CALL_KEYWORD_THRESHOLD";
+    let threshold = match set(name) {
+        None => helper::KEYWORD_THRESHOLD,
+        Some(value) => value
+            .parse()
+            .ok()
+            .filter(|t| (0.0..=1.0).contains(t))
+            .ok_or_else(|| Error::Setting(format!("{name} {value} is not from 0 to 1")))?,
+    };
+    let name = "HERDR_MATRIX_CALL_FOLLOW_UP";
+    let follow_up = match set(name) {
+        None => helper::FOLLOW_UP,
+        Some(secs) => secs
+            .parse()
+            .ok()
+            .and_then(|s| Duration::try_from_secs_f64(s).ok())
+            .filter(|d| (helper::FOLLOW_UP_MIN..=helper::FOLLOW_UP_MAX).contains(d))
+            .ok_or_else(|| {
+                Error::Setting(format!(
+                    "{name} {secs} is not seconds from {} to {}",
+                    helper::FOLLOW_UP_MIN.as_secs(),
+                    helper::FOLLOW_UP_MAX.as_secs()
+                ))
+            })?,
+    };
+    Ok(CallKeyword {
+        model,
+        threshold,
+        follow_up,
+    })
 }
 
 /// The bot as the service's environment sets it up. The
@@ -470,6 +530,9 @@ pub fn from_env(env: &dyn Fn(&str) -> Option<String>, wake: &Sender<()>) -> Resu
             silence: s.call_silence,
             unfinished_silence: s.call_unfinished_silence,
             echo_coupling: s.call_echo_coupling,
+            keyword_model: s.call_keyword.model,
+            keyword_threshold: s.call_keyword.threshold,
+            follow_up: s.call_keyword.follow_up,
         });
     }
     let store = Store::new(s.state_path);
@@ -990,6 +1053,52 @@ mod tests {
         for bad in ["-41", "NaN", "loud"] {
             assert!(coupling(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn keyword_settings_are_a_model_a_threshold_and_a_follow_up() {
+        let dir = TempDir::new();
+        let read = |name: &str, value: &str| {
+            let env = env(dir.path(), &[(name, value.into())]);
+            settings(&|k| env.get(k).cloned())
+                .map(|s| {
+                    (
+                        s.call_keyword.model,
+                        s.call_keyword.threshold,
+                        s.call_keyword.follow_up,
+                    )
+                })
+                .map_err(|err| err.to_string())
+        };
+        let defaults = (None, 0.25, Duration::from_secs(8));
+        assert_eq!(
+            read("HERDR_MATRIX_CALL_FOLLOW_UP", ""),
+            Ok(defaults.clone())
+        );
+        assert_eq!(
+            read("HERDR_MATRIX_CALL_KEYWORD_MODEL", "/nix/store/m"),
+            Ok((Some("/nix/store/m".into()), 0.25, Duration::from_secs(8)))
+        );
+        assert_eq!(
+            read("HERDR_MATRIX_CALL_KEYWORD_THRESHOLD", "0.4"),
+            Ok((None, 0.4, Duration::from_secs(8)))
+        );
+        assert_eq!(
+            read("HERDR_MATRIX_CALL_FOLLOW_UP", "12.5"),
+            Ok((None, 0.25, Duration::from_millis(12_500)))
+        );
+        assert_eq!(
+            read("HERDR_MATRIX_CALL_FOLLOW_UP", "1"),
+            Err("HERDR_MATRIX_CALL_FOLLOW_UP 1 is not seconds from 2 to 60".into())
+        );
+        assert_eq!(
+            read("HERDR_MATRIX_CALL_KEYWORD_THRESHOLD", "1.5"),
+            Err("HERDR_MATRIX_CALL_KEYWORD_THRESHOLD 1.5 is not from 0 to 1".into())
+        );
+        assert_eq!(
+            read("HERDR_MATRIX_CALL_KEYWORD_MODEL", "models/kws"),
+            Err("HERDR_MATRIX_CALL_KEYWORD_MODEL models/kws is not an absolute path".into())
+        );
     }
 
     #[test]

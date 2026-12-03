@@ -11,7 +11,7 @@ A Matrix chat with the coding agents that [herdr](https://github.com/ogulcanceli
 - **Away notices**: after `!away`, every agent that stops or waits on a choice posts in the chat.
 - **Choices**: questions and permission prompts come as numbered lists. Tap a number to answer.
 - **Files and voice**: pictures and files go to the agent. With [`transcribe.enable`](docs/REFERENCE.md#voice-model), voice messages are transcribed and count as written. `!transcript on` shows their text, and in a call both what you say and the answer. With [`speak.enable`](docs/REFERENCE.md#spoken-answers), `!speak voice` speaks the answer to a voice message, and `!speak on` speaks every answer.
-- **Calls** (experimental): call the bot in a chat, talk to the agent and hear its answer. While you are in the call, the agent's answer to a typed message or a timer is said too. The agent can play an audio file in the call, under its voice. A permission prompt still needs a tap or a typed answer. See [Set up calls](#set-up-calls).
+- **Calls** (experimental): call the bot in a chat, talk to the agent and hear its answer. While you are in the call, the agent's answer to a typed message or a timer is said too. The agent can play an audio file in the call, under its voice. In keyword mode, the call hears you only after "Hey <name>". A permission prompt still needs a tap or a typed answer. See [Set up calls](#set-up-calls).
 - **Record**: [`record.enable`](docs/REFERENCE.md#record-of-the-turns) keeps a local record of the turns.
 - **Replies, threads, edits and deletions**: a reply goes to the agent of its message. A message in a thread gets its answer in that thread. An edit or a deletion of your message reaches the agent that got it.
 - **Files from the agent**: `herdr-matrix send` posts a file in the agent's chat. `herdr-matrix play` plays an audio file in your call.
@@ -154,6 +154,7 @@ What works per kind. `Untested` means that no test and no real run showed it yet
 | `!here` | Only answers to your messages come here |
 | `!speak [on\|off\|voice]` | Speak each answer, none, or the answer to a voice message |
 | `!transcript [on\|off]` | Show the text of each voice message, and in a call what you say and the answer; or only keys and commands |
+| `!listen [open\|keyword]` | In a call, hear all you say, or only after the keyword of the agent |
 | `!help` | This text |
 
 [Commands](docs/REFERENCE.md#commands) gives the rules of each command.
@@ -209,6 +210,14 @@ Calls are experimental. The bot joins a call that you start in Element X, hears 
    - Talk, then pause. A cue of two soft notes plays when the agent gets what you said. The call then says the answer.
 
    When the bot does not join, the chat says why. When `call.livekitServiceUrl` is not the service of your call, the chat says `Could not join the call: its service <url> is not call.livekitServiceUrl`: set `call.livekitServiceUrl` to that `<url>`. See [Troubleshooting](docs/REFERENCE.md#troubleshooting).
+
+5. **Optional: keyword mode.** For a call that stays up all day, give the agent a keyword, then type `!listen keyword`, or say "keyword mode" in the call:
+
+   ```nix
+   programs.herdr.matrix.agents.nora.call.keyword = "Hey Nora";
+   ```
+
+   The call then hears you only after "Hey Nora". Two rising notes play when it starts to hear you, and one soft low note when it stops, after 8 s of quiet. After an answer, one soft note says that you can reply without the keyword. "Hey Nora, open microphone" goes back to hearing all. See [Keyword mode](docs/REFERENCE.md#keyword-mode).
 
 [Calls](docs/REFERENCE.md#calls) gives the rules, and [SECURITY.md](docs/SECURITY.md#calls) the trust model.
 
