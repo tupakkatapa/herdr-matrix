@@ -104,8 +104,8 @@ const ECHO_COUPLING_MAX: f64 = 0.0;
 const RING_MS: u32 = 2000;
 /// How often the spotter starts afresh on the ring while asleep, in ms
 const SPOT_FRESH_MS: u32 = 60_000;
-/// How long after the call stopped playing its echo may still be in the
-/// owner's audio, in ms: the spotter hears nothing until then
+/// How long after the last frame of the call played its echo may still be
+/// in the owner's audio, in ms: the spotter hears nothing until then
 const SPOT_TAIL_MS: u32 = 500;
 /// The quiet after which the window closes, in ms, unless the join line
 /// says, and the bounds of that
@@ -1203,7 +1203,8 @@ struct Wake {
     spent: Duration,
     /// The samples the spotter heard since it last started afresh
     heard: usize,
-    /// When the call last played, until its echo passed
+    /// When what the call last played left the track's buffer, until its
+    /// echo passed
     played: Option<Instant>,
     /// While the call plays, the owner's loud ms over it, the sum of the
     /// power of those steps, and the ms since the last of them
@@ -1328,7 +1329,8 @@ impl Ear {
     /// ring keeps: the owner's audio from the start of the keyword once he
     /// said it, and its echo gate passed. Every `SPOT_FRESH_MS` the spotter
     /// starts afresh on the ring, so what it keeps stays bounded. For
-    /// `SPOT_TAIL_MS` after the call played, neither hears anything, and
+    /// `SPOT_TAIL_MS` after the last frame of the call played, which is
+    /// `PLAY_QUEUE_MS` after the player had it, neither hears anything, and
     /// then both start afresh: the bot cannot wake the call. None while
     /// awake.
     fn asleep<S: Sink>(
@@ -1340,7 +1342,7 @@ impl Ear {
         let wake = self.wake.as_mut().filter(|w| w.window.is_none())?;
         wake.over = (0, 0.0, 0);
         if let Some(played) = wake.played {
-            if now.duration_since(played) < Duration::from_millis(SPOT_TAIL_MS.into()) {
+            if now < played + Duration::from_millis(SPOT_TAIL_MS.into()) {
                 return None;
             }
             wake.played = None;
@@ -1575,7 +1577,7 @@ impl Ear {
         now: Instant,
     ) -> Option<Event> {
         let wake = self.wake.as_mut()?;
-        wake.played = Some(now);
+        wake.played = Some(now + Duration::from_millis(PLAY_QUEUE_MS.into()));
         let (loud, power, since) = &mut wake.over;
         for step in steps {
             if let Some(step) = step {
@@ -3288,7 +3290,7 @@ mod tests {
             assert_eq!(heard, [], "{what}");
             player.pause_music();
             player.hush();
-            let tail = tone(SPOT_TAIL_MS - STEP_MS, 3000);
+            let tail = tone(PLAY_QUEUE_MS + SPOT_TAIL_MS - STEP_MS, 3000);
             let (heard, now) = hear_from(&mut ear, &tail, &mut player, now);
             assert_eq!((heard, resets.get()), (vec![], 0), "{what}");
             let (heard, _) = hear_from(&mut ear, &tone(400, 3000), &mut player, now);
@@ -3508,7 +3510,7 @@ mod tests {
         assert!(!player.plays() && player.bed.loaded());
         assert_eq!(files(&dir), 0);
         // After the echo of the call, the keyword wakes it
-        let quiet = vec![0; samples(SPOT_TAIL_MS, HEAR_RATE)];
+        let quiet = vec![0; samples(PLAY_QUEUE_MS + SPOT_TAIL_MS, HEAR_RATE)];
         let (heard, now) = hear_from(&mut ear, &quiet, &mut player, now);
         assert_eq!(heard, []);
         let (heard, _) = hear_from(&mut ear, &tone(400, 8000), &mut player, now);
