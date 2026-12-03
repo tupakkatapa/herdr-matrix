@@ -26,7 +26,8 @@ const KEPT: [&str; 3] = ["PATH", "HOME", "LANG"];
 /// In keyword mode, it hears only after the keyword: its tokens, none when
 /// the agent has none, and the helper then hears nothing; the directory of
 /// the model, the score at which the spotter hears it, from 0 to 1, and
-/// the quiet in ms after which the window closes.
+/// the quiet in ms after which the window closes. The ms that speech well
+/// over the echo takes to stop what plays.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Join {
     pub url: String,
@@ -39,6 +40,7 @@ pub struct Join {
     pub keyword_model: Option<PathBuf>,
     pub keyword_threshold: f64,
     pub follow_ms: u64,
+    pub hush_ms: u64,
 }
 
 /// A tone the helper plays.
@@ -168,9 +170,12 @@ pub enum Event {
         coupling: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         gate: Option<f64>,
-        /// The level of his steps that passed the gate, in dB
+        /// The level of his steps that passed the gate, and their mean
+        /// margin over it, in dB
         #[serde(default, skip_serializing_if = "Option::is_none")]
         level: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        margin: Option<f64>,
     },
     /// In keyword mode, asleep, he spoke over it long enough that it
     /// stopped what it played, dropped what waited and paused the music, as
@@ -282,6 +287,11 @@ pub const FOLLOW_UP_MAX: Duration = Duration::from_mins(1);
 /// The score at which the helper hears the keyword, from 0 to 1, by
 /// default
 pub const KEYWORD_THRESHOLD: f64 = 0.25;
+/// How long speech well over the echo takes to stop what the helper
+/// plays, by default, and the bounds of that
+pub const HUSH: Duration = Duration::from_millis(250);
+pub const HUSH_MIN: Duration = Duration::from_millis(100);
+pub const HUSH_MAX: Duration = Duration::from_secs(1);
 
 /// What the bot needs to join a call.
 pub struct Calls {
@@ -303,6 +313,9 @@ pub struct Calls {
     pub keyword_threshold: f64,
     /// The quiet after which the window of keyword mode closes
     pub follow_up: Duration,
+    /// How long speech well over the echo takes to stop what the helper
+    /// plays
+    pub hush: Duration,
 }
 
 /// Puts off a delayed leave on a timer of its own, so slow work of the bot
@@ -572,6 +585,7 @@ mod tests {
                     coupling: Some(-15.0),
                     gate: Some(-17.0),
                     level: Some(-12.0),
+                    margin: Some(5.0),
                 },
             ),
             (

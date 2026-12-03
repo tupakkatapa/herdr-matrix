@@ -816,6 +816,15 @@ in
             The journal line `call hushed` shows the `gate` and the `level` of each stop, to tune it.
           '';
         };
+        hush = lib.mkOption {
+          type = lib.types.numbers.between 0.1 1;
+          default = 0.25;
+          description = ''
+            How long, in seconds, the owner's speech 10 dB or more over the echo gate of `echoCoupling` takes to stop the bot in a call.
+            Speech just over the gate takes 0.6 s, and speech between the two a time on a straight line between them.
+            The journal line `call hushed` shows the `margin` of each stop.
+          '';
+        };
         followUp = lib.mkOption {
           type = lib.types.numbers.between 2 60;
           default = 8;
@@ -1141,6 +1150,7 @@ in
             HERDR_MATRIX_CALL_SILENCE = toString cfg.matrix.call.silence;
             HERDR_MATRIX_CALL_UNFINISHED_SILENCE = toString cfg.matrix.call.unfinishedSilence;
             HERDR_MATRIX_CALL_ECHO_COUPLING = toString cfg.matrix.call.echoCoupling;
+            HERDR_MATRIX_CALL_HUSH = toString cfg.matrix.call.hush;
           }
           // lib.optionalAttrs (cfg.matrix.call.enable && cfg.matrix.call.livekitServiceUrl != null) {
             HERDR_MATRIX_CALL_SERVICE = cfg.matrix.call.livekitServiceUrl;

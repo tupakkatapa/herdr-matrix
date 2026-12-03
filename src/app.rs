@@ -63,6 +63,8 @@ pub struct Settings {
     pub call_unfinished_silence: Duration,
     /// How far below what the call plays its echo can be heard, in dB
     pub call_echo_coupling: f64,
+    /// How long speech well over that echo takes to stop what it plays
+    pub call_hush: Duration,
     pub call_keyword: CallKeyword,
     /// The ffmpeg that makes the music of a call of an agent's file
     pub music_ffmpeg: PathBuf,
@@ -105,6 +107,7 @@ impl fmt::Debug for Settings {
             .field("call_silence", &self.call_silence)
             .field("call_unfinished_silence", &self.call_unfinished_silence)
             .field("call_echo_coupling", &self.call_echo_coupling)
+            .field("call_hush", &self.call_hush)
             .field("call_keyword", &self.call_keyword)
             .field("music_ffmpeg", &self.music_ffmpeg)
             .field("record", &self.record)
@@ -242,6 +245,7 @@ pub fn settings(env: &dyn Fn(&str) -> Option<String>) -> Result<Settings> {
     }
     let (call_silence, call_unfinished_silence) = call_silences(env)?;
     let call_echo_coupling = echo_coupling(env)?;
+    let call_hush = hush(env)?;
     let record = record(env)?;
     let token = match env("HERDR_MATRIX_TOKEN") {
         None if env("CREDENTIALS_DIRECTORY").is_some() => credential(env, "token")?,
@@ -289,6 +293,7 @@ pub fn settings(env: &dyn Fn(&str) -> Option<String>) -> Result<Settings> {
         call_silence,
         call_unfinished_silence,
         call_echo_coupling,
+        call_hush,
         call_keyword: keyword(env)?,
         music_ffmpeg: env("HERDR_MATRIX_MUSIC_FFMPEG")
             .filter(|path| !path.is_empty())
@@ -380,6 +385,29 @@ fn echo_coupling(env: &dyn Fn(&str) -> Option<String>) -> Result<f64> {
                 "{name} {db} is not dB from {} to {}",
                 helper::ECHO_COUPLING_MIN,
                 helper::ECHO_COUPLING_MAX
+            ))
+        })
+}
+
+/// How long speech well over the echo of a call takes to stop what it
+/// plays, in seconds.
+///
+/// # Errors
+/// When it is not seconds from `HUSH_MIN` to `HUSH_MAX`.
+fn hush(env: &dyn Fn(&str) -> Option<String>) -> Result<Duration> {
+    let name = "HERDR_MATRIX_CALL_HUSH";
+    let Some(secs) = env(name).filter(|s| !s.is_empty()) else {
+        return Ok(helper::HUSH);
+    };
+    secs.parse()
+        .ok()
+        .and_then(|s| Duration::try_from_secs_f64(s).ok())
+        .filter(|d| (helper::HUSH_MIN..=helper::HUSH_MAX).contains(d))
+        .ok_or_else(|| {
+            Error::Setting(format!(
+                "{name} {secs} is not seconds from {} to {}",
+                helper::HUSH_MIN.as_secs_f64(),
+                helper::HUSH_MAX.as_secs_f64()
             ))
         })
 }
@@ -530,6 +558,7 @@ pub fn from_env(env: &dyn Fn(&str) -> Option<String>, wake: &Sender<()>) -> Resu
             silence: s.call_silence,
             unfinished_silence: s.call_unfinished_silence,
             echo_coupling: s.call_echo_coupling,
+            hush: s.call_hush,
             keyword_model: s.call_keyword.model,
             keyword_threshold: s.call_keyword.threshold,
             follow_up: s.call_keyword.follow_up,
@@ -1052,6 +1081,27 @@ mod tests {
         );
         for bad in ["-41", "NaN", "loud"] {
             assert!(coupling(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn call_hush_is_seconds_from_a_tenth_to_one() {
+        let dir = TempDir::new();
+        let hush = |secs: &str| {
+            let env = env(dir.path(), &[("HERDR_MATRIX_CALL_HUSH", secs.into())]);
+            settings(&|k| env.get(k).cloned())
+                .map(|s| s.call_hush)
+                .map_err(|err| err.to_string())
+        };
+        assert_eq!(hush(""), Ok(Duration::from_millis(250)));
+        assert_eq!(hush("0.400000"), Ok(Duration::from_millis(400)));
+        assert_eq!(hush("1"), Ok(Duration::from_secs(1)));
+        assert_eq!(
+            hush("1.5"),
+            Err("HERDR_MATRIX_CALL_HUSH 1.5 is not seconds from 0.1 to 1".into())
+        );
+        for bad in ["0.05", "NaN", "soon"] {
+            assert!(hush(bad).is_err(), "{bad}");
         }
     }
 

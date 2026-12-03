@@ -1461,6 +1461,7 @@ impl Bot {
             keyword_model: calls.keyword_model.clone(),
             keyword_threshold: calls.keyword_threshold,
             follow_ms: u64::try_from(calls.follow_up.as_millis()).unwrap_or(u64::MAX),
+            hush_ms: u64::try_from(calls.hush.as_millis()).unwrap_or(u64::MAX),
         })
     }
 
@@ -2556,8 +2557,11 @@ impl Bot {
                 coupling,
                 gate,
                 level,
+                margin,
             } => {
-                self.log(&hushed_line(at, "hushed", voiced, [coupling, gate, level]));
+                let line = hushed_line(at, "hushed", voiced, [coupling, gate, level]);
+                let margin = margin.map_or_else(|| "-".into(), |db| format!("{db:.1}"));
+                self.log(&format!("{line} margin={margin}"));
                 self.hushed(room);
             }
             Event::Quieted {

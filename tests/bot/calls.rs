@@ -230,6 +230,7 @@ fn calls_on(t: &mut T, service: &str) -> Rc<RefCell<Rtc>> {
         keyword_model: None,
         keyword_threshold: KEYWORD_THRESHOLD,
         follow_up: FOLLOW_UP,
+        hush: Duration::from_millis(400),
     });
     rtc
 }
@@ -400,7 +401,8 @@ fn owner_call_in_the_main_chat_is_joined() {
         [
             json!({"url": "wss://sfu.example.org", "token": "J", "owner": format!("{OWNER}:"),
             "dir": dir, "echo_coupling": -25.0, "listen": "open", "keyword": null,
-            "keyword_model": null, "keyword_threshold": 0.25, "follow_ms": 8000})
+            "keyword_model": null, "keyword_threshold": 0.25, "follow_ms": 8000,
+            "hush_ms": 400})
         ]
     );
     assert!(dir.is_dir() && dir.starts_with(t.files().join("calls")));
@@ -3450,7 +3452,7 @@ fn speech_the_helper_hushed_drops_the_rest_of_the_answer_once_heard() {
     rtc.borrow_mut().lines.extend(lines);
     t.sync();
     let hushed = format!(
-        "{} call hushed 610 coupling=-15.0 gate=-17.0 level=-12.0",
+        "{} call hushed 610 coupling=-15.0 gate=-17.0 level=-12.0 margin=5.0",
         t.room
     );
     assert!(t.log_lines().contains(&hushed), "{:?}", t.log_lines());

@@ -82,9 +82,18 @@ const CUE_FADE_MS: u32 = 10;
 /// The share of its volume that a clip keeps while the owner speaks over
 /// it, in percent
 const DUCK_PERCENT: i32 = 25;
-/// The owner's speech over a clip of the bot, in voiced ms, beyond which
-/// the bot stops; shorter speech, such as "mm", only ducks it
+/// The owner's speech over a clip of the bot, in loud ms, after which the
+/// bot stops when it is just over the gate; asleep, at any margin
 const HUSH_MS: u32 = 600;
+/// How far over the gate speech is clearly his, in dB: from there on, his
+/// speech stops the bot after the `hush_ms` of the join line,
+/// `HUSH_CLEAR_MS` unless it says, and its bounds; between the gate and
+/// this margin, after a time on a straight line to `HUSH_MS`. Shorter
+/// speech only ducks the bot
+const CLEAR_DB: f64 = 10.0;
+const HUSH_CLEAR_MS: u32 = 250;
+const HUSH_CLEAR_MIN_MS: u32 = 100;
+const HUSH_CLEAR_MAX_MS: u32 = 1000;
 /// How far above the level of what played in the last `ECHO_MS` a voiced
 /// step counts toward `HUSH_MS`, in dB: the echo of the clip through his
 /// speaker cannot be louder than the clip
@@ -151,6 +160,9 @@ struct Join {
     keyword_threshold: f32,
     #[serde(default = "follow_ms")]
     follow_ms: u32,
+    /// How long speech well over the gate takes to stop the bot, in ms
+    #[serde(default = "hush_ms")]
+    hush_ms: u32,
 }
 
 fn echo_coupling() -> f64 {
@@ -163,6 +175,10 @@ fn keyword_threshold() -> f32 {
 
 fn follow_ms() -> u32 {
     FOLLOW_MS
+}
+
+fn hush_ms() -> u32 {
+    HUSH_CLEAR_MS
 }
 
 /// A tone the bot asks for, or the helper plays on its own.
@@ -279,11 +295,12 @@ enum Event {
     Hushed {
         voiced: u32,
         /// How far below what plays its echo can be heard, the level that
-        /// his speech passed, and the level of the steps that passed it,
-        /// in dB
+        /// his speech passed, the level of the steps that passed it, and
+        /// their margin over the gate, in dB
         coupling: f64,
         gate: f64,
         level: f64,
+        margin: f64,
     },
     /// In keyword mode, asleep, the owner spoke over what plays long
     /// enough to stop the clips and pause the music, as for `Hushed`:
@@ -397,6 +414,12 @@ fn read_join(line: &str) -> Result<Join> {
             join.follow_ms
         );
     }
+    if !(HUSH_CLEAR_MIN_MS..=HUSH_CLEAR_MAX_MS).contains(&join.hush_ms) {
+        bail!(
+            "the hush {} is not ms from {HUSH_CLEAR_MIN_MS} to {HUSH_CLEAR_MAX_MS}",
+            join.hush_ms
+        );
+    }
     if !(0.0..=1.0).contains(&join.keyword_threshold) {
         bail!(
             "the keyword threshold {} is not from 0 to 1",
@@ -489,6 +512,41 @@ enum Phase {
     Speech,
 }
 
+/// The loud steps of the owner's speech: their ms, the sums of their power
+/// and of their margin over the gate, and how far they took the hush, which
+/// is due at 1.
+#[derive(Clone, Copy, Debug, Default)]
+struct Loud {
+    ms: u32,
+    power: f64,
+    margin: f64,
+    hush: f64,
+}
+
+impl Loud {
+    fn add(&mut self, step: Self) {
+        self.ms += step.ms;
+        self.power += step.power;
+        self.margin += step.margin;
+        self.hush += step.hush;
+    }
+
+    /// What came since `before`.
+    fn since(self, before: Self) -> Self {
+        Self {
+            ms: self.ms.saturating_sub(before.ms),
+            power: self.power - before.power,
+            margin: self.margin - before.margin,
+            hush: self.hush - before.hush,
+        }
+    }
+
+    /// True once the hush is due; a sum of steps can miss 1 by a rounding.
+    fn hushes(self) -> bool {
+        self.hush >= 1.0 - 1e-9
+    }
+}
+
 /// Speech in the owner's audio at `HEAR_RATE`: an energy detector with
 /// hysteresis over a noise floor that follows the quiet steps. A loud noise
 /// counts as speech, and soft speech in noise is lost.
@@ -502,13 +560,15 @@ struct Detector {
     voiced: u32,
     /// While speech, the silence since it was last voiced, in ms
     quiet: u32,
-    /// The voiced ms of the utterance at `gate` or above, and the sum of
-    /// the power of those steps
-    loud: u32,
-    loud_power: f64,
-    /// The level below which a voiced step is not loud, in dB of full
-    /// scale
+    /// The loud steps of the utterance
+    loud: Loud,
+    /// The level below which a step is not loud, in dB of full scale; while
+    /// what plays is ducked, that of what it plays now too
     gate: f64,
+    ducked_gate: Option<f64>,
+    /// How long speech `CLEAR_DB` over the gate takes to stop the bot, in
+    /// ms
+    clear_ms: u32,
     /// While true, a step below `gate` starts no speech either
     gate_start: bool,
     /// A part of a step from the last push
@@ -525,9 +585,10 @@ impl Detector {
             samples: Vec::new(),
             voiced: 0,
             quiet: 0,
-            loud: 0,
-            loud_power: 0.0,
+            loud: Loud::default(),
             gate: f64::NEG_INFINITY,
+            ducked_gate: None,
+            clear_ms: HUSH_CLEAR_MS,
             gate_start: false,
             partial: Vec::new(),
             levels: VecDeque::new(),
@@ -590,23 +651,18 @@ impl Detector {
             self.levels.pop_front();
         }
         self.levels.push_back(level);
-        let (loud, power) = if level >= self.gate {
-            (STEP_MS, power(chunk))
-        } else {
-            (0, 0.0)
-        };
+        let loud = self.loud_step(level, power(chunk));
         match self.phase {
             Phase::Silent if starts => {
                 self.phase = Phase::Rising;
                 self.voiced = STEP_MS;
-                (self.loud, self.loud_power) = (loud, power);
+                self.loud = loud;
                 return Some(Heard::Rising);
             }
             Phase::Silent => self.keep_pre(),
             Phase::Rising => {
                 self.voiced = if starts {
-                    self.loud += loud;
-                    self.loud_power += power;
+                    self.loud.add(loud);
                     self.voiced + STEP_MS
                 } else {
                     self.voiced.saturating_sub(STEP_MS)
@@ -625,8 +681,7 @@ impl Detector {
                 if over >= KEEP_DB {
                     self.quiet = 0;
                     self.voiced += STEP_MS;
-                    self.loud += loud;
-                    self.loud_power += power;
+                    self.loud.add(loud);
                 } else {
                     self.quiet += STEP_MS;
                 }
@@ -641,6 +696,27 @@ impl Detector {
         None
     }
 
+    /// A step at `level`, of `power`, as it counts toward the hush, by its
+    /// margin over the gate, or over the gate of what plays now when it is
+    /// `CLEAR_DB` over that; nothing under the gate.
+    fn loud_step(&self, level: f64, power: f64) -> Loud {
+        let margin = match self.ducked_gate {
+            Some(now) if level - now >= CLEAR_DB => level - now,
+            _ => level - self.gate,
+        };
+        if margin.is_nan() || margin < 0.0 {
+            return Loud::default();
+        }
+        let (near, clear) = (f64::from(HUSH_MS), f64::from(self.clear_ms));
+        let takes = near - (near - clear) * margin.min(CLEAR_DB) / CLEAR_DB;
+        Loud {
+            ms: STEP_MS,
+            power,
+            margin,
+            hush: f64::from(STEP_MS) / takes,
+        }
+    }
+
     fn keep_pre(&mut self) {
         let pre = samples(PRE_MS, HEAR_RATE);
         if self.samples.len() > pre {
@@ -653,7 +729,7 @@ impl Detector {
     fn end(&mut self) -> Option<Heard> {
         self.partial.clear();
         self.voiced = 0;
-        (self.loud, self.loud_power) = (0, 0.0);
+        self.loud = Loud::default();
         let heard = match self.phase {
             Phase::Speech => Some(self.cut()),
             Phase::Rising => Some(Heard::Fizzled),
@@ -682,7 +758,7 @@ impl Detector {
         self.levels.clear();
         self.quiet = 0;
         self.voiced = 0;
-        (self.loud, self.loud_power) = (0, 0.0);
+        self.loud = Loud::default();
         Heard::Utterance(std::mem::replace(&mut self.samples, rest), 0)
     }
 
@@ -895,15 +971,12 @@ impl Iterator for Steps {
 
     fn next(&mut self) -> Option<Vec<i16>> {
         let n = samples(STEP_MS, PLAY_RATE);
+        let ducked = self.ducked.load(Ordering::Relaxed);
         let step = match &self.clip {
             None => self.bed.step(n, false)?,
             Some(clip) if self.at < clip.len() => {
                 let end = (self.at + n).min(clip.len());
-                let percent = if self.ducked.load(Ordering::Relaxed) {
-                    DUCK_PERCENT
-                } else {
-                    100
-                };
+                let percent = if ducked { DUCK_PERCENT } else { 100 };
                 let mut step: Vec<i16> = clip[self.at..end]
                     .iter()
                     .map(|&s| scaled(s, percent))
@@ -918,7 +991,7 @@ impl Iterator for Steps {
             }
             Some(_) => return None,
         };
-        self.played.push(power(&step));
+        self.played.push(power(&step), ducked);
         Some(step)
     }
 }
@@ -960,36 +1033,45 @@ struct Playing {
 }
 
 /// The power of each step pushed to the track in the last `ECHO_MS` and
-/// `LAG_MAX_MS`, at the volume it played at, with when.
+/// `LAG_MAX_MS`, at the volume it played at, with when, and whether it
+/// played ducked.
 #[derive(Clone, Default)]
-struct Played(Arc<Mutex<VecDeque<(Instant, f64)>>>);
+struct Played(Arc<Mutex<VecDeque<(Instant, f64, bool)>>>);
 
 impl Played {
     fn window() -> Duration {
         Duration::from_millis(u64::from(ECHO_MS + LAG_MAX_MS))
     }
 
-    fn push(&self, power: f64) {
+    fn push(&self, power: f64, ducked: bool) {
         let now = Instant::now();
         let mut steps = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        steps.push_back((now, power));
+        steps.push_back((now, power, ducked));
         while steps
             .front()
-            .is_some_and(|(at, _)| now.duration_since(*at) > Self::window())
+            .is_some_and(|(at, ..)| now.duration_since(*at) > Self::window())
         {
             steps.pop_front();
         }
     }
 
-    /// The loudest step in the window, in dB of full scale; none without
-    /// one.
-    fn level(&self) -> Option<f64> {
+    /// The loudest step in the window, in dB of full scale, at the volume
+    /// it played at, or, when `ducked`, at the volume it plays at ducked;
+    /// none without one.
+    fn level(&self, ducked: bool) -> Option<f64> {
         let now = Instant::now();
         let steps = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let share = f64::from(DUCK_PERCENT) / 100.0;
         steps
             .iter()
-            .filter(|(at, _)| now.duration_since(*at) <= Self::window())
-            .map(|(_, power)| *power)
+            .filter(|(at, ..)| now.duration_since(*at) <= Self::window())
+            .map(|&(_, power, was)| {
+                if ducked && !was {
+                    power * share * share
+                } else {
+                    power
+                }
+            })
             .reduce(f64::max)
             .map(db)
     }
@@ -1107,7 +1189,13 @@ impl<S: Sink> Player<S> {
     /// reach in the owner's audio now, before the coupling, in dB of full
     /// scale; none when it pushed nothing lately.
     fn echo(&self) -> Option<f64> {
-        self.played.level()
+        self.played.level(false)
+    }
+
+    /// As `echo`, as if all of it played at the volume it plays at now,
+    /// while ducked; none while not.
+    fn echo_now(&self) -> Option<f64> {
+        self.is_ducked().then(|| self.played.level(true)).flatten()
     }
 
     /// The clip `clip` ended, `played` whole or not: plays the next; for a
@@ -1247,10 +1335,9 @@ struct Ear {
     written: u64,
     /// The participants in the room who are not the owner
     strangers: usize,
-    /// While the owner speaks over a clip of the bot, the voiced and the
-    /// loud ms of his utterance when he started to, and the power of the
-    /// loud steps
-    over: Option<(u32, u32, f64)>,
+    /// While the owner speaks over a clip of the bot, the voiced ms and
+    /// the loud steps of his utterance when he started to
+    over: Option<(u32, Loud)>,
     /// How far below what plays its echo can be heard, in dB
     coupling: f64,
     /// Whether the owner may hear the bot, as the last line said
@@ -1285,7 +1372,10 @@ impl Ear {
             owner: join.owner,
             dir: join.dir,
             stream: None,
-            detector: Detector::new(),
+            detector: Detector {
+                clear_ms: join.hush_ms,
+                ..Detector::new()
+            },
             written: 0,
             strangers: 0,
             over: None,
@@ -1608,9 +1698,9 @@ impl Ear {
     /// What `frame` brings while the helper hears all of it.
     fn hear_all<S: Sink>(&mut self, frame: &[i16], player: &mut Player<S>) -> Vec<Event> {
         let mut events = Vec::new();
-        self.detector.gate = player.echo().map_or(f64::NEG_INFINITY, |echo| {
-            echo + self.coupling + ECHO_MARGIN_DB
-        });
+        let gate = |echo: f64| echo + self.coupling + ECHO_MARGIN_DB;
+        self.detector.gate = player.echo().map_or(f64::NEG_INFINITY, gate);
+        self.detector.ducked_gate = player.echo_now().map(gate);
         // Music has no words to tell its echo from his speech by
         self.detector.gate_start = player.bed.loaded();
         for heard in self.detector.push(frame) {
@@ -1622,7 +1712,7 @@ impl Ear {
                     let saying = player.saying();
                     if saying {
                         player.duck();
-                        self.over = Some((0, 0, 0.0));
+                        self.over = Some((0, Loud::default()));
                     } else if player.busy() {
                         player.hush();
                     }
@@ -1633,20 +1723,21 @@ impl Ear {
                 }
             }
         }
-        if let Some((voiced, loud, loud_power)) = self.over
-            && self.detector.loud.saturating_sub(loud) > HUSH_MS
+        if let Some((voiced, before)) = self.over
+            && self.detector.loud.since(before).hushes()
         {
             self.over = None;
             if player.is_ducked() {
                 player.hush();
                 let voiced = self.detector.voiced.saturating_sub(voiced);
-                let steps = f64::from((self.detector.loud - loud) / STEP_MS);
-                let level = db((self.detector.loud_power - loud_power) / steps);
+                let loud = self.detector.loud.since(before);
+                let steps = f64::from((loud.ms / STEP_MS).max(1));
                 events.push(Event::Hushed {
                     voiced,
                     coupling: self.coupling,
                     gate: tenths(self.detector.gate),
-                    level: tenths(level),
+                    level: tenths(db(loud.power / steps)),
+                    margin: tenths(loud.margin / steps),
                 });
             }
         }
@@ -1668,11 +1759,7 @@ impl Ear {
         let over = self.detector.phase == Phase::Speech && !player.is_ducked();
         if over {
             player.duck();
-            self.over = Some((
-                self.detector.voiced,
-                self.detector.loud,
-                self.detector.loud_power,
-            ));
+            self.over = Some((self.detector.voiced, self.detector.loud));
         }
         player.add(Some(path), samples);
         if over {
@@ -2068,6 +2155,7 @@ mod tests {
                     coupling: -15.0,
                     gate: -17.0,
                     level: -12.0,
+                    margin: 5.0,
                 },
             ),
             (
@@ -2177,6 +2265,7 @@ mod tests {
         );
         assert!((join.keyword_threshold - 0.25).abs() < f32::EPSILON);
         assert_eq!(join.follow_ms, 8000);
+        assert_eq!(join.hush_ms, 250);
         let bare = r#"{"url":"wss://s.example.org","token":"J","owner":"@a:e.org:","dir":"/d"}"#;
         let bare = read_join(bare).unwrap();
         assert!((bare.echo_coupling - ECHO_COUPLING_DB).abs() < f64::EPSILON);
@@ -2186,7 +2275,10 @@ mod tests {
         );
         assert!((bare.keyword_threshold - KEYWORD_THRESHOLD).abs() < f32::EPSILON);
         assert_eq!(bare.follow_ms, FOLLOW_MS);
+        assert_eq!(bare.hush_ms, HUSH_CLEAR_MS);
         for (from, bad) in [
+            ("250", "99"),
+            ("250", "1001"),
             ("-15.0", "5.0"),
             ("-15.0", "-41.0"),
             ("8000", "1999"),
@@ -2636,16 +2728,18 @@ mod tests {
         );
         let heard = hear(&mut ear, &vec![0; samples(1000, HEAR_RATE)], &mut player);
         assert!(matches!(&heard[..], [Event::Heard { path, .. }] if path.is_file()));
-        player.add(Some("/d/say-1.wav".into()), vec![0; 1]);
+        player.duck();
+        player.add(Some("/d/say-1.wav".into()), clip(8000));
         tokio::task::yield_now().await;
-        let short = tone(HUSH_MS - 50, 8000);
+        // 2 dB over the gate of what plays
+        let short = tone(400, 1416);
         assert_eq!(
             hear(&mut ear, &short, &mut player),
             [Event::Rising, Event::Speaking, Event::BargeIn]
         );
         assert!(player.busy() && player.is_ducked());
         let heard = hear(&mut ear, &vec![0; samples(1000, HEAR_RATE)], &mut player);
-        assert!(matches!(&heard[..], [Event::Heard { .. }]));
+        assert!(matches!(&heard[..], [Event::Heard { .. }]), "{heard:?}");
         assert!(player.busy() && !player.is_ducked());
         assert_eq!(*track.cleared.lock().unwrap(), 0);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -2663,13 +2757,16 @@ mod tests {
         player.add(Some("/d/say-2.wav".into()), vec![0; 2]);
         tokio::task::yield_now().await;
         let mut speech = vec![0; samples(500, HEAR_RATE)];
-        speech.extend(tone(HUSH_MS - 50, 8000));
-        assert_eq!(
-            hear(&mut ear, &speech, &mut player),
-            [Event::Rising, Event::Speaking, Event::BargeIn]
-        );
+        speech.extend(tone(START_MS - STEP_MS, 8000));
+        assert_eq!(hear(&mut ear, &speech, &mut player), [Event::Rising]);
         let heard = hear(&mut ear, &tone(100, 8000), &mut player);
-        assert!(matches!(&heard[..], [Event::Hushed { .. }]), "{heard:?}");
+        assert!(
+            matches!(
+                &heard[..],
+                [Event::Speaking, Event::BargeIn, Event::Hushed { .. }]
+            ),
+            "{heard:?}"
+        );
         assert!(!player.busy() && !player.is_ducked());
         assert_eq!(*track.cleared.lock().unwrap(), 1);
         assert_eq!(hear(&mut ear, &tone(500, 8000), &mut player), []);
@@ -2706,10 +2803,7 @@ mod tests {
         assert_eq!(heard, [Event::Rising, Event::Speaking, Event::BargeIn]);
         assert!(player.busy() && player.is_ducked());
         let heard = hear(&mut ear, &tone(1000, 8000), &mut player);
-        assert!(
-            matches!(&heard[..], [Event::Hushed { voiced, .. }] if *voiced > HUSH_MS),
-            "{heard:?}"
-        );
+        assert!(matches!(&heard[..], [Event::Hushed { .. }]), "{heard:?}");
         assert!(!player.busy());
     }
 
@@ -2763,6 +2857,64 @@ mod tests {
         );
     }
 
+    /// An ear that heard 200 ms of quiet, and a clip at `peak` that plays,
+    /// ducked from its start when `ducked`. Its gate is 5 dB under the
+    /// clip, as it plays.
+    async fn over_a_clip(peak: i16, ducked: bool) -> (Ear, Player<Track>) {
+        let (mut player, _finished) = Player::new(Track {
+            endless: true,
+            ..Track::default()
+        });
+        let mut ear = ear(&std::env::temp_dir());
+        hear(&mut ear, &vec![0; samples(200, HEAR_RATE)], &mut player);
+        if ducked {
+            player.duck();
+        }
+        player.add(Some("/d/say-1.wav".into()), clip(peak));
+        tokio::task::yield_now().await;
+        (ear, player)
+    }
+
+    fn hushed(heard: &[Event]) -> bool {
+        heard.iter().any(|e| matches!(e, Event::Hushed { .. }))
+    }
+
+    #[tokio::test]
+    async fn speech_15_db_over_the_gate_hushes_within_300_ms() {
+        let (mut ear, mut player) = over_a_clip(2000, false).await;
+        let heard = hear(&mut ear, &tone(300, 6325), &mut player);
+        assert!(hushed(&heard), "{heard:?}");
+        assert!(
+            matches!(&heard[..], [.., Event::Hushed { margin, .. }] if *margin > 14.0),
+            "{heard:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn speech_2_db_over_the_gate_hushes_after_about_550_ms() {
+        let (mut ear, mut player) = over_a_clip(8000, true).await;
+        let heard = hear(&mut ear, &tone(500, 1416), &mut player);
+        assert!(!hushed(&heard), "{heard:?}");
+        let heard = hear(&mut ear, &tone(100, 1416), &mut player);
+        assert!(hushed(&heard), "{heard:?}");
+    }
+
+    #[tokio::test]
+    async fn speech_over_the_ducked_clip_is_judged_against_what_plays_now() {
+        let (mut ear, mut player) = over_a_clip(2000, false).await;
+        // 1 dB over the gate before the duck, 13 dB over it after
+        let heard = hear(&mut ear, &tone(450, 1262), &mut player);
+        assert!(hushed(&heard), "{heard:?}");
+    }
+
+    #[tokio::test]
+    async fn echo_5_db_under_the_gate_never_hushes() {
+        let (mut ear, mut player) = over_a_clip(2000, false).await;
+        let heard = hear(&mut ear, &tone(2000, 632), &mut player);
+        assert!(!hushed(&heard), "{heard:?}");
+        assert!(player.busy());
+    }
+
     #[tokio::test]
     async fn new_clip_is_gated_by_the_echo_of_the_one_before() {
         let (mut player, _finished) = Player::new(Track {
@@ -2790,12 +2942,14 @@ mod tests {
             ..Track::default()
         });
         let mut ear = ear(&std::env::temp_dir());
-        player.add(Some("/d/say-1.wav".into()), vec![0; 1]);
+        player.duck();
+        player.add(Some("/d/say-1.wav".into()), clip(8000));
         tokio::task::yield_now().await;
+        // 2 dB over the gate of what plays: 400 ms of the 530 ms it needs
         let mut speech = vec![0; samples(500, HEAR_RATE)];
-        speech.extend(tone(START_MS + 50, 8000));
+        speech.extend(tone(START_MS + 50, 1416));
         speech.extend(vec![0; samples(400, HEAR_RATE)]);
-        speech.extend(tone(HUSH_MS - START_MS - 100, 8000));
+        speech.extend(tone(50, 1416));
         assert_eq!(
             hear(&mut ear, &speech, &mut player),
             [Event::Rising, Event::Speaking, Event::BargeIn]
@@ -2825,7 +2979,7 @@ mod tests {
         assert_eq!(again, []);
         tokio::task::yield_now().await;
         assert_eq!(played(&track), [1]);
-        let short = tone(HUSH_MS - 50, 8000);
+        let short = tone(HUSH_CLEAR_MS - 50, 8000);
         assert_eq!(hear(&mut ear, &short, &mut player), []);
         let heard = hear(&mut ear, &tone(100, 8000), &mut player);
         assert!(matches!(&heard[..], [Event::Hushed { .. }]), "{heard:?}");
@@ -3463,7 +3617,7 @@ mod tests {
         let mut heard = Vec::new();
         for _ in 0..100 {
             heard.extend(hear(&mut ear, &tone(STEP_MS, 800), &mut player));
-            player.played.push(power(&[8000; 16]));
+            player.played.push(power(&[8000; 16]), false);
         }
         assert_eq!(heard, []);
         assert!(ear.wake.as_ref().unwrap().window.is_none());
@@ -3471,7 +3625,7 @@ mod tests {
         let mut heard = Vec::new();
         for _ in 0..100 {
             heard.extend(hear(&mut ear, &tone(STEP_MS, 8000), &mut player));
-            player.played.push(power(&[8000; 16]));
+            player.played.push(power(&[8000; 16]), false);
         }
         assert!(matches!(heard[0], Event::Woke { .. }), "{heard:?}");
         std::fs::remove_dir_all(&dir).unwrap();
