@@ -11,7 +11,7 @@ use crate::Result;
 use crate::bot::poll::{GONE_AFTER, GONE_POLLS};
 use crate::bot::{Bot, Keyword, To, due};
 use crate::commands::edits;
-use crate::helper::{Command, Event};
+use crate::helper::{Command, Event, Tone};
 use crate::state::{Chat, Listen};
 use crate::voice::{Heard, Pause, Runs};
 
@@ -305,7 +305,8 @@ impl Bot {
     /// `pane`, or in the main chat, kept, asks to open the microphone, and
     /// a span of `outputs`, what the bot played in the calls, is near it, or
     /// it has no keyword: the bot refuses, as the bot's own voice, or a
-    /// voice that did not say the keyword, may not open it. True then.
+    /// voice that did not say the keyword, may not open it. Near output,
+    /// the call plays the failure tone. True then.
     pub(super) fn open_refused(
         &mut self,
         pane: Option<&str>,
@@ -319,6 +320,9 @@ impl Bot {
         if output_near(outputs, kept.spoke) {
             if let Err(err) = self.say(NOT_QUIET, To::chat(chat.as_ref()).quiet()) {
                 self.log(&format!("error: notice: {err}"));
+            }
+            if let Some(room) = self.call_room(chat.as_ref()) {
+                self.tell_helper(&room, &Command::Cue(Tone::Failed));
             }
             return true;
         }

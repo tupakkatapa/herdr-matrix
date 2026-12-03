@@ -642,7 +642,7 @@ fn own_voice_that_says_open_opens_no_microphone_after_the_hang_up() {
 /// In a call in keyword mode, the call said an answer, and the owner says
 /// "Hey Nora, open microphone" 1.2 s long, his first sound `after` s
 /// after the call started to say it.
-fn open_after(after: f64) -> T {
+fn open_after(after: f64) -> (T, Rc<RefCell<Rtc>>) {
     let (mut t, rtc) = in_keyword_call();
     voice(&mut t);
     rtc.borrow_mut().plays = true;
@@ -664,16 +664,40 @@ fn open_after(after: f64) -> T {
     );
     t.advance(3.0);
     t.sync();
-    t
+    (t, rtc)
 }
 
 #[test]
 fn open_needs_3_s_of_quiet_before_it() {
-    let t = open_after(3.5);
+    let (t, _) = open_after(3.5);
     assert_eq!(t.bot.state().listen, Listen::Keyword);
     assert!(t.new_msgs().iter().any(|m| m == NOT_QUIET));
-    let t = open_after(6.0);
+    let (t, _) = open_after(6.0);
     assert_eq!(t.bot.state().listen, Listen::Open);
+}
+
+#[test]
+fn open_refused_as_the_call_played_plays_the_failure_tone_which_is_output_too() {
+    let (mut t, rtc) = open_after(3.5);
+    let failed = json!({"cue": "failed"});
+    let tones = |rtc: &Rtc| rtc.sent.iter().filter(|l| **l == failed).count();
+    assert_eq!(tones(&rtc.borrow()), 1, "{:?}", rtc.borrow().sent);
+    // Said again, his first sound 2.5 s after the tone
+    let tone = t.now();
+    t.advance(4.5);
+    t.sync();
+    spoke(
+        &mut t,
+        &rtc,
+        3,
+        "Hey Nora, open microphone.",
+        tone + 3.9,
+        1600,
+    );
+    t.advance(3.0);
+    t.sync();
+    assert_eq!(t.bot.state().listen, Listen::Keyword);
+    assert_eq!(tones(&rtc.borrow()), 2);
 }
 
 #[test]
