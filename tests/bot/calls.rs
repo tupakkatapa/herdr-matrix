@@ -3886,8 +3886,7 @@ fn next_prompt_after_a_cut_says_once_where_the_answer_was_cut() {
     assert_eq!(
         t.herdr.raw_prompts()[1..],
         [
-            "[Matrix] [voice] [call] [cut: heard up to \"First, the build is green.\"; 2 sentences not \
-             heard]\nand the docs",
+            "[Matrix] [voice] [call] [cut: heard up to \"First, the build is green.\"]\nand the docs",
             "[Matrix] [voice] [call]\nand the lints"
         ]
     );
@@ -3958,7 +3957,7 @@ fn cut_is_told_only_to_the_agent_whose_answer_it_cut() {
     assert_eq!(t.bot.state().attached.as_deref(), Some("wA:p1"));
     heard(&mut t, &rtc, 5, "and the lints");
     let last = t.herdr.raw_prompts().pop().expect("a prompt");
-    let cut = "[cut: heard up to \"First, the build is green.\"; 2 sentences not heard]";
+    let cut = "[cut: heard up to \"First, the build is green.\"]";
     assert_eq!(
         last,
         format!("[Matrix] [voice] [call] {cut}\nand the lints")
@@ -4054,8 +4053,7 @@ fn reaction_after_a_cut_tells_it() {
     let answer = t.matrix.last_id();
     t.react(&answer, "👍");
     let last = t.herdr.raw_prompts().pop().expect("a prompt");
-    let cut = "[Matrix] [call] [cut: heard up to \"First, the build is green.\"; 2 sentences \
-               not heard]\nI reacted 👍";
+    let cut = "[Matrix] [call] [cut: heard up to \"First, the build is green.\"]\nI reacted 👍";
     assert!(last.starts_with(cut), "{last}");
 }
 
@@ -4082,8 +4080,7 @@ fn cut_waits_for_a_prompt_that_reaches_the_agent() {
     heard(&mut t, &rtc, 2, "and the docs");
     t.herdr.0.borrow_mut().broken.remove(&broken);
     heard(&mut t, &rtc, 3, "and the lints");
-    let cut = "[Matrix] [voice] [call] [cut: heard up to \"First, the build is green.\"; 2 \
-               sentences not heard]";
+    let cut = "[Matrix] [voice] [call] [cut: heard up to \"First, the build is green.\"]";
     assert_eq!(
         t.herdr.raw_prompts()[1..],
         [
@@ -4226,7 +4223,7 @@ fn hush_while_the_answer_is_made_stops_making_it() {
     assert_eq!(*made.borrow(), 3);
     heard(&mut t, &rtc, 2, "and the docs");
     let last = t.herdr.raw_prompts().pop().expect("a prompt");
-    let cut = "[cut: heard up to \"First, the build is green.\"; 3 sentences not heard]";
+    let cut = "[cut: heard up to \"First, the build is green.\"]";
     assert_eq!(last, format!("[Matrix] [voice] [call] {cut}\nand the docs"));
     assert_eq!(*made.borrow(), 3);
     assert_eq!(t.new_msgs(), [answer]);

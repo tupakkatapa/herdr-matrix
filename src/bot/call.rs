@@ -748,16 +748,11 @@ fn write_new(file: &Path, wav: &[u8]) -> Result<()> {
 const CUT_QUOTE_MAX: usize = 60;
 
 /// The mark that tells the agent where the helper hushed its answer:
-/// after `heard`, the last sentence said whole, or none; `unheard`
-/// sentences not said whole.
-fn cut_note(heard: Option<&str>, unheard: usize) -> String {
-    let Some(heard) = heard else {
-        return "[cut: heard nothing]".into();
-    };
-    let plural = if unheard == 1 { "" } else { "s" };
-    format!(
-        "[cut: heard up to \"{}\"; {unheard} sentence{plural} not heard]",
-        flat(heard)
+/// after `heard`, the last sentence said whole, or none.
+fn cut_note(heard: Option<&str>) -> String {
+    heard.map_or_else(
+        || "[cut: heard nothing]".into(),
+        |heard| format!("[cut: heard up to \"{}\"]", flat(heard)),
     )
 }
 
@@ -3048,9 +3043,8 @@ impl Bot {
             .into_iter()
             .partition(|s| hushed(s) || of_cut(s));
         if let Some(pane) = cut.clone() {
-            let unheard = dropped.iter().filter(|s| of_cut(s)).count();
             let heard = joined.heard_to.take().filter(|(p, _)| *p == pane);
-            let note = cut_note(heard.as_ref().map(|(_, s)| s.as_str()), unheard);
+            let note = cut_note(heard.as_ref().map(|(_, s)| s.as_str()));
             joined.cut = Some((pane.clone(), note));
         }
         joined.window.unsaid(&dropped);
@@ -3641,14 +3635,11 @@ mod tests {
     #[test]
     fn cut_note_quotes_one_flat_line_of_60_characters_at_most() {
         assert_eq!(
-            cut_note(Some("Run \"ls\" [now]\nin (the) <dir>."), 2),
-            "[cut: heard up to \"Run ls now in the dir.\"; 2 sentences not heard]"
+            cut_note(Some("Run \"ls\" [now]\nin (the) <dir>.")),
+            "[cut: heard up to \"Run ls now in the dir.\"]"
         );
-        assert_eq!(
-            cut_note(Some("Done."), 1),
-            "[cut: heard up to \"Done.\"; 1 sentence not heard]"
-        );
-        assert_eq!(cut_note(None, 3), "[cut: heard nothing]");
+        assert_eq!(cut_note(Some("Done.")), "[cut: heard up to \"Done.\"]");
+        assert_eq!(cut_note(None), "[cut: heard nothing]");
         let long = "The build is green on every target and the tests pass on both.";
         let quoted = flat(long);
         assert_eq!(quoted.chars().count(), CUT_QUOTE_MAX);
