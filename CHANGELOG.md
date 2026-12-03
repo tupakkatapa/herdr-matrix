@@ -108,6 +108,8 @@ All notable changes to this project are in this file. The format follows [Keep a
 - In a call, the voice makes the sentences of an answer on a thread of its own. The bot acts on what you say while the voice works, and gives each sentence to the call as soon as it is made.
 - In a call, whisper hears your utterances on a thread of its own, one at a time and in order. The bot acts on the call while whisper works.
 - The check that the voice server is ready asks `GET /health`, so the server no longer logs `failed to send error response`.
+- In a call, the answer of a turn comes up to 0.4 s sooner: while the call waits for it, the bot polls herdr every 0.1 s, not every 0.5 s.
+- The `sure` time of the `call turn` line starts at a stop after the agent took the prompt. Before, herdr's status right after the prompt made `sure` as long as `end`.
 - A prompt that Claude Code takes in while it works starts a turn of its own: a call says its answer.
 - A call says the answer of a turn that started outside the bot.
 - The last message of a turn is not lost when you write during the turn, or right after you answer a choice.

@@ -127,10 +127,32 @@ fn checked(herdr: &mut dyn Herdr, args: &[&str]) -> Result<String> {
 /// # Errors
 /// When herdr fails or answers what is not an agent list.
 pub fn list_agents(herdr: &mut dyn Herdr) -> Result<Vec<Agent>> {
+    Ok(list_agents_labelled(herdr, None)?.0)
+}
+
+/// `list_agents` with the workspace labels `labels` of an earlier listing,
+/// or new ones for none; and the labels.
+///
+/// # Errors
+/// As `list_agents`.
+pub fn list_agents_labelled(
+    herdr: &mut dyn Herdr,
+    labels: Option<&Map<String, Value>>,
+) -> Result<(Vec<Agent>, Map<String, Value>)> {
     let (code, out) = herdr.run(&["agent", "list"])?;
     if code != 0 {
         return Err(Error::Herdr(format!("agent list: {}", out.trim())));
     }
+    let labels = match labels {
+        Some(labels) => labels.clone(),
+        None => workspace_labels(herdr)?,
+    };
+    let agents = named(&out, &labels)?;
+    Ok((agents, labels))
+}
+
+/// The label of each workspace by its id; none when herdr fails.
+fn workspace_labels(herdr: &mut dyn Herdr) -> Result<Map<String, Value>> {
     let (code, ws) = herdr.run(&["workspace", "list"])?;
     let mut labels = Map::new();
     if code == 0 {
@@ -146,7 +168,12 @@ pub fn list_agents(herdr: &mut dyn Herdr) -> Result<Vec<Agent>> {
             );
         }
     }
-    let out: Value = serde_json::from_str(&out)?;
+    Ok(labels)
+}
+
+/// The agents of the output `out` of `agent list`, named by `labels`.
+fn named(out: &str, labels: &Map<String, Value>) -> Result<Vec<Agent>> {
+    let out: Value = serde_json::from_str(out)?;
     let mut agents = Vec::new();
     for raw in key(key(&out, "result")?, "agents")?
         .as_array()

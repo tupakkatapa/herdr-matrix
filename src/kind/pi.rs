@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use super::Turn;
-use super::{Cx, Read, Reader, TAIL, entries, newest, newest_session, tail};
+use super::{Cx, Parsed, Read, Reader, entries, newest, newest_session, session_turn};
 use crate::herdr::Agent;
 
 /// Reads the session file herdr reports, else the newest of the agent's
@@ -20,12 +20,17 @@ impl Reader for Pi {
         "PI_CODING_AGENT_DIR"
     }
 
-    fn turn(&self, agent: &Agent, dir: &Path, _: &mut Cx) -> Read {
-        Ok(turn(agent, dir))
+    fn turn(&self, agent: &Agent, dir: &Path, cx: &mut Cx) -> Read {
+        Ok(turn(agent, dir, cx.parsed))
     }
 
-    fn confined_turn(&self, dir: &Path, state: &Path, _: &mut Cx) -> Read {
-        Ok(newest_session(state, &dir.join("sessions")).map(|text| parse(&text)))
+    fn confined_turn(&self, dir: &Path, state: &Path, cx: &mut Cx) -> Read {
+        Ok(newest_session(
+            state,
+            &dir.join("sessions"),
+            cx.parsed,
+            parse,
+        ))
     }
 
     fn by_folder(&self, agent: &Agent) -> bool {
@@ -36,12 +41,12 @@ impl Reader for Pi {
 /// What pi did since the last prompt, from the session file herdr reports,
 /// else the newest one of the agent's directory under `dir`, pi's own
 /// directory.
-fn turn(agent: &Agent, dir: &Path) -> Option<Turn> {
+fn turn(agent: &Agent, dir: &Path, parsed: &mut Parsed) -> Option<Turn> {
     let path = match reported(agent) {
         Some(path) => path,
         None => newest(entries(&sessions(dir, agent.cwd.as_deref()?)))?,
     };
-    Some(parse(&tail(fs::File::open(path).ok()?, TAIL)?))
+    session_turn(&path, fs::File::open(&path).ok()?, parsed, parse)
 }
 
 /// The session file herdr reports for a pi agent.
@@ -120,6 +125,11 @@ mod tests {
     /// The ids of their prompts
     const HELLO_ID: &str = "f5426a8c";
     const TOOL_ID: &str = "2e917c0e";
+
+    /// `super::turn` with nothing read before.
+    fn turn(agent: &Agent, dir: &Path) -> Option<Turn> {
+        super::turn(agent, dir, &mut Parsed::new())
+    }
 
     fn said(prompt: &str, messages: &[(&str, &str)]) -> Turn {
         Turn {
@@ -224,6 +234,37 @@ mod tests {
             ..pi("/w/a")
         };
         assert_eq!(kind::Records::at(home).turn(&codex), Ok(None));
+    }
+
+    #[test]
+    fn session_of_the_same_length_and_time_is_not_read_again() {
+        let dir = TempDir::new();
+        let home = dir.path();
+        let path = home.join(".pi/agent/sessions/--w-a--/s.jsonl");
+        write(&path, HELLO, 60);
+        let at = fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .expect("time");
+        let mut records = kind::Records::at(home);
+        let hello = records.turn(&pi("/w/a"));
+        assert_eq!(
+            hello,
+            Ok(Some(said(HELLO_ID, &[("76292d00", "Hi there.")])))
+        );
+        let other = HELLO.replace("Hi there.", "Hi there!");
+        write(&path, &other, 0);
+        let file = fs::File::options().write(true).open(&path).expect("open");
+        file.set_modified(at).expect("utime");
+        assert_eq!(records.turn(&pi("/w/a")), hello);
+        let fresh = kind::Records::at(home).turn(&pi("/w/a"));
+        assert_ne!(fresh, hello);
+        file.set_modified(SystemTime::now()).expect("utime");
+        assert_eq!(records.turn(&pi("/w/a")), fresh);
+        write(&path, &format!("{other}{TOOL}"), 0);
+        assert_eq!(
+            records.turn(&pi("/w/a")),
+            Ok(Some(parse(&format!("{other}{TOOL}"))))
+        );
     }
 
     #[test]

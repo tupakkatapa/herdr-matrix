@@ -573,10 +573,12 @@ The journal line of a turn is:
 | `first` | From the cue to the first message of the turn that the bot read |
 | `progress` | From the cue to the first sentence of the progress message that the call said, sent to the helper |
 | `end` | From the cue to the end of the turn |
-| `sure` | From the poll that last saw the agent stop to the end of the turn |
+| `sure` | From the poll that last saw the agent stop after it took the prompt to the end of the turn |
 | `voice` | The time of the voice server for the first sentence, and for all |
 | `play` | From the end of the turn to the first sentence sent to the helper |
 | `total` | From the end of your speech to the first sentence sent to the helper |
+
+herdr may show the agent idle for a moment after the prompt. A stop counts only once the record shows that the agent took the prompt.
 
 herdr may tell the end of a turn before the agent wrote its last message. When the poll that sees the end finds no new message, the bot reads the record again 150 ms later in that poll, and the turn ends then. `sure` shows that wait.
 
@@ -919,7 +921,7 @@ Files:
 - A voice message during a call is heard and spoken beside the call: two runs of `whisper-cli`, or two requests to the voice server, can run at the same time and share the GPU. When the voice server timed out for one, the other leaves it alone too. The whisper server hears one run at a time: the other run waits.
 - Pictures from the agent post without a thumbnail. The homeserver makes one.
 - The last message of a turn comes 0.5 s to 1 s after herdr reports the agent idle. herdr's own idle detection and the homeserver add to it.
-- While a turn is under way, the bot polls herdr every 0.5 s. Otherwise it polls every 3 s, which is also the delay of an away notice and of a prompt from the machine.
+- While a turn is under way, the bot polls herdr every 0.5 s. While a call waits for the answer of a turn, it also polls every 0.1 s for that turn alone. Otherwise it polls every 3 s, which is also the delay of an away notice and of a prompt from the machine.
 - The bot keeps these in memory, and a restart loses them:
   - the 5 s wait of files
   - the kept message of a chat without an agent

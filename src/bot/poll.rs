@@ -14,7 +14,9 @@ use super::call::Of;
 use super::inbound::failure;
 use super::own_chats::Why;
 use super::route::{By, Call, Facts, Part, Show, route};
-use super::{Bot, FOLLOW_UP, HOLD, Here, Outside, PENDING_TTL, Post, To, due, silent};
+use super::{
+    Bot, FOLLOW_UP, HOLD, Here, Outside, PENDING_TTL, POLL_MAX, Post, TURN_POLL, To, due, silent,
+};
 use crate::Result;
 use crate::herdr::{Agent, Status};
 use crate::kind::Turn;
@@ -154,6 +156,50 @@ impl Bot {
         self.begin();
         let agents = self.agents()?;
         self.poll_listed(&agents)
+    }
+
+    /// Polls herdr while a call says the answer of a turn under way, so
+    /// the end of that turn does not wait for the tick; the other turns,
+    /// and all else a poll does, wait for it. Steps come `CALL_STEP` apart
+    /// at most, and sooner on a wake: the polls come `TURN_POLL` apart at
+    /// least. After one that failed, only a tick polls, until its poll
+    /// works.
+    pub(super) fn poll_call_turn(&mut self) -> Result<()> {
+        let now = self.now();
+        let panes: Vec<String> = self
+            .state
+            .pending
+            .iter()
+            .filter(|(_, w)| w.call != InCall::No)
+            .map(|(pane, _)| pane.clone())
+            .collect();
+        if !self.in_call()
+            || panes.is_empty()
+            || self.step_polls.failed
+            || self.last_poll.is_some_and(|at| !due(now, at, TURN_POLL))
+        {
+            return Ok(());
+        }
+        let mut listed = Vec::new();
+        if !self.retry("poll", POLL_MAX, |bot| {
+            listed = bot.agents_labelled(true)?;
+            Ok(())
+        }) {
+            return Ok(());
+        }
+        self.last_poll = Some(now);
+        for a in listed.iter().filter(|a| panes.contains(&a.pane_id)) {
+            if !self.reply(a, &listed)? {
+                continue;
+            }
+            self.step_polls.ended = true;
+            // The tick takes the status of a turn that ended here as seen,
+            // not as a stop of a turn outside the bot
+            if let Some(statuses) = self.statuses.as_mut() {
+                statuses.insert(a.pane_id.clone(), a.status.clone());
+            }
+        }
+        Ok(())
     }
 
     /// What the agents herdr listed did since the last poll. The main chat
@@ -686,8 +732,12 @@ impl Bot {
         let fresh = self.take_new(a, agents, chat, &turn, begun)?;
         let held = self.waiting(pane).held.clone();
         let call = self.waiting(pane).call == InCall::Heard;
+        // herdr may show the agent idle for a moment after the prompt: a stop
+        // counts once the record shows that the agent took the prompt. A
+        // record not read this time cannot tell either.
+        let ended = a.status.notifies() && !unread && (begun || !reader);
         if call {
-            self.time_call_turn(chat, fresh, &a.status, unread);
+            self.time_call_turn(chat, fresh, &a.status, ended);
         }
         match a.status {
             Status::Working => {
@@ -712,8 +762,6 @@ impl Bot {
             Status::Blocked => return self.blocked(a, agents, chat, &turn),
             _ => {}
         }
-        // A record not read this time cannot tell the end of the turn
-        let ended = a.status.notifies() && !unread;
         if ended {
             self.waiting(pane).polls += 1;
         }
@@ -871,8 +919,8 @@ impl Bot {
 
     /// Marks the times of the call turn in the room of `chat` as a poll saw
     /// it: the first message of the turn when `fresh`, and when the agent
-    /// in `status` stopped; a record `unread` cannot tell that.
-    fn time_call_turn(&mut self, chat: Option<&Chat>, fresh: bool, status: &Status, unread: bool) {
+    /// in `status` `ended` its turn.
+    fn time_call_turn(&mut self, chat: Option<&Chat>, fresh: bool, status: &Status, ended: bool) {
         self.call_turn(chat, |times, now| {
             if fresh {
                 times.first.get_or_insert(now);
@@ -880,7 +928,7 @@ impl Bot {
             match status {
                 Status::Working => times.stopped = None,
                 Status::Blocked => {}
-                status if status.notifies() && !unread => {
+                _ if ended => {
                     times.stopped.get_or_insert(now);
                 }
                 _ => {}

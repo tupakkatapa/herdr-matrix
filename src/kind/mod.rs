@@ -6,11 +6,13 @@ mod claude;
 mod opencode;
 mod pi;
 
+use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
+use std::time::SystemTime;
 
 use indexmap::IndexMap;
 use serde::Deserialize;
@@ -235,7 +237,12 @@ struct Cx<'a> {
     log: &'a dyn Fn(&str),
     env: &'a dyn Fn(&str) -> Option<String>,
     kept: &'a mut opencode::Kept,
+    parsed: &'a mut Parsed,
 }
+
+/// The turn of each session file read, with the length and time of the
+/// file it was read from
+type Parsed = HashMap<PathBuf, ((u64, Option<SystemTime>), Turn)>;
 
 /// The kind and the state directory of a confined agent, as its settings
 /// name them.
@@ -268,6 +275,7 @@ pub struct Records {
     env: Env,
     home: PathBuf,
     opencode: opencode::Kept,
+    parsed: Parsed,
 }
 
 impl Records {
@@ -277,6 +285,7 @@ impl Records {
             env,
             home,
             opencode: opencode::Kept::default(),
+            parsed: Parsed::new(),
         }
     }
 
@@ -310,6 +319,7 @@ impl Records {
             log,
             env: &*self.env,
             kept: &mut self.opencode,
+            parsed: &mut self.parsed,
         };
         if let Some(Confined { kind, state }) = confined {
             let alone = siblings.is_empty()
@@ -381,10 +391,15 @@ fn alone<'a>(agent: &'a Agent, confined: Option<Confined<'a>>) -> Ask<'a> {
     }
 }
 
-/// The end of the newest session file two levels below `sessions`, a
-/// directory in `state`. No symlink is followed and only regular files are
-/// read.
-fn newest_session(state: &Path, sessions: &Path) -> Option<String> {
+/// The turn that `parse` reads in the end of the newest session file two
+/// levels below `sessions`, a directory in `state`. No symlink is followed
+/// and only regular files are read.
+fn newest_session(
+    state: &Path,
+    sessions: &Path,
+    parsed: &mut Parsed,
+    parse: fn(&str) -> Turn,
+) -> Option<Turn> {
     if !fs::symlink_metadata(sessions).ok()?.is_dir() {
         return None;
     }
@@ -393,7 +408,28 @@ fn newest_session(state: &Path, sessions: &Path) -> Option<String> {
             .filter(|dir| dir.file_type().is_ok_and(|t| t.is_dir()))
             .flat_map(|dir| entries(&dir.path()).collect::<Vec<_>>()),
     )?;
-    tail(open_inside(state, &newest).ok()?, TAIL)
+    let file = open_inside(state, &newest).ok()?;
+    session_turn(&newest, file, parsed, parse)
+}
+
+/// The turn that `parse` reads in the end of the session file `file` at
+/// `path`; the one read before while the file keeps its length and time.
+fn session_turn(
+    path: &Path,
+    file: fs::File,
+    parsed: &mut Parsed,
+    parse: fn(&str) -> Turn,
+) -> Option<Turn> {
+    let meta = file.metadata().ok()?;
+    let stamp = (meta.len(), meta.modified().ok());
+    if let Some((at, turn)) = parsed.get(path)
+        && *at == stamp
+    {
+        return Some(turn.clone());
+    }
+    let turn = parse(&tail(file, TAIL)?);
+    parsed.insert(path.to_owned(), (stamp, turn.clone()));
+    Some(turn)
 }
 
 /// The entries of a directory, but hidden ones.

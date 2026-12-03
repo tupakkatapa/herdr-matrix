@@ -65,6 +65,9 @@ pub const CALL_STEP: Duration = Duration::from_millis(100);
 /// The shortest wait for a step, so that what is due at once does not spin
 /// the loop
 const STEP_MIN: Duration = Duration::from_millis(10);
+/// The shortest time between two herdr polls in the steps of a call: a
+/// step that comes a little sooner than `CALL_STEP` still polls
+pub(super) const TURN_POLL: Duration = Duration::from_millis(90);
 /// A stage of a tick that takes longer has the journal log the stages
 const SLOW_STAGE: Duration = Duration::from_millis(500);
 /// The journal logs a slow tick once in this time at most
@@ -333,6 +336,16 @@ impl Here {
     }
 }
 
+/// What the herdr polls of the call steps leave for the tick.
+#[derive(Default)]
+struct StepPolls {
+    /// One ended a turn since the last tick: the next tick polls, for what
+    /// ends with the turn, such as the typing notice
+    ended: bool,
+    /// One failed: no step polls until a tick's poll works
+    failed: bool,
+}
+
 /// What the record of each pane read in this tick.
 #[derive(Default)]
 struct Turns {
@@ -463,6 +476,9 @@ pub struct Bot {
     /// when the bot asked
     voice_ready: Option<(bool, f64)>,
     last_poll: Option<f64>,
+    /// The workspace labels of the last listing of the agents
+    labels: Option<serde_json::Map<String, Value>>,
+    step_polls: StepPolls,
     was_away: bool,
     /// Panes with an own chat missing from the agent list: polls and since
     missing: IndexMap<String, (u32, f64)>,
@@ -592,6 +608,8 @@ impl Bot {
             outside: HashMap::new(),
             voice_ready: None,
             last_poll: None,
+            labels: None,
+            step_polls: StepPolls::default(),
             was_away: state.away == Away::On,
             missing: IndexMap::new(),
             unswept: BTreeSet::new(),
@@ -702,8 +720,16 @@ impl Bot {
     }
 
     fn agents(&mut self) -> Result<Vec<Agent>> {
-        let agents =
-            herdr::list_agents(self.deps.herdr.as_mut()).inspect_err(|_| self.good_polls = 0)?;
+        self.agents_labelled(false)
+    }
+
+    /// The agents herdr lists, named with the workspace labels of the last
+    /// listing when `kept`, else with new ones.
+    fn agents_labelled(&mut self, kept: bool) -> Result<Vec<Agent>> {
+        let labels = self.labels.as_ref().filter(|_| kept);
+        let (agents, labels) = herdr::list_agents_labelled(self.deps.herdr.as_mut(), labels)
+            .inspect_err(|_| self.good_polls = 0)?;
+        self.labels = Some(labels);
         self.listed.clone_from(&agents);
         Ok(agents)
     }
@@ -858,15 +884,20 @@ impl Bot {
     }
 
     /// The work between two ticks: of the calls, what their helpers wrote,
-    /// what was heard and made, and what is due; and when only syncs that
-    /// name no room came, those, so the next starts at once. A sync that
-    /// came empty sooner than `MIN_TICK` waits for the tick, so a server
-    /// that answers at once is not asked in a loop.
+    /// what was heard and made, and what is due, and a herdr poll while a
+    /// call waits for an answer; and when only syncs that name no room
+    /// came, those, so the next starts at once. A sync that came empty
+    /// sooner than `MIN_TICK` waits for the tick, so a server that answers
+    /// at once is not asked in a loop.
     pub fn call_step(&mut self) {
         let empty = self.syncs.came(Some(MIN_TICK)) && !self.syncs.came(None);
         if !empty {
             self.begin();
             self.keep_calls();
+            if let Err(err) = self.poll_call_turn() {
+                self.step_polls.failed = true;
+                self.log(&format!("error: {err}"));
+            }
         } else if let Err(err) = self.sync() {
             self.log(&format!("error: {err}"));
         }
@@ -953,20 +984,19 @@ impl Bot {
         }
         self.lap("local");
         let now = self.now();
-        let turn = !self.state.pending.is_empty() || !self.outside.is_empty();
+        let turn = !self.state.pending.is_empty()
+            || !self.outside.is_empty()
+            || std::mem::take(&mut self.step_polls.ended);
         if self
             .last_poll
             .is_none_or(|last| turn || due(now, last, POLL_EVERY))
         {
-            let mut listed = None;
-            if self.retry("poll", POLL_MAX, |bot| {
-                listed = Some(bot.agents()?);
-                Ok(())
-            }) {
-                self.last_poll = Some(now);
-            }
-            if let Some(agents) = listed {
+            // A call step polled just now: its listing is fresh
+            if self.in_call() && self.last_poll.is_some_and(|at| !due(now, at, TURN_POLL)) {
+                let agents = self.listed.clone();
                 self.poll_listed(&agents)?;
+            } else {
+                self.poll_herdr(now)?;
             }
         }
         self.lap("poll");
@@ -976,6 +1006,23 @@ impl Bot {
             self.prune_record(now);
         }
         self.lap("purge");
+        Ok(())
+    }
+
+    /// Polls herdr at `now`, unless it failed lately, and acts on what the
+    /// agents did.
+    fn poll_herdr(&mut self, now: f64) -> Result<()> {
+        let mut listed = None;
+        if self.retry("poll", POLL_MAX, |bot| {
+            listed = Some(bot.agents()?);
+            Ok(())
+        }) {
+            self.last_poll = Some(now);
+        }
+        if let Some(agents) = listed {
+            self.poll_listed(&agents)?;
+            self.step_polls.failed = false;
+        }
         Ok(())
     }
 

@@ -789,6 +789,7 @@ mod tests {
             log: &log,
             env: &|_| None,
             kept: &mut kept,
+            parsed: &mut super::super::Parsed::new(),
         };
         let (a, b) = (Path::new("/journal/a.db"), Path::new("/journal/b.db"));
         for (db, why) in [
@@ -825,6 +826,7 @@ mod tests {
                 log: &|_| {},
                 env: &|_| None,
                 kept: &mut kept,
+                parsed: &mut super::super::Parsed::new(),
             };
             let read = guarded(db, cx, || {
                 ran = true;

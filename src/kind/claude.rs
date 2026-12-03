@@ -2,12 +2,12 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use indexmap::IndexMap;
 use serde_json::Value;
 
-use super::{Cx, Read, Reader, TAIL, newest_session, tail};
+use super::{Cx, Read, Reader, newest_session, session_turn};
 use super::{Questions, Turn};
 use crate::herdr::Agent;
 
@@ -20,12 +20,23 @@ impl Reader for Claude {
         "CLAUDE_CONFIG_DIR"
     }
 
-    fn turn(&self, agent: &Agent, dir: &Path, _: &mut Cx) -> Read {
-        Ok(turn(agent, dir))
+    fn turn(&self, agent: &Agent, dir: &Path, cx: &mut Cx) -> Read {
+        let Some(path) = transcript(agent, dir) else {
+            return Ok(None);
+        };
+        let Ok(file) = fs::File::open(&path) else {
+            return Ok(None);
+        };
+        Ok(session_turn(&path, file, cx.parsed, parse))
     }
 
-    fn confined_turn(&self, dir: &Path, state: &Path, _: &mut Cx) -> Read {
-        Ok(newest_session(state, &dir.join("projects")).map(|text| parse(&text)))
+    fn confined_turn(&self, dir: &Path, state: &Path, cx: &mut Cx) -> Read {
+        Ok(newest_session(
+            state,
+            &dir.join("projects"),
+            cx.parsed,
+            parse,
+        ))
     }
 
     fn by_folder(&self, _: &Agent) -> bool {
@@ -33,25 +44,19 @@ impl Reader for Claude {
     }
 }
 
-/// What Claude did since the last prompt, from its transcript in `dir`,
-/// its own directory.
-fn turn(agent: &Agent, dir: &Path) -> Option<Turn> {
-    read_turn(agent, dir, TAIL)
-}
-
-/// `turn` from the last `tail` bytes of the transcript.
-fn read_turn(agent: &Agent, dir: &Path, bytes: u64) -> Option<Turn> {
+/// The transcript of the session herdr reports for `agent`, in `dir`, its
+/// own directory.
+fn transcript(agent: &Agent, dir: &Path) -> Option<PathBuf> {
     let session = agent.session.as_ref()?;
     if session.agent != agent.kind.label() || session.id.is_empty() {
         return None;
     }
     let projects = fs::read_dir(dir.join("projects")).ok()?;
-    let path = projects
+    projects
         .filter_map(std::result::Result::ok)
         .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
         .map(|e| e.path().join(format!("{}.jsonl", session.id)))
-        .find(|p| p.exists())?;
-    Some(parse(&tail(fs::File::open(path).ok()?, bytes)?))
+        .find(|p| p.exists())
 }
 
 fn flag(entry: &Value, name: &str) -> bool {
@@ -166,9 +171,20 @@ pub(super) fn parse(text: &str) -> Turn {
 mod tests {
     use super::*;
     use crate::herdr::{Session, Status};
-    use crate::kind::Kind;
+    use crate::kind::{Kind, TAIL, tail};
     use crate::testutil::TempDir;
     use serde_json::json;
+
+    /// What Claude did since the last prompt, from the transcript in `dir`.
+    fn turn(agent: &Agent, dir: &Path) -> Option<Turn> {
+        read_turn(agent, dir, TAIL)
+    }
+
+    /// `turn` from the last `bytes` of the transcript.
+    fn read_turn(agent: &Agent, dir: &Path, bytes: u64) -> Option<Turn> {
+        let file = fs::File::open(transcript(agent, dir)?).ok()?;
+        Some(parse(&tail(file, bytes)?))
+    }
 
     fn fruit() -> Value {
         json!([{"question": "Pick a fruit?", "header": "Fruit", "multiSelect": false,

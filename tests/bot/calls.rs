@@ -2344,6 +2344,39 @@ fn journal_times_the_progress_the_call_said_apart_from_the_answer() {
 }
 
 #[test]
+fn journal_times_sure_from_a_stop_after_the_agent_took_the_prompt() {
+    let mut t = timed_call_turn();
+    // herdr still shows the agent idle, and the record shows the turn before
+    t.advance(0.5);
+    t.poll();
+    t.advance(3.0);
+    t.said("wA:p1", &[("u2", "All tests pass.")], None);
+    t.clear_log();
+    t.poll();
+    let line = t.log_lines().join("\n");
+    assert!(line.contains(" end=3600 sure=0 "), "{line}");
+}
+
+#[test]
+fn journal_times_sure_from_a_stop_not_from_a_choice() {
+    let (mut t, rtc) = in_call();
+    voice(&mut t);
+    heard(&mut t, &rtc, 1, "run the tests");
+    asks(&mut t, Some(fruit()));
+    hear(&mut t, &rtc, 2, "Two.");
+    // herdr still shows the choice right after the answer
+    t.poll();
+    t.advance(2.0);
+    let answer = [("u1", "old answer"), ("u2", "Pear it is.")];
+    t.said("wA:p1", &answer, None);
+    t.set("wA:p1", "idle");
+    t.clear_log();
+    t.poll();
+    let line = t.log_lines().join("\n");
+    assert!(line.contains(" sure=0 "), "{line}");
+}
+
+#[test]
 fn call_turn_ends_in_the_poll_that_sees_the_agent_stop() {
     let (mut t, rtc) = in_call();
     let said = voice(&mut t);
@@ -2365,6 +2398,145 @@ fn call_turn_ends_in_the_poll_that_sees_the_agent_stop() {
         "{}",
         t.now() - stopped
     );
+}
+
+#[test]
+fn call_step_polls_herdr_while_the_call_waits_for_an_answer() {
+    let (mut t, rtc) = in_call();
+    let said = voice(&mut t);
+    heard(&mut t, &rtc, 1, "run the tests");
+    t.set("wA:p1", "working");
+    let before = t.herdr.calls().len();
+    step(&mut t, 0.1);
+    // The names of the workspaces are those of the last tick
+    assert_eq!(t.herdr.calls()[before..], [c(&["agent", "list"])]);
+    let polled = t.herdr.calls().len();
+    let answer = [("u1", "old answer"), ("u2", "All tests pass.")];
+    t.said("wA:p1", &answer, None);
+    t.set("wA:p1", "idle");
+    // A step soon after the last poll does not poll again
+    step(&mut t, 0.05);
+    assert_eq!((t.herdr.calls().len(), said.borrow().len()), (polled, 0));
+    step(&mut t, 0.05);
+    assert_eq!(texts(&said.borrow()), ["All tests pass."]);
+    // No turn waits: a step leaves herdr alone
+    let calls = t.herdr.calls().len();
+    step(&mut t, 0.1);
+    assert_eq!(t.herdr.calls().len(), calls);
+}
+
+#[test]
+fn call_step_leaves_the_turns_the_call_does_not_say_to_the_tick() {
+    let (mut t, rtc) = in_call();
+    voice(&mut t);
+    t.set("wB:p1", "idle");
+    let chat = t.spawn("wB:p1", "repo-wB");
+    t.tell_in(&chat, "check the mail");
+    t.tell("!attach repo-wA");
+    heard(&mut t, &rtc, 1, "run the tests");
+    t.set("wA:p1", "working");
+    t.set("wB:p1", "working");
+    t.poll();
+    t.said("wB:p1", &[("v1", "Checking the mail.")], None);
+    t.poll();
+    // herdr shows B idle; whether its progress is the answer is the tick's
+    // to tell
+    t.set("wB:p1", "idle");
+    let listed = t.herdr.did("list").len();
+    step(&mut t, 0.1);
+    step(&mut t, 0.1);
+    assert_eq!(t.herdr.did("list").len(), listed + 2);
+    let mut pending: Vec<&String> = t.bot.state().pending.keys().collect();
+    pending.sort();
+    assert_eq!(pending, ["wA:p1", "wB:p1"], "{:?}", t.in_chat(&chat).last());
+}
+
+#[test]
+fn turn_that_a_call_step_ends_is_not_reported_again_by_the_next_poll() {
+    let (mut t, rtc) = in_call();
+    voice(&mut t);
+    t.tell("!away on");
+    heard(&mut t, &rtc, 1, "run the tests");
+    t.set("wA:p1", "working");
+    t.poll();
+    // The agent took the prompt, and ends without a word
+    t.said("wA:p1", &[], None);
+    t.set("wA:p1", "idle");
+    step(&mut t, 0.1);
+    assert!(t.bot.state().pending.is_empty());
+    let posted = t.matrix.sent().len();
+    t.poll();
+    assert_eq!(t.matrix.sent().len(), posted, "{:?}", t.new_msgs().last());
+}
+
+#[test]
+fn call_step_polls_no_more_after_a_failed_poll_until_a_tick_polls() {
+    let (mut t, rtc) = in_call();
+    voice(&mut t);
+    heard(&mut t, &rtc, 1, "run the tests");
+    t.set("wA:p1", "working");
+    t.poll();
+    t.said(
+        "wA:p1",
+        &[("u1", "old answer"), ("u2", "Running them.")],
+        None,
+    );
+    let mut tmp = t.state_path().into_os_string();
+    tmp.push(".tmp");
+    fs::create_dir(&tmp).expect("mkdir");
+    let listed = t.herdr.did("list").len();
+    for _ in 0..10 {
+        step(&mut t, 0.1);
+    }
+    assert_eq!(t.herdr.did("list").len(), listed + 1);
+    fs::remove_dir(&tmp).expect("rmdir");
+    t.bot.tick().expect("tick");
+    let listed = t.herdr.did("list").len();
+    step(&mut t, 0.1);
+    assert_eq!(t.herdr.did("list").len(), listed + 1);
+}
+
+#[test]
+fn tick_right_after_a_call_step_poll_polls_with_its_listing() {
+    let (mut t, rtc) = in_call();
+    voice(&mut t);
+    t.set("wB:p1", "idle");
+    let chat = t.spawn("wB:p1", "repo-wB");
+    t.tell_in(&chat, "check the mail");
+    t.tell("!attach repo-wA");
+    heard(&mut t, &rtc, 1, "run the tests");
+    t.set("wA:p1", "working");
+    t.said("wB:p1", &[("v1", "No new mail.")], None);
+    step(&mut t, 0.1);
+    let listed = t.herdr.did("list").len();
+    t.advance(0.05);
+    t.bot.tick().expect("tick");
+    assert_eq!(t.herdr.did("list").len(), listed);
+    assert_eq!(
+        t.in_chat(&chat).last().map(String::as_str),
+        Some("No new mail.")
+    );
+    t.advance(0.05);
+    t.bot.tick().expect("tick");
+    assert_eq!(t.herdr.did("list").len(), listed + 1);
+}
+
+#[test]
+fn tick_after_a_call_step_ended_a_turn_polls_and_ends_the_typing() {
+    let (mut t, rtc) = in_call();
+    voice(&mut t);
+    heard(&mut t, &rtc, 1, "run the tests");
+    t.set("wA:p1", "working");
+    t.poll();
+    assert_eq!(t.matrix.typing().last(), Some(&true));
+    let answer = [("u1", "old answer"), ("u2", "All tests pass.")];
+    t.said("wA:p1", &answer, None);
+    t.set("wA:p1", "idle");
+    step(&mut t, 0.1);
+    assert!(t.bot.state().pending.is_empty());
+    t.advance(0.5);
+    t.bot.tick().expect("tick");
+    assert_eq!(t.matrix.typing().last(), Some(&false));
 }
 
 /// The wait of the bot's last sync, in ms.

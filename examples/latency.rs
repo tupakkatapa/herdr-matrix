@@ -1,9 +1,15 @@
 //! Bot-side latency of a turn's end: from a pi agent going idle with its
 //! answer written to the `PUT /send` of that answer. herdr and the
-//! homeserver are fakes; the homeserver holds `/sync` for its timeout and
-//! answers early after any `PUT`, as Synapse does for the bot's own typing.
+//! homeserver are fakes; each herdr call takes 8 ms, and the homeserver
+//! holds `/sync` for its timeout and answers early after any `PUT`, as
+//! Synapse does for the bot's own typing.
 //!
-//! `cargo run --example latency -- [turns]`
+//! With `call`, the bot is in a call in the chat, and the latency ends at
+//! the Say line of the answer's sentence to the call helper. The helper and
+//! the voice are fakes; the voice makes each sentence at once. The run also
+//! says how often the bot reads the helper's lines while the agent works.
+//!
+//! `cargo run --example latency -- [turns] [call]`
 
 use std::cell::RefCell;
 use std::fs;
@@ -14,15 +20,21 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use herdr_matrix::Result;
 use herdr_matrix::bot::{Bot, Deps};
+use herdr_matrix::helper::{
+    Calls, Command, ECHO_COUPLING, Helper, Keepalive, SILENCE, UNFINISHED_SILENCE,
+};
 use herdr_matrix::herdr::Herdr;
 use herdr_matrix::kind;
-use herdr_matrix::matrix::{Matrix, Source, SyncThreads};
+use herdr_matrix::matrix::{CALL_MEMBER, Matrix, Source, SyncThreads};
 use herdr_matrix::state::{State, Store};
+use herdr_matrix::worker::Worker;
+use herdr_matrix::{Error, Result};
 use serde_json::{Value, json};
 
 const OWNER: &str = "@o:e.org";
+const ROOM: &str = "!r:e.org";
+const SERVICE: &str = "https://lk.e.org";
 
 #[derive(Default)]
 struct Shared {
@@ -31,6 +43,14 @@ struct Shared {
     inbox: Vec<Value>,
     put_since_sync: bool,
     sends: Vec<(Instant, String)>,
+    /// When each Say line went to the call helper, and the sentence of its
+    /// wav
+    says: Vec<(Instant, String)>,
+    /// The longest and the total time between two reads of the helper's
+    /// lines while the agent works, and their count
+    gaps: (Duration, Duration, u32),
+    last_lines: Option<Instant>,
+    joined: bool,
     herdr_calls: usize,
     syncs: usize,
     typing: usize,
@@ -45,10 +65,15 @@ impl S {
     }
 }
 
+/// About what a call of herdr's command line takes: a process, and a
+/// request on its socket
+const HERDR_TAKES: Duration = Duration::from_millis(8);
+
 struct FakeHerdr(S);
 
 impl Herdr for FakeHerdr {
     fn run(&mut self, args: &[&str]) -> Result<(i32, String)> {
+        thread::sleep(HERDR_TAKES);
         let mut s = self.0.get();
         s.herdr_calls += 1;
         Ok(match (args[0], args.get(1).copied().unwrap_or_default()) {
@@ -86,7 +111,7 @@ impl FakeMatrix {
                     s.syncs += 1;
                     let events: Vec<Value> = s.inbox.drain(..).collect();
                     return json!({"next_batch": "n",
-                        "rooms": {"join": {"!r:e.org": {"timeline": {"events": events}}}}});
+                        "rooms": {"join": {ROOM: {"timeline": {"events": events}}}}});
                 }
             }
             thread::sleep(Duration::from_millis(2));
@@ -124,7 +149,7 @@ impl Matrix for FakeMatrix {
             return Ok(json!({"event_id": format!("$e{}", s.sends.len())}));
         }
         Ok(match path {
-            "/createRoom" => json!({"room_id": "!r:e.org"}),
+            "/createRoom" => json!({"room_id": ROOM}),
             "/account/whoami" => json!({"user_id": "@b:e.org"}),
             _ => json!({}),
         })
@@ -145,6 +170,93 @@ impl Matrix for FakeMatrix {
     fn next_txn(&mut self) -> String {
         format!("{:?}", Instant::now())
     }
+}
+
+/// A call helper that joins at once, and says each wav at once.
+struct FakeHelper {
+    s: S,
+    lines: Vec<String>,
+}
+
+impl Helper for FakeHelper {
+    fn lines(&mut self) -> Vec<String> {
+        let now = Instant::now();
+        let mut s = self.s.get();
+        if let Some(last) = s.last_lines.replace(now)
+            && s.status == "working"
+        {
+            let gap = now - last;
+            let (max, total, count) = &mut s.gaps;
+            *max = (*max).max(gap);
+            *total += gap;
+            *count += 1;
+        }
+        std::mem::take(&mut self.lines)
+    }
+
+    fn running(&mut self) -> bool {
+        true
+    }
+
+    fn send(&mut self, command: &Command) -> std::io::Result<()> {
+        if let Command::Say(path) = command {
+            let sentence = String::from_utf8_lossy(&fs::read(path)?).into_owned();
+            self.s.get().says.push((Instant::now(), sentence));
+            self.lines
+                .push(json!({"event": "said", "path": path}).to_string());
+        }
+        Ok(())
+    }
+
+    fn stop(&mut self) {}
+}
+
+struct NoFailures;
+
+impl Keepalive for NoFailures {
+    fn failures(&mut self) -> Vec<Error> {
+        Vec::new()
+    }
+}
+
+/// What puts the bot in a call: the fake helper, and a fake voice that
+/// wakes the loop with each sentence.
+fn calls(s: &S, deps: &mut Deps, wake: &mpsc::Sender<()>) {
+    let started = s.clone();
+    deps.calls = Some(Calls {
+        service: SERVICE.into(),
+        post: Box::new(|_, _| Ok(json!({"url": "wss://sfu.e.org", "jwt": "J"}))),
+        start: Box::new(move |_| {
+            started.get().joined = true;
+            let joined = json!({"event": "joined", "room": ROOM, "identity": "@b:e.org:CALL",
+                "end_ms": 700, "max_ms": 60000});
+            Ok(Box::new(FakeHelper {
+                s: started.clone(),
+                lines: vec![joined.to_string()],
+            }) as Box<dyn Helper>)
+        }),
+        keep: Box::new(|_, _| Box::new(NoFailures)),
+        silence: SILENCE,
+        unfinished_silence: UNFINISHED_SILENCE,
+        echo_coupling: ECHO_COUPLING,
+    });
+    deps.voice = Some(Box::new(Worker::spawn(
+        wake.clone(),
+        || |sentence: String| (Ok((sentence.into_bytes(), 1000)), 0.0),
+        |why| (Err(Error::Tool(why)), 0.0),
+    )));
+}
+
+/// The owner's membership of a call in the chat.
+fn member() -> Value {
+    json!({"type": CALL_MEMBER, "state_key": format!("_{OWNER}_PHONE_m.call"),
+        "sender": OWNER, "event_id": "$call", "origin_server_ts": now_ms(),
+        "content": {"application": "m.call", "call_id": "", "scope": "m.room",
+            "device_id": "PHONE",
+            "focus_active": {"type": "livekit", "focus_selection": "oldest_membership"},
+            "foci_preferred": [{"type": "livekit", "livekit_service_url": SERVICE,
+                "livekit_alias": ROOM}],
+            "expires": 14_400_000, "m.call.intent": "audio"}})
 }
 
 /// A line of a pi session file.
@@ -170,9 +282,18 @@ fn now_ms() -> u128 {
 }
 
 /// Runs `turns` turns of a pi agent, each after a random 0.8 to 4.3 s of
-/// work, and prints the latency and the calls of each.
-fn drive(s: &S, session: &Path, turns: usize) {
+/// work, and prints the latency and the calls of each; in a call when
+/// `call`.
+fn drive(s: &S, session: &Path, turns: usize, call: bool) {
     thread::sleep(Duration::from_secs(4));
+    if call {
+        s.get().inbox.push(member());
+        while !s.get().joined {
+            thread::sleep(Duration::from_millis(2));
+        }
+        thread::sleep(Duration::from_secs(2));
+    }
+    let end = if call { "first Say" } else { "PUT /send" };
     let mut latencies = Vec::new();
     let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
     for k in 1..=turns {
@@ -197,15 +318,19 @@ fn drive(s: &S, session: &Path, turns: usize) {
             (Instant::now(), s.herdr_calls, s.syncs, s.typing)
         };
         let posted = loop {
-            if let Some((at, _)) = s.get().sends.iter().find(|(_, b)| *b == want) {
-                break *at;
+            let s = s.get();
+            let said = if call { &s.says } else { &s.sends };
+            let at = said.iter().find(|(_, b)| *b == want).map(|(at, _)| *at);
+            if let Some(at) = at {
+                break at;
             }
+            drop(s);
             thread::sleep(Duration::from_millis(1));
         };
         let ms = (posted - idle).as_millis();
         let now = s.get();
         println!(
-            "turn {k}: idle -> PUT /send {ms:>5} ms (herdr calls {}, syncs {}, typing PUTs {})",
+            "turn {k}: idle -> {end} {ms:>5} ms (herdr calls {}, syncs {}, typing PUTs {})",
             now.herdr_calls - calls,
             now.syncs - syncs,
             now.typing - typing,
@@ -224,12 +349,21 @@ fn drive(s: &S, session: &Path, turns: usize) {
         "totals: herdr calls {}, syncs {}, typing PUTs {}",
         s.herdr_calls, s.syncs, s.typing
     );
+    let (max, total, count) = s.gaps;
+    if count > 0 {
+        println!(
+            "helper lines read while the agent works: every {} ms on average, {} ms apart at most",
+            (total / count).as_millis(),
+            max.as_millis(),
+        );
+    }
 }
 
 fn main() {
     let turns: usize = std::env::args()
         .nth(1)
         .map_or(10, |n| n.parse().expect("a number of turns"));
+    let call = std::env::args().nth(2).is_some_and(|a| a == "call");
     let dir = std::env::temp_dir().join(format!("herdr-matrix-latency-{}", std::process::id()));
     let home = dir.join("home");
     let session = home.join(".pi/agent/sessions/--w-a--/s.jsonl");
@@ -244,9 +378,12 @@ fn main() {
     let (wake, woken) = mpsc::channel();
     let syncs = {
         let s = s.clone();
-        SyncThreads::new(Arc::new(move || Box::new(FakeMatrix(s.clone()))), wake)
+        SyncThreads::new(
+            Arc::new(move || Box::new(FakeMatrix(s.clone()))),
+            wake.clone(),
+        )
     };
-    let deps = Deps {
+    let mut deps = Deps {
         owner: OWNER.into(),
         herdr: Box::new(FakeHerdr(s.clone())),
         answer: {
@@ -257,6 +394,9 @@ fn main() {
         files: dir.join("files"),
         ..Deps::default()
     };
+    if call {
+        calls(&s, &mut deps, &wake);
+    }
     let bot = RefCell::new(Bot::new(
         Box::new(FakeMatrix(s.clone())),
         Box::new(syncs),
@@ -266,7 +406,7 @@ fn main() {
     ));
     let driver = {
         let s = s.clone();
-        thread::spawn(move || drive(&s, &session, turns))
+        thread::spawn(move || drive(&s, &session, turns, call))
     };
     let (started, stop) = (Instant::now(), AtomicBool::new(false));
     herdr_matrix::app::serve(
