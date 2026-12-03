@@ -4,8 +4,9 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::time::Duration;
 
-use super::{CUE_LONGEST, Kept, NOT_QUIET, Of, Saying, output_near};
+use super::{CUE_LONGEST, ECHO_AFTER, Kept, NOT_QUIET, Of, Saying, output_near, stamp};
 use crate::Result;
 use crate::bot::poll::{GONE_AFTER, GONE_POLLS};
 use crate::bot::{Bot, Keyword, To, due};
@@ -17,13 +18,15 @@ use crate::voice::{Heard, Pause, Runs};
 /// What keyword mode keeps of the window of a call: the agents that got a
 /// prompt of the window, whose answer the call did not say whole yet; true
 /// from the wake until the helper wrote the utterance it started; the job
-/// of that utterance, until whisper heard it; the pane of the agent whose
-/// keyword the helper has, none for no agent; and while that agent is
-/// missing from the listing, how many looks and since when.
+/// of that utterance, until whisper heard it; true from a wake on the
+/// bot's own output until the helper slept again; the pane of the agent
+/// whose keyword the helper has, none for no agent; and while that agent
+/// is missing from the listing, how many looks and since when.
 #[derive(Default)]
 pub(super) struct Window {
     pub(super) asked: BTreeSet<String>,
     pub(super) woke: bool,
+    pub(super) echo: bool,
     pub(super) wake: Option<u64>,
     pub(super) agent: Option<String>,
     pub(super) missing: Option<(u32, f64)>,
@@ -136,6 +139,20 @@ pub(super) fn strip_heard(
     keyword.is_some_and(|keyword| strip(heard, keyword, woke))
 }
 
+/// How long after the bot stopped playing a wake may be the echo of what
+/// it played
+const WAKE_ECHO: Duration = Duration::from_millis(1500);
+
+/// True when `at`, the time of a wake, is in a span of `outputs`, or
+/// `WAKE_ECHO` after the bot stopped playing it, `ECHO_AFTER` before the
+/// end of the span.
+fn echo_woke(outputs: &[(f64, f64)], at: f64) -> bool {
+    let after = WAKE_ECHO.as_secs_f64() - ECHO_AFTER.as_secs_f64();
+    outputs
+        .iter()
+        .any(|&(start, end)| start <= at && at <= end + after)
+}
+
 /// True for a line of the helper on the window of keyword mode.
 pub(super) fn of_window(event: &Event) -> bool {
     matches!(
@@ -245,7 +262,9 @@ impl Bot {
     /// or `call spotter failed` and the error. The sleep plays its tone
     /// from now. The wake plays its tone too, but in the utterance that
     /// the owner's keyword starts: it opens no span, as the spotter does
-    /// not hear while the call plays.
+    /// not hear while the call plays. A wake on what a call played, or on
+    /// its echo, is no keyword of the owner: the call sleeps again at once,
+    /// and what it heard until then is dropped.
     pub(super) fn window_line(&mut self, room: &str, at: &str, event: &Event) {
         if let Event::SpotterFailed { message } = event {
             self.log(&format!("{at} call spotter failed: {message}"));
@@ -253,11 +272,21 @@ impl Bot {
             return;
         }
         let now = self.now();
+        let echo = match event {
+            Event::Woke { at } => echo_woke(&self.outputs(), stamp(*at, now).unwrap_or(now)),
+            _ => false,
+        };
         if let Some(joined) = self.rtc.joined.get_mut(room) {
-            joined.window.woke = matches!(event, Event::Woke { .. });
-            if !joined.window.woke {
+            joined.window.woke = matches!(event, Event::Woke { .. }) && !echo;
+            joined.window.echo = echo;
+            if !matches!(event, Event::Woke { .. }) {
                 joined.plays(now, now + CUE_LONGEST.as_secs_f64());
             }
+        }
+        if echo {
+            self.tell_helper(room, &Command::Sleep);
+            self.log(&format!("{at} call woke on its own output"));
+            return;
         }
         let line = match event {
             Event::Slept { why } => {
@@ -412,6 +441,7 @@ impl Bot {
         let agent = self.call_agent(room);
         if let Some(joined) = self.rtc.joined.get_mut(room) {
             joined.window.agent = agent;
+            joined.window.echo = false;
         }
         self.tell_helper(room, &Command::Listen(listen, tokens));
     }

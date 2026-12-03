@@ -2165,7 +2165,8 @@ impl Bot {
     /// utterances it hears, and `heard_utterance` acts on what it heard.
     /// The utterance ended when the helper stamped, else the silence that
     /// ends an utterance before `read`. A path that is not a regular file
-    /// in the call's directory, such as a symlink, is refused.
+    /// in the call's directory, such as a symlink, is refused. An utterance
+    /// of a wake on the bot's own output is dropped unheard.
     fn heard(&mut self, room: &str, heard: Event, read: f64) {
         let Event::Heard { path, ms, end, at } = heard else {
             return;
@@ -2186,6 +2187,13 @@ impl Bot {
                 path.display(),
                 dir.display()
             ));
+            self.barge_in_over(room, false);
+            return;
+        }
+        if joined.window.echo {
+            if let Err(err) = files::remove(&path) {
+                self.log(&format!("error: {}: {err}", path.display()));
+            }
             self.barge_in_over(room, false);
             return;
         }

@@ -928,3 +928,119 @@ fn open_said_in_one_call_is_refused_while_another_plays() {
         assert_eq!(refused, played, "{played}: {:?}", t.in_chat(&chat));
     }
 }
+
+/// The `woke` line of a wake at `at` on the test's clock.
+fn woke_at(at: f64) -> String {
+    json!({"event": "woke", "at": at * 1000.0}).to_string()
+}
+
+/// In a call in keyword mode, the call says the answer to a typed prompt,
+/// which ends with the keyword; when it stopped.
+fn said_answer(t: &mut T, rtc: &Rc<RefCell<Rtc>>) -> f64 {
+    voice(t);
+    rtc.borrow_mut().plays = true;
+    t.tell("and the docs");
+    t.advance(10.0);
+    t.sync();
+    answers(t, &[("u2", "Done. Ask Nora.")]);
+    assert_eq!(says(rtc), 1, "the call says the answer");
+    let stopped = t.now();
+    t.sync();
+    stopped
+}
+
+/// The call slept again on the line of the bot.
+fn slept_for_the_bot(rtc: &Rc<RefCell<Rtc>>) {
+    let line = json!({"event": "slept", "why": "bot"});
+    rtc.borrow_mut().lines.push(line.to_string());
+}
+
+#[test]
+fn wake_on_the_echo_of_the_call_sleeps_at_once_and_nothing_is_heard() {
+    // 0.9 s or 1.4 s after the call stopped; the utterance of the wake
+    // comes after the sleep went, or in the same look as the wake
+    for (after, same_look) in [(0.9, false), (0.9, true), (1.4, false)] {
+        let case = format!("{after} {same_look}");
+        let (mut t, rtc) = in_keyword_call();
+        let stopped = said_answer(&mut t, &rtc);
+        t.advance(after);
+        let (wavs, prompts) = (t.heard.borrow().len(), t.prompts());
+        rtc.borrow_mut().lines.push(woke_at(stopped + after));
+        if !same_look {
+            t.sync();
+            assert!(
+                rtc.borrow().sent.contains(&fixture_value("sleep")),
+                "{case}: {:?}",
+                rtc.borrow().sent
+            );
+        }
+        let wav = hear(&mut t, &rtc, 2, "Hey Nora, run the tests.");
+        slept_for_the_bot(&rtc);
+        t.advance(3.0);
+        t.sync();
+        assert!(
+            rtc.borrow().sent.contains(&fixture_value("sleep")),
+            "{case}"
+        );
+        assert!(!wav.exists(), "{case}");
+        assert_eq!(t.heard.borrow().len(), wavs, "{case}");
+        assert_eq!(t.prompts(), prompts, "{case}");
+        let room = t.room.clone();
+        let logged = t.log_lines();
+        assert!(
+            logged.contains(&format!("{room} call woke on its own output")),
+            "{case}: {logged:?}"
+        );
+        assert!(!logged.contains(&format!("{room} call woke")), "{case}");
+        // Once it slept, what it writes is heard: a window that an answer
+        // opens has no wake
+        heard(&mut t, &rtc, 3, "Hey Nora, run the tests.");
+        let last = t.prompts().last().cloned().unwrap_or_default();
+        assert!(last.ends_with(" run the tests."), "{case}: {last}");
+    }
+}
+
+#[test]
+fn mode_change_after_a_wake_on_the_echo_hears_again() {
+    let (mut t, rtc) = in_keyword_call();
+    let stopped = said_answer(&mut t, &rtc);
+    t.advance(0.9);
+    rtc.borrow_mut().lines.push(woke_at(stopped + 0.9));
+    t.sync();
+    t.tell("!listen open");
+    heard(&mut t, &rtc, 2, "Run the tests.");
+    let last = t.prompts().last().cloned().unwrap_or_default();
+    assert!(last.ends_with(" Run the tests."), "{last}");
+}
+
+#[test]
+fn wake_2_s_after_the_call_stopped_is_heard() {
+    let (mut t, rtc) = in_keyword_call();
+    let stopped = said_answer(&mut t, &rtc);
+    t.advance(2.0);
+    rtc.borrow_mut().lines.push(woke_at(stopped + 2.0));
+    heard(&mut t, &rtc, 2, "Hey Nora, run the tests.");
+    assert!(!rtc.borrow().sent.contains(&fixture_value("sleep")));
+    assert!(
+        t.prompts()
+            .last()
+            .is_some_and(|p| p.ends_with(" run the tests."))
+    );
+    let woke = format!("{} call woke", t.room);
+    assert!(t.log_lines().contains(&woke), "{:?}", t.log_lines());
+}
+
+#[test]
+fn wake_while_the_music_plays_sleeps_at_once() {
+    let (mut t, rtc) = in_keyword_call();
+    rtc.borrow_mut().sent.clear();
+    super::music::playing(&mut t, &rtc);
+    t.advance(30.0);
+    rtc.borrow_mut().lines.push(woke_at(t.now()));
+    hear(&mut t, &rtc, 1, "Hey Nora, run the tests.");
+    assert!(rtc.borrow().sent.contains(&fixture_value("sleep")));
+    slept_for_the_bot(&rtc);
+    t.advance(3.0);
+    t.sync();
+    assert!(t.prompts().is_empty(), "{:?}", t.prompts());
+}
