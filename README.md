@@ -192,6 +192,7 @@ Calls are experimental. The bot joins a call that you start in Element X, hears 
        livekitServiceUrl = "https://matrix-rtc.example.org/livekit/jwt";
        silence = 1.5; # optional: the pause in seconds that does not end your turn
        unfinishedSilence = 3; # optional: the same, after words with no full stop
+       echoCoupling = -15; # optional: how far below the bot its echo comes back, in dB
      };
      record = { # optional: a local record of each turn
        enable = true;
@@ -214,6 +215,7 @@ Calls are experimental. The bot joins a call that you start in Element X, hears 
 ## For the agent
 
 [`docs/guide.md`](docs/guide.md) tells an agent how the chat works: what `[Matrix]` means, how to answer and to ask in the chat, the notes of the bot, and the commands `herdr-matrix send`, `react`, `chats` and `guide`.
+The marks after `[Matrix]` tell the agent two facts. `[voice]` means that the words are a transcript: the agent confirms a word that changes what it does. `[spoken]` and `[call]` mean that you hear the answer.
 `herdr-matrix guide` prints it.
 To give it to an agent, see [Agent guide](docs/REFERENCE.md#agent-guide).
 

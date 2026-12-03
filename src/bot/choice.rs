@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 
 use serde_json::{Value, json};
 
+use super::call::Of;
 use super::{Bot, CHOICE_LINES, Post, RETRY_MAX, SENT_MAX, To};
 use crate::Result;
 use crate::commands::{KEY_HINT, NUMBER_KEYS, keycap};
@@ -198,7 +199,7 @@ impl Bot {
                 .attached(how.agents)
                 .is_some_and(|x| x.pane_id == a.pane_id)
         {
-            self.call_say(how.chat, &shown.read_out());
+            self.call_say(how.chat, &shown.read_out(), &Of::Bot);
         }
         self.show_choice(&a.pane_id, events, shown, how.chat)
     }
@@ -208,7 +209,7 @@ impl Bot {
     pub(super) fn read_out(&mut self, a: &Agent, chat: Option<&Chat>) -> Result<()> {
         let turn = self.turn(a);
         let shown = self.shown_now(a, &turn)?;
-        self.call_say(chat, &shown.read_out());
+        self.call_say(chat, &shown.read_out(), &Of::Bot);
         Ok(())
     }
 

@@ -624,7 +624,7 @@ impl Bot {
         let slash = prompt.text.starts_with('/');
         let aloud = !slash && self.aloud(a, chat.as_ref());
         let text = if aloud {
-            format!("{CALL} {}", prompt.text)
+            format!("{CALL}\n{}", prompt.text)
         } else {
             prompt.text.clone()
         };

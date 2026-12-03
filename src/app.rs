@@ -58,6 +58,8 @@ pub struct Settings {
     /// agent, and the same after a text that ends with no full stop
     pub call_silence: Duration,
     pub call_unfinished_silence: Duration,
+    /// How far below what the call plays its echo can be heard, in dB
+    pub call_echo_coupling: f64,
     /// The local record of the turns; none keeps none
     pub record: Option<Record>,
 }
@@ -86,6 +88,7 @@ impl fmt::Debug for Settings {
             .field("call_service", &self.call_service)
             .field("call_silence", &self.call_silence)
             .field("call_unfinished_silence", &self.call_unfinished_silence)
+            .field("call_echo_coupling", &self.call_echo_coupling)
             .field("record", &self.record)
             .finish()
     }
@@ -220,6 +223,7 @@ pub fn settings(env: &dyn Fn(&str) -> Option<String>) -> Result<Settings> {
         ));
     }
     let (call_silence, call_unfinished_silence) = call_silences(env)?;
+    let call_echo_coupling = echo_coupling(env)?;
     let record = record(env)?;
     let token = match env("HERDR_MATRIX_TOKEN") {
         None if env("CREDENTIALS_DIRECTORY").is_some() => credential(env, "token")?,
@@ -263,6 +267,7 @@ pub fn settings(env: &dyn Fn(&str) -> Option<String>) -> Result<Settings> {
         call_service,
         call_silence,
         call_unfinished_silence,
+        call_echo_coupling,
         record,
     })
 }
@@ -331,6 +336,27 @@ fn call_silences(env: &dyn Fn(&str) -> Option<String>) -> Result<(Duration, Dura
         ));
     }
     Ok((done, unfinished))
+}
+
+/// How far below what the call plays its echo can be heard, in dB.
+///
+/// # Errors
+/// When it is not a number from `ECHO_COUPLING_MIN` to `ECHO_COUPLING_MAX`.
+fn echo_coupling(env: &dyn Fn(&str) -> Option<String>) -> Result<f64> {
+    let name = "HERDR_MATRIX_CALL_ECHO_COUPLING";
+    let Some(db) = env(name).filter(|s| !s.is_empty()) else {
+        return Ok(helper::ECHO_COUPLING);
+    };
+    db.parse()
+        .ok()
+        .filter(|db| (helper::ECHO_COUPLING_MIN..=helper::ECHO_COUPLING_MAX).contains(db))
+        .ok_or_else(|| {
+            Error::Setting(format!(
+                "{name} {db} is not dB from {} to {}",
+                helper::ECHO_COUPLING_MIN,
+                helper::ECHO_COUPLING_MAX
+            ))
+        })
 }
 
 /// The bot as the service's environment sets it up. The
@@ -406,6 +432,7 @@ pub fn from_env(env: &dyn Fn(&str) -> Option<String>) -> Result<Bot> {
             }),
             silence: s.call_silence,
             unfinished_silence: s.call_unfinished_silence,
+            echo_coupling: s.call_echo_coupling,
         });
     }
     let store = Store::new(s.state_path);
@@ -748,6 +775,30 @@ mod tests {
                     .into()
             )
         );
+    }
+
+    #[test]
+    fn call_echo_coupling_is_db_from_minus_40_to_0() {
+        let dir = TempDir::new();
+        let coupling = |db: &str| {
+            let env = env(
+                dir.path(),
+                &[("HERDR_MATRIX_CALL_ECHO_COUPLING", db.into())],
+            );
+            settings(&|k| env.get(k).cloned())
+                .map(|s| s.call_echo_coupling)
+                .map_err(|err| err.to_string())
+        };
+        assert_eq!(coupling(""), Ok(-15.0));
+        assert_eq!(coupling("-20.000000"), Ok(-20.0));
+        assert_eq!(coupling("0"), Ok(0.0));
+        assert_eq!(
+            coupling("5"),
+            Err("HERDR_MATRIX_CALL_ECHO_COUPLING 5 is not dB from -40 to 0".into())
+        );
+        for bad in ["-41", "NaN", "loud"] {
+            assert!(coupling(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

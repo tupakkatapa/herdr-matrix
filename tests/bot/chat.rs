@@ -219,7 +219,7 @@ fn other_agent_says_how_to_answer() {
 fn text_prompts_the_only_agent() {
     let mut t = T::new();
     t.prompted("Hello");
-    assert_eq!(t.herdr.raw_prompts(), ["[Matrix] Hello"]);
+    assert_eq!(t.herdr.raw_prompts(), ["[Matrix]\nHello"]);
 }
 
 #[test]

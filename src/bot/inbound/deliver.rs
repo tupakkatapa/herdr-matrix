@@ -9,7 +9,9 @@ use serde_json::Value;
 use super::helpers::{plain_words, quoted};
 use super::{Delivery, Holder, How, Kept, Message, Unsent};
 use crate::bot::poll::{Expect, Reached};
-use crate::bot::{Bot, CALL, MARK, REPLY_HINT, SENT_MAX, SPOKEN, To, herdr_failed, not_running};
+use crate::bot::{
+    Bot, CALL, MARK, REPLY_HINT, SENT_MAX, SPOKEN, To, VOICE, herdr_failed, not_running,
+};
 use crate::commands::{KEY_HINT, KEYS, NUMBER_KEYS, named, typed_key};
 use crate::herdr::{self, Agent, Herdr, Status};
 use crate::kind::{self, Turn};
@@ -349,21 +351,16 @@ impl Bot {
                 return Ok(false);
             }
         }
-        let mark = self.mark(kind, self.aloud(a, chat));
+        let (marked, cut) = match (kind, &written) {
+            (Delivery::Key, _) | (Delivery::Answer, Some(_)) => (String::new(), false),
+            _ => self.marked(a, kind, text, chat, quote),
+        };
         let asked = self.now();
         let herdr = self.deps.herdr.as_mut();
         let sent = match (kind, written) {
             (Delivery::Key, _) => herdr::send_keys(herdr, pane, &key),
             (Delivery::Answer, Some(entry)) => write_answer(herdr, pane, &entry, text),
-            _ => {
-                // Tells the agent where the owner reads; a slash command stays bare
-                let marked = match quote {
-                    _ if text.starts_with('/') => text.to_owned(),
-                    Some(quote) => format!("{mark} {text}\n\n{quote}"),
-                    None => format!("{mark} {text}"),
-                };
-                herdr::prompt(herdr, pane, &marked)
-            }
+            _ => herdr::prompt(herdr, pane, &marked),
         };
         match sent {
             Err(Error::Herdr(out)) => {
@@ -379,8 +376,41 @@ impl Bot {
             }
             other => other?,
         }
+        if cut {
+            self.call_cut_told(chat);
+        }
         self.delivered(a, &turn, message, kind, screen, asked)?;
         Ok(true)
+    }
+
+    /// The prompt for `a` of `text`, which came as `kind`, with `quote`
+    /// under it, and true when it tells where a call cut the last answer
+    /// of `a`. Its first line, the mark, tells the agent where the owner
+    /// reads, and that cut; the owner's text starts on the next line, so
+    /// it cannot forge the mark. A slash command stays bare.
+    fn marked(
+        &self,
+        a: &Agent,
+        kind: Delivery,
+        text: &str,
+        chat: Option<&Chat>,
+        quote: Option<&str>,
+    ) -> (String, bool) {
+        if text.starts_with('/') {
+            return (text.to_owned(), false);
+        }
+        let mut mark = self.mark(kind, self.aloud(a, chat));
+        let cut = Some(&mark)
+            .filter(|mark| mark.ends_with(CALL))
+            .and_then(|_| self.call_cut(chat, &a.pane_id));
+        if let Some(cut) = &cut {
+            mark = format!("{mark} {cut}");
+        }
+        let marked = match quote {
+            Some(quote) => format!("{mark}\n{text}\n\n{quote}"),
+            None => format!("{mark}\n{text}"),
+        };
+        (marked, cut.is_some())
     }
 
     /// What follows `message` that reached `a` as `kind`, while `a` waited
@@ -526,16 +556,21 @@ impl Bot {
     }
 
     /// The mark of a prompt from the chat that reaches the agent as `kind`:
-    /// [`MARK`], and [`CALL`] when its answer is said in a call, one it
-    /// came from or one it is `aloud` in, else [`SPOKEN`] when its answer
-    /// is spoken in the chat.
+    /// [`MARK`], [`VOICE`] for a transcript, then [`CALL`] when its answer
+    /// is said in a call, one it came from or one it is `aloud` in, else
+    /// [`SPOKEN`] when its answer is spoken in the chat.
     pub(super) fn mark(&self, kind: Delivery, aloud: bool) -> String {
-        match () {
-            () if self.deps.speak.is_none() => MARK.to_owned(),
-            () if kind == Delivery::Call || aloud => format!("{MARK} {CALL}"),
-            () if self.spoken(kind) => format!("{MARK} {SPOKEN}"),
-            () => MARK.to_owned(),
+        let voiced = self.deps.speak.is_some();
+        let mut marks = vec![MARK];
+        if matches!(kind, Delivery::Voice | Delivery::Call) {
+            marks.push(VOICE);
         }
+        if voiced && (kind == Delivery::Call || aloud) {
+            marks.push(CALL);
+        } else if voiced && self.spoken(kind) {
+            marks.push(SPOKEN);
+        }
+        marks.join(" ")
     }
 
     /// The text of event `id` as a quote; none when it has no text. It is

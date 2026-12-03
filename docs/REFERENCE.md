@@ -24,7 +24,19 @@ The detailed rules of the bot. [README.md](../README.md) explains the model and 
 ## Messages and answers
 
 - The bot puts `[Matrix]` before each message, so that the agent answers for a phone. The [agent guide](#agent-guide) tells the agent what the prefix means. A message that starts with `/` goes without it, as a Claude Code slash command.
-- With `speak.enable`, the prefix is `[Matrix] [call]` when a call says the answer: what you say in the call, and a typed message, a voice message or a note to the agent of the call's chat. It is `[Matrix] [spoken]` when the answer also comes as a voice message: after `!speak on`, and for a voice message after `!speak voice`. When a call ends before the turn does, `!speak` decides. See [Spoken answers](#spoken-answers) and [Speaking](#speaking).
+- The prefix is the first line of the prompt, and only the bot writes it. Your text starts on the next line. So a mark that you write, or say, stays in your text.
+- Marks after `[Matrix]` tell the agent two facts, each by its own mark. `[voice]` says how the words came: as a transcript of a voice message, or of what you said in a call. `[spoken]` or `[call]` says how the answer goes:
+
+  | Prefix | The words | The answer |
+  |---|---|---|
+  | `[Matrix]` | Typed | Text |
+  | `[Matrix] [voice]` | A voice message, transcribed | Text |
+  | `[Matrix] [spoken]` | Typed | Text and a voice message |
+  | `[Matrix] [voice] [spoken]` | A voice message, transcribed | Text and a voice message |
+  | `[Matrix] [call]` | Typed, or a note, to the agent of the call's chat | Said in the call |
+  | `[Matrix] [voice] [call]` | Said in the call, or a voice message to the agent of the call's chat | Said in the call |
+
+- The answer is a voice message after `!speak on`, and for a voice message after `!speak voice`. When a call ends before the turn does, `!speak` decides. `[spoken]` and `[call]` need `speak.enable`: without it, no answer is heard, and what you say in a call has `[Matrix] [voice]` alone. See [Spoken answers](#spoken-answers) and [Speaking](#speaking).
 - A slash command that gives no answer in the transcript shows the agent's screen, under the line `Keys work on this screen: write esc or enter.`
   - While that screen is up, a message that is one key with a name goes to the agent as that key. The keys are `esc`, `enter`, `tab`, `space`, `up`, `down`, `left` and `right`. A word for a key (`escape`, `cancel`) works too, also spoken.
   - When the screen has numbered options, the bot shows them as a [choice](#choices). A tap or a number picks one, and `y` and `n` go as keys too. Without numbered options, a number, `y` and `n` go as prompts.
@@ -358,6 +370,7 @@ programs.herdr.matrix.call = {
   livekitServiceUrl = "https://matrix-rtc.example.org/livekit/jwt"; # default: null
   silence = 1.5; # the pause in seconds that does not end a turn; default: 1.5
   unfinishedSilence = 3; # the same when it ends with no full stop; default: 3
+  echoCoupling = -15; # how far below what the bot plays its echo comes back, in dB; default: -15
 };
 ```
 
@@ -378,7 +391,7 @@ programs.herdr.matrix.call = {
 - The bot leaves the call in these cases:
   - You hang up, or your membership expires.
   - The chat ends.
-  - The helper leaves the room or exits a second time. The first time, while you are in the call, the bot starts a new helper 3 s later, and says nothing. The journal says `<room or pane> call: the helper left; it starts again`.
+  - The helper leaves the room or exits a second time. The first time, while you are in the call, the bot starts a new helper 3 s later, and says nothing in the call. The answers that the helper did not say whole go to the chat. The journal says `<room or pane> call: the helper left; it starts again`.
   - The bot loses its membership.
   - Anyone beside you is in the call.
   - No one else is in the call for 2 minutes.
@@ -407,7 +420,7 @@ programs.herdr.matrix.call = {
 - whisper hears each utterance when it ends, with the settings of [Voice model](#voice-model), the vocabulary too. It hears the wav of the helper whole: ffmpeg neither converts it nor cuts it at its pauses, as the helper already did. The bot refuses a recording larger than 64 MiB, a voice message too, and copies no more of it. Without transcription, the bot hears nothing in the call, and the journal says `<room or pane> call: no transcriber; nothing said in it is heard` once a call.
 - The bot drops these utterances without a notice:
   - An utterance without words, such as `[BLANK_AUDIO]` or `(silence)`.
-  - Its own voice that came back through your microphone: an utterance of two words or more that holds only words of what the bot says, or said up to 1 s before the utterance ended. The journal says `<room or pane> call heard its own voice`. One word is never taken for its own voice.
+  - Its own voice that came back through your microphone: an utterance of two words or more that holds only words of what the bot says, or said up to 1 s before the utterance ended. The journal says `<room or pane> call heard its own voice`. One word is taken for its own voice only after the helper stopped the bot, when it is a word of the sentence that the helper stopped.
   - One word that only shows that you listen, while the agent waits on no choice: "mm-hm", "mhm", "mm", "hmm" or "uh-huh". While the call plays something of the bot, also "okay", "ok" or "yeah". The journal says `<room or pane> call heard a filler`.
 - The bot keeps the text until you are silent, and then gives it to the agent:
   - `call.silence` (1.5 s) is the pause that does not end a turn. The bot waits `call.silence` from the end of your last utterance.
@@ -448,7 +461,7 @@ programs.herdr.matrix.call = {
 ### Speaking
 
 - While the bot is in a call, the call says the last message of each turn that a prompt to the agent of its chat starts: what you say, a typed message, a voice message, a note of the bot (a reaction, a correction) and a [prompt from the machine](#prompts-from-the-machine). In the main chat, this holds for the attached agent.
-- That prompt starts with `[Matrix] [call]`, or `[call]` for a prompt from the machine. The bot marks the prompt when it reaches the agent. From then on, the turn belongs to the call.
+- That prompt starts with `[Matrix] [call]`, `[Matrix] [voice] [call]` for what you said, or `[call]` for a prompt from the machine. The bot marks the prompt when it reaches the agent. From then on, the turn belongs to the call.
 - In a turn that you start in the call or type while it is up, the call also says the first progress message. It says it as soon as the record shows a tool call after it that has not returned yet, as for Claude Code and OpenCode. Else it says it when the next message comes, or 20 s after the message while the agent works, as for pi, whose record shows no tool call that waits. When the turn ends on that message, the call says "Done." in place of it. The chat shows that message as it shows other progress. When the chat hides it and the call does not say all of it, the chat shows it as it shows such a last message. A turn of a prompt from the machine says no progress.
 - The call also says the last message of a turn that started outside the bot, such as a prompt typed at the desk, at a quiet moment after "Outside the call:". The bot takes the last message once two polls in a row after the end show it, as herdr may tell the end before the agent wrote it. When the speech leaves part of it out, or you speak over the bot, or the call ends before the bot said it, the chat shows it as a quiet notice.
 - When the bot joins a call, a turn may be under way already: a turn of the agent of the call that started in the chat of the call. The call says the answer of that turn too, except of a slash command. Its prompt has no `[call]`.
@@ -458,7 +471,7 @@ programs.herdr.matrix.call = {
   - A sentence ends after `.`, `!`, `?` or `:` before a space, and at each line end.
   - A piece shorter than 20 characters joins the next one. The last piece joins the one before.
   - A first piece longer than 80 characters is cut after its last comma, semicolon or dash in the first 80, so the call starts sooner.
-- Without `speak.enable`, the bot marks no prompt `[call]`, and the answers come as text only. The journal says `<room or pane> call: no voice; answers come as text only` once a call.
+- Without `speak.enable`, the bot marks no prompt `[call]`: what you say has `[Matrix] [voice]` alone, and the answers come as text only. The journal says `<room or pane> call: no voice; answers come as text only` once a call.
 - A turn without text says "Done." in the call, except a turn of a prompt from the machine. A turn that ends on `NOOP` says nothing.
 - `!transcript` decides what the chat shows of a turn that you started by voice in the call:
   - After `!transcript off`, the default, the chat shows neither its progress nor its last message while the call is up.
@@ -479,9 +492,21 @@ programs.herdr.matrix.call = {
   - No turn that you started in the call waits for its answer.
 - The call says that answer after "From a timer:", in the main chat after "From a timer of <agent>:". The chat shows its text as a quiet notice. When the speech leaves out some of it, the text shows as a message that notifies. When you speak over the bot, the bot drops that answer too.
 - When the call ends before the turn, the answer follows `!speak`: a voice message after `!speak on` or `!speak voice`, else text only.
-- When you speak while the bot speaks, the helper lowers the volume once your speech starts, after about 0.3 s, and the bot holds the sentences that it still makes. What you said decides, once whisper heard it:
-  - More than two words, a key or a command: the bot drops the rest of what it was to say. The agent goes on: say "stop" to stop it.
-  - Else, such as "okay" or a cough: the answer goes on at full volume.
+- When you speak while the bot speaks, the helper lowers the volume once your speech starts, after about 0.3 s, and the bot holds the sentences that it still makes. How long you speak decides, not your words:
+  - Speech of more than 0.6 s, the pauses not counted: the helper stops at once, and the bot makes no more sentences. What you said decides, once whisper heard it:
+    - No words, a word that only shows that you listen, or the bot's own voice: the bot says the answer again from the sentence that the helper stopped. A text that the helper stops a second time on the bot's own voice goes to the chat as a quiet notice. That tells the agent of no cut, and the rest of the turn is still said.
+    - Else the bot drops the rest of what it was to say. It goes to the chat as a quiet notice. What the bot came to say after the stop, such as a choice, it says then. The agent goes on: say "stop" to stop it. The later messages of that turn also go to the chat as quiet notices, and the call does not say them. The next prompt to that agent ends this, and so does a new turn of it, such as of a prompt typed at the desk.
+    - When whisper cannot hear it, or no `heard` line comes within the longest utterance and 2 s, the bot drops the rest as for words.
+  - Shorter speech, such as "mm", "okay" or a cough: the answer goes on at full volume when your speech ends.
+  - A key or a command alone, such as "stop" or "cancel", stops the bot too, once whisper heard it. A word that only shows that you listen does not, and neither does "attach", nor a word of the sentence the bot plays or said up to 1 s before: it may be its own voice.
+  - Only speech 10 dB louder than the echo of the bot counts toward the 0.6 s, so the voice of the bot through your speaker does not stop it. The echo is the loudest step that the helper played in the last 0.7 s, at the volume it played at, `call.echoCoupling` (−15 dB) lower.
+  - Tune `call.echoCoupling` from the journal line `call hushed`: `level` is your speech, and `gate` the level it had to pass. When the bot stops on its own voice, `level` is the echo: raise `call.echoCoupling` until `gate` is above it. When it does not stop as you speak over it, lower `call.echoCoupling`.
+- After your words dropped an answer of the agent, your next prompt to that agent in that call tells it where, on its first line: `[Matrix] [voice] [call] [cut: heard up to "<sentence>"; <n> sentences not heard]`.
+  - `<sentence>` is the last sentence of that answer that the helper played to its end while you did not speak over it. It is on one line, without quotes or brackets, and 60 characters at most: a longer one ends with `…`.
+  - `<n>` counts the sentences of that answer that the helper did not play to their end, the one it stopped too, and those the bot did not make yet.
+  - Without such a sentence, the mark is `[cut: heard nothing]`.
+  - A line of the bot, an answer to a prompt from the machine and an answer of a turn that started outside the bot get no mark.
+  - Only the next prompt to that agent that reaches it carries the mark. Another answer that the call starts to say from silence, a new helper and the end of the call drop it.
 - An answer that comes while you speak waits until the helper heard you.
 
 ### Choices in a call
@@ -507,6 +532,8 @@ programs.herdr.matrix.call = {
   - `<room or pane> call heard <length>` for each utterance
   - `<room or pane> call said <length>` for each answer that the call played to its end
   - `<room or pane> call barge-in` when you spoke over the bot
+  - `<room or pane> call hushed <ms> coupling=<dB> gate=<dB> level=<dB>` when the helper stopped the bot: `<ms>` is your voiced time since you started to speak over it, the echo of the bot too; `coupling` is how far below what it played the helper takes its echo to be, `gate` the level that your speech passed, and `level` the level of your steps that passed it
+  - `<room or pane> call hushed on its own voice twice` when the helper stopped the same text twice on the bot's own voice: the bot drops it to the chat
   - `<room or pane> call turn: <stages>` once for each turn that the call started. See [Times of a call turn](#times-of-a-call-turn).
 
 ### Times of a call turn
@@ -547,11 +574,10 @@ The bot and the helper exchange JSON lines: the bot writes to the helper's stdin
 
 | Line | Direction | Fields | What follows |
 |---|---|---|---|
-| Join | Bot to helper, the first line | `url`: the media server. `token`: the token of the media server. `owner`: the start of the owner's identity, `<user id>:`. `dir`: the directory of the call's audio | The helper joins the room and hears only the owner |
+| Join | Bot to helper, the first line | `url`: the media server. `token`: the token of the media server. `owner`: the start of the owner's identity, `<user id>:`. `dir`: the directory of the call's audio. `echo_coupling`: `call.echoCoupling`, from −40 to 0; −15 without it | The helper joins the room and hears only the owner |
 | Say | Bot to helper | `say`: the path of a wav in `dir` | The helper plays the files in order |
 | Cue | Bot to helper | `cue`: `"working"`, `"failed"` or `"notice"` | The helper plays the cue, the failure tone, or the tone of a line of the bot |
 | Hush | Bot to helper | `hush`: `true` | The helper stops what it plays and drops its queue. It writes no `said` for those wavs |
-| Resume | Bot to helper | `resume`: `true` | The helper plays at full volume again what it lowered for a `barge_in` |
 | Quit | Bot to helper | `quit`: `true` | The helper stops what it plays, leaves the room and exits. A closed stdin does the same |
 | `joined` | Helper to bot | `event`, `room`, `identity`: the helper's own identity, `end_ms`: the silence that ends an utterance, `max_ms`: the longest utterance | The bot is in the call, logs the line and says so in the chat. A `heard` line without `end` ended `end_ms` before the bot read it |
 | `participants` | Helper to bot | `event`, `count`: the participants beside the helper, the owner too, `strangers`: those of them whose identity does not start with `owner` | At the join, and when a participant comes or goes. With `count` above 1 or any `strangers`, the bot leaves the call, drops the `heard` lines that came with it, sends Hush and makes no more sentences. At 0 for 2 minutes, the bot leaves the call |
@@ -561,14 +587,15 @@ The bot and the helper exchange JSON lines: the bot writes to the helper's stdin
 | `speaking` | Helper to bot | `event` | The owner started to speak, after about 0.3 s of sound. A `heard` line of that utterance follows. Until then, the bot gives the agent nothing of what it keeps, and holds the Say lines of an answer. See [Hearing](#hearing) |
 | `heard` | Helper to bot | `event`, `path`: the wav of one utterance in `dir`, `ms`: its length, `end`: the time of its last sound, `at`: the time of the line, both in ms since 1970 | whisper hears it. The wait for the owner's silence starts at `end`; without `end`, `end_ms` before the bot read the line. See [Hearing](#hearing) |
 | `lost` | Helper to bot | `event` | The utterance under way is lost: its wav could not be written. No `heard` line follows. The bot logs it, and waits no more for it. It does the same after an `error` line, and when no `heard` line comes within `max_ms` and 2 s of `speaking` |
-| `barge_in` | Helper to bot | `event` | The owner spoke while the helper played a wav of a Say line, or a Say line came while he spoke. It follows the `speaking` line. The helper plays on at a quarter of the volume. The bot holds its next sentences until the `heard` line of that speech, then sends Hush or Resume. Speech over the cue alone stops the cue and gives no `barge_in` |
+| `barge_in` | Helper to bot | `event` | The owner spoke while the helper played a wav of a Say line, or a Say line came while he spoke. It follows the `speaking` line. The helper plays on at a quarter of the volume until the utterance ends, then at full volume. The bot holds its next sentences until the `heard` line of that speech. Speech over the cue alone stops the cue and gives no `barge_in` |
+| `hushed` | Helper to bot | `event`, `voiced`: his voiced ms since he started to speak over them, the echo too; `coupling`: how far below what it played it takes the echo to be, in dB; `gate`: the level his speech passed, and `level`: the level of his steps that passed it, in dB of full scale | The owner spoke over the wavs of Say lines for more than 0.6 s, the pauses not counted. A step counts only when it is 10 dB louder than the echo of what the helper played. See [Speaking](#speaking). It follows the `barge_in` line. The helper stopped what it played and dropped its queue, as for Hush. The bot keeps the wavs until the `heard` line of that speech, then gives them again or drops the rest of the answer. See [Speaking](#speaking) |
 | `said` | Helper to bot | `event`, `path`: a wav of a Say line | The wav played to its end. The bot removes it |
 | `failed` | Helper to bot | `event`, `path`: a wav of a Say line | The helper cannot read or play the wav. The bot removes it, and posts the answer it is of as a message that notifies |
 | `error` | Helper to bot | `event`, `message` | The bot logs it. Before `joined`, the join failed, and the bot tries again. After a failure that ends the helper, the bot leaves the call |
 | `reconnecting`, `reconnected` | Helper to bot | `event` | The media server lost the helper, and the helper joins again on its own. The bot logs it |
 | `left` | Helper to bot | `event` | The helper left the room. The bot starts a new helper once, else leaves the call. See [Joining](#joining) |
 
-- The helper ignores a line that is not JSON, or that is none of Say, Cue, Hush, Resume and Quit, such as `{"cue": "other"}` or `{"quit": false}`. A Say line whose wav the helper cannot read or play gives an `error` line and a `failed` line.
+- The helper ignores a line that is not JSON, or that is none of Say, Cue, Hush and Quit, such as `{"cue": "other"}` or `{"quit": false}`. A Say line whose wav the helper cannot read or play gives an `error` line and a `failed` line.
 - A join line that the helper cannot read, one with an empty `owner`, or one whose `url` is not `wss://` and not `ws://` to this host, gives an `error` line, and the helper exits with code 1.
 - The bot logs each line of the helper that it does not act on as `<room or pane> call helper: <line>`: `joined`, `participant`, `error`, `reconnecting`, `reconnected`, `left`, `participants` of 1 or less, an unknown event, an event without a field it needs, and a line that is not JSON.
 - The bot ignores a `said` line whose path it did not give the helper. It refuses a `heard` path that is not a regular file in `dir`. See [Files and journal](#files-and-journal).
@@ -647,6 +674,7 @@ These options of `programs.herdr.matrix` set voice messages, spoken answers, cal
 | [`call.livekitServiceUrl`](#joining) | `null` | The authorization service of the media server, as your call names it: `https://`, or `http://` on this host. The bot sends an OpenID token there only |
 | [`call.silence`](#hearing) | `1.5` | The pause in seconds that does not end a turn in a call: 0.7 to 10 |
 | [`call.unfinishedSilence`](#hearing) | `3` | The same when the text ends with no full stop: 0.7 to 10, and not less than `call.silence` |
+| [`call.echoCoupling`](#speaking) | `-15` | How far below what the bot plays its echo comes back in your audio, in dB: −40 to 0 |
 | [`record.enable`](#record-of-the-turns) | `false` | A local record of each turn: what you say or write, the prompts from the machine, and the answers |
 | [`record.keepDays`](#record-of-the-turns) | `null`: a line stays until you delete it | The days the record keeps a line. Needs `record.enable` |
 
@@ -697,7 +725,7 @@ herdr-matrix prompt --cwd <dir> <text>...
 
 - The command queues the prompt and exits. It names the agent like `!attach`, or by its working directory.
 - The bot hands the text to the agent as written, without `[Matrix]`. It posts the last message of the turn in the agent's own chat, else in the main chat.
-- While the bot is in a call in that chat, it puts `[call]` before the text, and the call says the last message at a quiet moment. See [Speaking](#speaking).
+- While the bot is in a call in that chat, it puts `[call]` on a line before the text, and the call says the last message at a quiet moment. See [Speaking](#speaking).
 - While the agent works or waits on a choice, the prompt waits in the queue. It waits too while the last message of a turn from the chat is not posted yet. The bot hands it over when the agent is idle, and drops it 10 minutes after it was queued.
 - While prompts wait, the bot looks at the queue once per poll (3 s).
 - Prompts with the same text for one agent that wait together go as one prompt.

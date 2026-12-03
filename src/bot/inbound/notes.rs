@@ -141,7 +141,7 @@ impl Bot {
         let aloud = !self.state.pending.contains_key(pane) && self.aloud(a, chat);
         let mark = self.mark(kind, aloud);
         let herdr = self.deps.herdr.as_mut();
-        match herdr::prompt(herdr, pane, &format!("{mark} {text}")) {
+        match herdr::prompt(herdr, pane, &format!("{mark}\n{text}")) {
             Err(Error::Herdr(out)) => {
                 let said = herdr_failed("send to", &a.name, &out);
                 self.say(&said, To::chat(chat).pane(pane))?;

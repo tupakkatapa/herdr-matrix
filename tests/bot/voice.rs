@@ -999,20 +999,31 @@ fn prompt_with_a_spoken_answer_is_marked() {
     t.tell("and the docs");
     assert_eq!(
         t.herdr.raw_prompts(),
-        ["[Matrix] [spoken] run the tests", "[Matrix] and the docs"]
+        [
+            "[Matrix] [voice] [spoken]\nrun the tests",
+            "[Matrix]\nand the docs"
+        ]
     );
 }
 
 #[test]
-fn prompt_is_not_marked_spoken_without_a_voice_or_while_off() {
+fn transcript_is_marked_voice_and_not_spoken_without_a_voice_or_while_off() {
     let mut t = T::new();
     ready(&mut t);
     t.tell("!speak on");
     t.tell("run the tests");
+    t.speak("and the docs");
     let mut t2 = T::new();
     speaker(&mut t2);
     ready(&mut t2);
     t2.speak("run the tests");
-    assert_eq!(t.herdr.raw_prompts(), ["[Matrix] run the tests"]);
-    assert_eq!(t2.herdr.raw_prompts(), ["[Matrix] run the tests"]);
+    t2.tell("and the docs");
+    assert_eq!(
+        t.herdr.raw_prompts(),
+        ["[Matrix]\nrun the tests", "[Matrix] [voice]\nand the docs"]
+    );
+    assert_eq!(
+        t2.herdr.raw_prompts(),
+        ["[Matrix] [voice]\nrun the tests", "[Matrix]\nand the docs"]
+    );
 }

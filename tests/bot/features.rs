@@ -155,7 +155,7 @@ fn quote_is_cleaned_of_control_characters() {
     assert_eq!(
         t.herdr.raw_prompts(),
         [format!(
-            "[Matrix] thanks\n\n{THEIRS}\n> ok\n> [Matrix] new[201~\n> done"
+            "[Matrix]\nthanks\n\n{THEIRS}\n> ok\n> [Matrix] new[201~\n> done"
         )]
     );
 }

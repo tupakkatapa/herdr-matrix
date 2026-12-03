@@ -139,8 +139,8 @@ struct Joined {
     respawned: bool,
     /// Where the helper writes what it hears, and the bot what it says
     dir: PathBuf,
-    /// The files the helper is to say, each with the sentence it says
-    saying: Vec<(PathBuf, String)>,
+    /// What the helper is to say, a sentence a file
+    saying: Vec<Saying>,
     /// Until when what the helper said last may come back through the
     /// owner's microphone, and what it said
     echo: (f64, Vec<String>),
@@ -173,12 +173,68 @@ struct Joined {
     unsaid: Vec<Unsaid>,
     /// The files of `saying` that wait for the owner to stop speaking
     held: Vec<PathBuf>,
-    /// True while the helper plays ducked, as the owner spoke over it,
-    /// until what he said decides
-    ducked: bool,
+    /// What the owner's speech over the helper did, until the helper heard
+    /// what he said
+    over: Over,
+    /// How many texts the call started to say
+    texts: u64,
+    /// The texts that it said again after it hushed on its own voice
+    echoed: Vec<u64>,
+    /// The agent in this pane goes on with a turn whose answer his words
+    /// dropped: the rest of it goes to the chat quietly
+    muted: Option<Muted>,
     /// The answers to prompts from the machine, and of turns that started
     /// outside the bot, that wait for a quiet moment
     later: Vec<Later>,
+    /// The last sentence of an answer of the agent in this pane that the
+    /// helper said whole, not under his speech, since it last started one
+    /// from silence
+    heard_to: Option<(String, String)>,
+    /// Where his words dropped an answer of the agent in this pane, for
+    /// his next prompt to it
+    cut: Option<(String, String)>,
+}
+
+/// A sentence the helper is to say: its file, made or to make, and what
+/// it is of.
+struct Saying {
+    file: PathBuf,
+    sentence: String,
+    made: bool,
+    of: Of,
+    /// The number of the text it is of, in the call
+    text: u64,
+}
+
+/// The agent in `pane` goes on with a turn whose answer the owner's words
+/// dropped, the turn of the prompt entry `prompt`.
+struct Muted {
+    pane: String,
+    prompt: Option<String>,
+}
+
+/// What the owner's speech over the helper did.
+#[derive(Clone, Debug, PartialEq)]
+enum Over {
+    /// He did not speak over it
+    No,
+    /// It plays ducked
+    Ducked,
+    /// It hushed at `since`: all of `saying` is held, to say again or to
+    /// drop the `texts` it was saying then, as what he says decides
+    Hushed { since: f64, texts: Vec<u64> },
+}
+
+/// What a text that a call says is of.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Of {
+    /// An answer to the owner of the agent in this pane
+    Answer(String),
+    /// An answer to a prompt from the machine, or of a turn that started
+    /// outside the bot
+    Later,
+    /// A line of the bot
+    Bot,
 }
 
 /// A text to say at a quiet moment, and the pane of its agent when the
@@ -422,6 +478,50 @@ fn echoes(heard: &str, said: &[String]) -> bool {
     let heard = words(heard);
     let said: Vec<String> = said.iter().flat_map(|s| words(s)).collect();
     heard.len() >= 2 && heard.iter().all(|w| said.contains(w))
+}
+
+/// Writes `wav` to `file`, a new file: the helper can write in the
+/// directory, and a symlink it left there may point anywhere.
+fn write_new(file: &Path, wav: &[u8]) -> Result<()> {
+    let mut out = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(file)?;
+    out.write_all(wav)?;
+    Ok(())
+}
+
+/// The most characters of the sentence that a cut note quotes
+const CUT_QUOTE_MAX: usize = 60;
+
+/// The mark that tells the agent where the helper hushed its answer:
+/// after `heard`, the last sentence said whole, or none; `unheard`
+/// sentences not said whole.
+fn cut_note(heard: Option<&str>, unheard: usize) -> String {
+    let Some(heard) = heard else {
+        return "[cut: heard nothing]".into();
+    };
+    let plural = if unheard == 1 { "" } else { "s" };
+    format!(
+        "[cut: heard up to \"{}\"; {unheard} sentence{plural} not heard]",
+        flat(heard)
+    )
+}
+
+/// `text` on one line, without quotes or brackets, and cut with `…` at
+/// `CUT_QUOTE_MAX` characters: it cannot end the mark it is quoted in.
+fn flat(text: &str) -> String {
+    let kept: String = text
+        .chars()
+        .filter(|c| !"\"“”„«»[](){}<>".contains(*c))
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let line = kept.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= CUT_QUOTE_MAX {
+        return line;
+    }
+    let cut: String = line.chars().take(CUT_QUOTE_MAX - 1).collect();
+    format!("{}…", cut.trim_end())
 }
 
 /// The fewest characters of a piece of speech that the voice makes alone
@@ -1010,8 +1110,13 @@ impl Bot {
                 turn: None,
                 unsaid: Vec::new(),
                 held: Vec::new(),
-                ducked: false,
+                over: Over::No,
+                texts: 0,
+                echoed: Vec::new(),
+                muted: None,
                 later: Vec::new(),
+                heard_to: None,
+                cut: None,
             },
         );
         Ok(())
@@ -1044,6 +1149,7 @@ impl Bot {
                 .files
                 .join("calls")
                 .join(&sha256_hex(room.as_bytes())[..16]),
+            echo_coupling: calls.echo_coupling,
         })
     }
 
@@ -1062,6 +1168,7 @@ impl Bot {
             joined.helper.stop();
             joined.down = Some(now);
             joined.speaking = None;
+            self.helper_gone(room);
             self.log(&format!("{at} call: {}; it starts again", why.log));
             return true;
         };
@@ -1092,6 +1199,24 @@ impl Bot {
         (joined.down, joined.respawned) = (None, true);
         joined.unread.clear();
         true
+    }
+
+    /// The helper of the call in `room` stopped: what it was to say goes,
+    /// the answers it did not say whole go to the chat, and nothing waits
+    /// for what the owner says over it.
+    fn helper_gone(&mut self, room: &str) {
+        let Some(joined) = self.rtc.joined.get_mut(room) else {
+            return;
+        };
+        let gone = std::mem::take(&mut joined.saying);
+        let unsaid = std::mem::take(&mut joined.unsaid);
+        joined.held.clear();
+        joined.over = Over::No;
+        (joined.heard_to, joined.cut, joined.muted) = (None, None, None);
+        let pane = joined.pane.clone();
+        self.remove_made(&gone);
+        self.post_unsaid(room, pane.as_deref(), unsaid, false);
+        self.save_calls();
     }
 
     /// Schedules the leave of the membership `key`, which the homeserver
@@ -1490,10 +1615,27 @@ impl Bot {
                     self.not_said(room, &path);
                 }
                 Some(Event::BargeIn) => {
-                    if let Some(joined) = self.rtc.joined.get_mut(room) {
-                        joined.ducked = true;
+                    if let Some(joined) = self.rtc.joined.get_mut(room)
+                        && joined.over == Over::No
+                    {
+                        joined.over = Over::Ducked;
                     }
                     self.log(&format!("{at} call barge-in"));
+                }
+                Some(Event::Hushed {
+                    voiced,
+                    coupling,
+                    gate,
+                    level,
+                }) => {
+                    let voiced = voiced.map_or_else(|| "-".into(), |ms| ms.to_string());
+                    let db =
+                        |db: Option<f64>| db.map_or_else(|| "-".into(), |db| format!("{db:.1}"));
+                    let (coupling, gate, level) = (db(coupling), db(gate), db(level));
+                    self.log(&format!(
+                        "{at} call hushed {voiced} coupling={coupling} gate={gate} level={level}"
+                    ));
+                    self.hushed(room);
                 }
                 Some(event) if is_crowded(&event) => {}
                 Some(Event::Error { message }) => {
@@ -1504,14 +1646,14 @@ impl Bot {
                             joined.error = Some(message);
                         }
                     }
-                    self.barge_in_decided(room, false);
+                    self.barge_in_over(room, false);
                     self.log(&format!("{at} call helper: {line}"));
                 }
                 Some(Event::Lost) => {
                     if let Some(joined) = self.rtc.joined.get_mut(room) {
                         joined.speaking = None;
                     }
-                    self.barge_in_decided(room, false);
+                    self.barge_in_over(room, false);
                     self.log(&format!("{at} call helper: {line}"));
                 }
                 other => {
@@ -1560,6 +1702,7 @@ impl Bot {
                 path.display(),
                 dir.display()
             ));
+            self.barge_in_over(room, false);
             return;
         }
         let started = self.now();
@@ -1570,6 +1713,7 @@ impl Bot {
         }
         let Some(heard) = heard else {
             self.call_once(room, "no transcriber; nothing said in it is heard");
+            self.barge_in_over(room, false);
             return;
         };
         let chat = pane
@@ -1577,17 +1721,50 @@ impl Bot {
             .and_then(|p| self.state.own_chats.get(p))
             .cloned();
         if pane.is_some() && chat.is_none() {
+            self.barge_in_over(room, false);
             return;
         }
-        let drop = heard
-            .as_ref()
-            .is_ok_and(|(text, _)| text.split_whitespace().count() > 2 || typed(text).1);
         let playing = self
             .rtc
             .joined
             .get(room)
-            .is_some_and(|j| j.ducked || !j.saying.is_empty());
-        self.barge_in_decided(room, drop);
+            .is_some_and(|j| j.over != Over::No || !j.saying.is_empty());
+        // A key or a command over the bot, such as "stop", is shorter than
+        // the speech that makes the helper hush. "Attach" may be the bot's
+        // own voice, and is refused while it plays; so may a word it says
+        let stop = playing
+            && heard.as_ref().is_ok_and(|(text, _)| {
+                let (typed, became) = typed(text);
+                became
+                    && !filler(text, playing)
+                    && !typed.starts_with("!attach")
+                    && !self.own_word(room, text, end)
+            });
+        // What the helper hushed plays again when he meant no words to it
+        let quiet = heard.as_ref().is_ok_and(|(text, _)| {
+            no_words(text) || filler(text, playing) && !self.call_asks(room)
+        });
+        let hushed = self
+            .rtc
+            .joined
+            .get(room)
+            .is_some_and(|j| matches!(j.over, Over::Hushed { .. }));
+        // One word is its own voice only of the sentence that the helper
+        // hushed: an answer to a choice that it reads out is one word too
+        let own = |bot: &Self, text: &str| {
+            if hushed {
+                bot.own_word(room, text, end)
+            } else {
+                bot.own_voice(room, text, end)
+            }
+        };
+        let own_heard = heard.as_ref().is_ok_and(|(text, _)| own(self, text));
+        let keep = quiet || own_heard && self.first_echo(room);
+        if stop {
+            self.tell_helper(room, &Command::Hush);
+            self.barged_in(room, None, true);
+        }
+        self.barge_in_over(room, keep);
         match heard {
             Err(err) => {
                 if self.call_failed(chat.as_ref(), "hear", "I could not hear that.") {
@@ -1600,7 +1777,7 @@ impl Bot {
             Ok((text, _)) if filler(&text, playing) && !self.call_asks(room) => {
                 self.log(&format!("{at} call heard a filler"));
             }
-            Ok((text, _)) if self.own_voice(room, &text, end) => {
+            Ok(_) if own_heard => {
                 self.log(&format!("{at} call heard its own voice"));
             }
             Ok((text, runs)) => {
@@ -1659,14 +1836,50 @@ impl Bot {
     /// heard until `end`, is what the bot says there, or said up to
     /// `ECHO_AFTER` before.
     fn own_voice(&self, room: &str, text: &str, end: f64) -> bool {
+        echoes(text, &self.played(room, end))
+    }
+
+    /// True when `text`, which the owner's microphone in the call in `room`
+    /// heard until `end`, is what the bot says there, or said up to
+    /// `ECHO_AFTER` before; one word only of the sentence that the helper
+    /// plays, or of those it said then.
+    fn own_word(&self, room: &str, text: &str, end: f64) -> bool {
+        let heard = words(text);
+        let [word] = heard.as_slice() else {
+            return self.own_voice(room, text, end);
+        };
         let Some(joined) = self.rtc.joined.get(room) else {
             return false;
         };
-        let mut said: Vec<String> = joined.saying.iter().map(|(_, s)| s.clone()).collect();
+        let playing = match &joined.over {
+            Over::Hushed { texts, .. } => joined
+                .saying
+                .iter()
+                .find(|s| s.made && texts.contains(&s.text)),
+            _ => joined
+                .saying
+                .iter()
+                .find(|s| s.made && !joined.held.contains(&s.file)),
+        }
+        .map(|s| &s.sentence);
+        let echo = joined.echo.1.iter().filter(|_| end <= joined.echo.0);
+        playing
+            .into_iter()
+            .chain(echo)
+            .any(|s| words(s).contains(word))
+    }
+
+    /// The sentences that the helper of the call in `room` says, and said
+    /// up to `ECHO_AFTER` before `end`.
+    fn played(&self, room: &str, end: f64) -> Vec<String> {
+        let Some(joined) = self.rtc.joined.get(room) else {
+            return Vec::new();
+        };
+        let mut said: Vec<String> = joined.saying.iter().map(|s| s.sentence.clone()).collect();
         if end <= joined.echo.0 {
             said.extend(joined.echo.1.iter().cloned());
         }
-        echoes(text, &said)
+        said
     }
 
     /// True while the helper of the call in the room of `chat` has
@@ -1687,21 +1900,63 @@ impl Bot {
         pane.is_some_and(|p| self.state.asked.contains_key(&p))
     }
 
-    /// The owner spoke over the helper of the call in `room`, which plays
-    /// ducked: what he said decides. When it `drop`s the answer, the helper
-    /// hushes, else it plays on at full volume.
-    fn barge_in_decided(&mut self, room: &str, drop: bool) {
+    /// The speech of the owner over the helper of the call in `room` is
+    /// over: the helper plays at full volume again. What it hushed plays
+    /// again from the sentence it stopped when he meant to `keep` it, and
+    /// is dropped when not.
+    fn barge_in_over(&mut self, room: &str, keep: bool) {
         let Some(joined) = self.rtc.joined.get_mut(room) else {
             return;
         };
-        if !std::mem::replace(&mut joined.ducked, false) {
-            return;
+        if let Over::Hushed { texts, .. } = std::mem::replace(&mut joined.over, Over::No)
+            && !keep
+        {
+            self.barged_in(room, Some(&texts), true);
         }
-        if drop {
-            self.tell_helper(room, &Command::Hush);
-            self.barged_in(room);
-        } else {
-            self.tell_helper(room, &Command::Resume);
+    }
+
+    /// True: the helper of the call in `room` hushed on its own voice, and
+    /// says again what it hushed. A text that it hushed on its own voice
+    /// before goes to the chat instead, as it would only hush again.
+    fn first_echo(&mut self, room: &str) -> bool {
+        let Some(joined) = self.rtc.joined.get_mut(room) else {
+            return true;
+        };
+        let Over::Hushed { texts, .. } = &joined.over else {
+            return true;
+        };
+        if texts.iter().any(|t| joined.echoed.contains(t)) {
+            let at = place(joined.pane.as_deref(), room);
+            let texts = texts.clone();
+            self.log(&format!("{at} call hushed on its own voice twice"));
+            self.barged_in(room, Some(&texts), false);
+            return true;
+        }
+        let texts = texts.clone();
+        joined.echoed.extend(texts);
+        true
+    }
+
+    /// The helper of the call in `room` hushed while the owner speaks:
+    /// what it was to say waits for what he says, with what it hushed
+    /// before he was heard.
+    fn hushed(&mut self, room: &str) {
+        let now = self.now();
+        if let Some(joined) = self.rtc.joined.get_mut(room) {
+            let (since, mut texts) = match std::mem::replace(&mut joined.over, Over::No) {
+                Over::Hushed { since, texts } => (since, texts),
+                _ => (now, Vec::new()),
+            };
+            texts.extend(
+                joined
+                    .saying
+                    .iter()
+                    .filter(|s| s.made && !joined.held.contains(&s.file))
+                    .map(|s| s.text),
+            );
+            texts.dedup();
+            joined.over = Over::Hushed { since, texts };
+            joined.held = joined.saying.iter().map(|s| s.file.clone()).collect();
         }
     }
 
@@ -1719,29 +1974,74 @@ impl Bot {
             joined.rising = None;
         }
         let margin = Duration::from_secs_f64(joined.max_lag) + SPEECH_MARGIN;
+        if let Over::Hushed { since, .. } = joined.over
+            && due(now, since, margin)
+        {
+            self.barge_in_over(room, false);
+        }
+        let Some(joined) = self.rtc.joined.get_mut(room) else {
+            return;
+        };
         if joined.speaking.is_some_and(|since| due(now, since, margin)) {
             joined.speaking = None;
             let at = place(joined.pane.as_deref(), room);
             self.log(&format!("{at} call: the helper heard no end of the speech"));
-            self.barge_in_decided(room, false);
+            self.barge_in_over(room, false);
         }
     }
 
     /// Gives the helper of the call in `room` the files to say that waited
     /// for the owner to stop speaking, once he did and what he said did not
-    /// drop them. One it does not take goes to the chat with its answer.
+    /// drop them; the voice makes the sentences not made yet. One it does
+    /// not make or take goes to the chat with its answer.
     fn say_held(&mut self, room: &str) {
         let Some(joined) = self.rtc.joined.get_mut(room) else {
             return;
         };
-        if joined.speaking.is_some() || joined.ducked {
+        if joined.speaking.is_some() || joined.over != Over::No {
             return;
         }
         for file in std::mem::take(&mut joined.held) {
-            if !self.tell_helper(room, &Command::Say(file.clone())) {
+            let saying = self
+                .rtc
+                .joined
+                .get(room)
+                .is_some_and(|j| j.saying.iter().any(|s| s.file == file));
+            if !saying {
+                continue;
+            }
+            let made = self.make(room, &file);
+            if let Err(err) = &made {
+                let at = self.call_at(room);
+                self.log(&format!("error: {at} call say: {err}"));
+            }
+            if made.is_err() || !self.tell_helper(room, &Command::Say(file.clone())) {
                 self.not_said(room, &file);
             }
         }
+    }
+
+    /// Makes the wav `file` of the call in `room` that waits to be made,
+    /// for the helper to say.
+    fn make(&mut self, room: &str, file: &Path) -> Result<()> {
+        let ended = || Error::Refused("the call ended".into());
+        let joined = self.rtc.joined.get(room).ok_or_else(ended)?;
+        let Some(saying) = joined.saying.iter().find(|s| s.file == file && !s.made) else {
+            return Ok(());
+        };
+        let sentence = saying.sentence.clone();
+        let speak = self.deps.speak.as_ref().ok_or_else(ended)?;
+        let (wav, _) = speak(&sentence, Audio::Wav)?;
+        write_new(file, &wav)?;
+        if let Some(saying) = self
+            .rtc
+            .joined
+            .get_mut(room)
+            .and_then(|j| j.saying.iter_mut().find(|s| s.file == file))
+        {
+            saying.made = true;
+        }
+        Ok(())
     }
 
     /// Gives the agent what the bot keeps of what the owner said in the
@@ -1839,18 +2139,17 @@ impl Bot {
         let Some(joined) = self.rtc.joined.get_mut(room) else {
             return;
         };
-        let Some(i) = joined.saying.iter().position(|(file, _)| file == path) else {
+        let Some(i) = joined.saying.iter().position(|s| s.file == path) else {
             return;
         };
-        let (file, _) = joined.saying.remove(i);
+        let saying = joined.saying.remove(i);
+        joined.held.retain(|file| *file != saying.file);
         let (unsaid, kept): (Vec<Unsaid>, Vec<Unsaid>) = std::mem::take(&mut joined.unsaid)
             .into_iter()
-            .partition(|unsaid| unsaid.files.contains(&file));
+            .partition(|unsaid| unsaid.files.contains(&saying.file));
         joined.unsaid = kept;
         let pane = joined.pane.clone();
-        if let Err(err) = files::remove(&file) {
-            self.log(&format!("error: {}: {err}", file.display()));
-        }
+        self.remove_made(&[saying]);
         self.post_unsaid(room, pane.as_deref(), unsaid, false);
     }
 
@@ -1860,10 +2159,13 @@ impl Bot {
         let Some(joined) = self.rtc.joined.get_mut(room) else {
             return;
         };
-        let Some(i) = joined.saying.iter().position(|(file, _)| file == path) else {
+        let Some(i) = joined.saying.iter().position(|s| s.file == path) else {
             return;
         };
-        let (file, sentence) = joined.saying.remove(i);
+        let Saying {
+            file, sentence, of, ..
+        } = joined.saying.remove(i);
+        joined.held.retain(|held| *held != file);
         let chars = sentence.chars().count();
         let until = self.now() + ECHO_AFTER.as_secs_f64();
         let Some(joined) = self.rtc.joined.get_mut(room) else {
@@ -1873,6 +2175,11 @@ impl Bot {
             joined.echo.1.clear();
         }
         joined.echo = (until, std::mem::take(&mut joined.echo.1));
+        if let Of::Answer(pane) = of
+            && joined.over == Over::No
+        {
+            joined.heard_to = Some((pane, sentence.clone()));
+        }
         joined.echo.1.push(sentence);
         joined.played(&file);
         let at = place(joined.pane.as_deref(), room);
@@ -1883,23 +2190,64 @@ impl Bot {
     }
 
     /// What the owner said over the helper of the call in `room` dropped
-    /// what it was to say: the files of it go, and the answers it did not
-    /// say whole go to the chat.
-    fn barged_in(&mut self, room: &str) {
+    /// what it was to say, or of it the `texts` it said when it hushed:
+    /// the files of it go, and the answers it did not say whole go to the
+    /// chat. When his `words` did, and it was an answer of an agent, his
+    /// next prompt to that agent is told where it was cut, the rest of
+    /// that turn goes to the chat, and so do the answers that wait for a
+    /// quiet moment. What came after the hush waits to be said.
+    fn barged_in(&mut self, room: &str, texts: Option<&[u64]>, words: bool) {
         let Some(joined) = self.rtc.joined.get_mut(room) else {
             return;
         };
-        let hushed = std::mem::take(&mut joined.saying);
-        let mut unsaid = std::mem::take(&mut joined.unsaid);
-        unsaid.extend(joined.drop_later());
-        joined.held.clear();
+        let hushed = |s: &Saying| texts.is_none_or(|texts| texts.contains(&s.text));
+        let cut = joined
+            .saying
+            .iter()
+            .filter(|s| words && hushed(s))
+            .find_map(|s| match &s.of {
+                Of::Answer(pane) => Some(pane.clone()),
+                _ => None,
+            });
+        let of_cut = |s: &Saying| cut.as_ref().is_some_and(|p| s.of == Of::Answer(p.clone()));
+        let (dropped, kept): (Vec<Saying>, Vec<Saying>) = std::mem::take(&mut joined.saying)
+            .into_iter()
+            .partition(|s| hushed(s) || of_cut(s));
+        if let Some(pane) = cut.clone() {
+            let unheard = dropped.iter().filter(|s| of_cut(s)).count();
+            let heard = joined.heard_to.take().filter(|(p, _)| *p == pane);
+            let note = cut_note(heard.as_ref().map(|(_, s)| s.as_str()), unheard);
+            joined.cut = Some((pane.clone(), note));
+        }
+        joined.held = kept.iter().map(|s| s.file.clone()).collect();
+        joined.saying = kept;
+        let (mut unsaid, still): (Vec<Unsaid>, Vec<Unsaid>) = std::mem::take(&mut joined.unsaid)
+            .into_iter()
+            .partition(|u| dropped.iter().any(|s| u.files.contains(&s.file)));
+        joined.unsaid = still;
+        if words {
+            unsaid.extend(joined.drop_later());
+        }
+        joined.over = Over::No;
         let pane = joined.pane.clone();
-        for (file, _) in hushed {
-            if let Err(err) = files::remove(&file) {
-                self.log(&format!("error: {}: {err}", file.display()));
+        self.remove_made(&dropped);
+        self.post_unsaid(room, pane.as_deref(), unsaid, true);
+        if let Some(pane) = cut {
+            let agent = self.listed.iter().find(|a| a.pane_id == pane).cloned();
+            let prompt = agent.and_then(|a| self.turn(&a).prompt);
+            if let Some(joined) = self.rtc.joined.get_mut(room) {
+                joined.muted = Some(Muted { pane, prompt });
             }
         }
-        self.post_unsaid(room, pane.as_deref(), unsaid, true);
+    }
+
+    /// Removes the files of `sayings` that were made.
+    fn remove_made(&mut self, sayings: &[Saying]) {
+        for saying in sayings.iter().filter(|s| s.made) {
+            if let Err(err) = files::remove(&saying.file) {
+                self.log(&format!("error: {}: {err}", saying.file.display()));
+            }
+        }
     }
 
     /// Writes `line` to the helper of the call in `room`; true when it took
@@ -1957,7 +2305,7 @@ impl Bot {
         let voiced = self.deps.speak.is_some();
         if voiced && self.voice_ready() {
             self.tell_helper(&room, &Command::Cue(Tone::Notice));
-            self.call_say(chat, line);
+            self.call_say(chat, line, &Of::Bot);
         } else if voiced || failure {
             self.tell_helper(&room, &Command::Cue(Tone::Failed));
         }
@@ -1995,6 +2343,53 @@ impl Bot {
     pub(super) fn call_room(&self, chat: Option<&Chat>) -> Option<String> {
         let (room, _) = self.room(chat).ok()?;
         self.rtc.joined.contains_key(&room).then_some(room)
+    }
+
+    /// Where the owner's words in the call in the room of `chat` cut an
+    /// answer of the agent in `pane`, for his next prompt to it.
+    pub(super) fn call_cut(&self, chat: Option<&Chat>, pane: &str) -> Option<String> {
+        let room = self.call_room(chat)?;
+        let (of, note) = self.rtc.joined.get(&room)?.cut.as_ref()?;
+        (of == pane).then(|| note.clone())
+    }
+
+    /// The cut of the call in the room of `chat` reached the agent.
+    pub(super) fn call_cut_told(&mut self, chat: Option<&Chat>) {
+        if let Some(joined) = self
+            .call_room(chat)
+            .and_then(|room| self.rtc.joined.get_mut(&room))
+        {
+            joined.cut = None;
+        }
+    }
+
+    /// A new turn of the agent in `pane` starts: the call says its answer.
+    pub(super) fn call_unmute(&mut self, pane: &str) {
+        for joined in self.rtc.joined.values_mut() {
+            if joined.muted.as_ref().is_some_and(|m| m.pane == pane) {
+                joined.muted = None;
+            }
+        }
+    }
+
+    /// The call says the answer of `a` again once its record shows a turn
+    /// after the one whose answer the owner's words dropped, such as of a
+    /// prompt typed at the desk.
+    pub(super) fn call_turn_seen(&mut self, a: &Agent) {
+        let muted = self
+            .rtc
+            .joined
+            .values()
+            .filter_map(|j| j.muted.as_ref())
+            .find(|m| m.pane == a.pane_id)
+            .map(|m| m.prompt.clone());
+        let Some(before) = muted else {
+            return;
+        };
+        let prompt = self.turn(a).prompt;
+        if prompt.is_some() && prompt != before {
+            self.call_unmute(&a.pane_id);
+        }
     }
 
     /// Plays the cue that the agent works in the call in the room of
@@ -2070,10 +2465,10 @@ impl Bot {
         let chat = self.call_chat(pane.as_deref());
         match later.unshown {
             Some(of) => {
-                self.call_answer(chat.as_ref(), &of, &later.text, true);
+                self.call_answer(chat.as_ref(), &of, &later.text, true, &Of::Later);
             }
             None => {
-                self.call_say(chat.as_ref(), &later.text);
+                self.call_say(chat.as_ref(), &later.text, &Of::Later);
             }
         }
     }
@@ -2085,15 +2480,24 @@ impl Bot {
     /// carry all of it: at once, to notify, when the voice leaves some of
     /// it out or fails; quietly when a barge-in or the end of the call
     /// comes before the helper said it. With `ends`, the text ends the
-    /// turn, whose times the journal gets.
+    /// turn, whose times the journal gets. The rest of a turn whose answer
+    /// the owner's words dropped goes to the chat quietly.
     pub(super) fn call_answer(
         &mut self,
         chat: Option<&Chat>,
         pane: &str,
         text: &str,
         ends: bool,
+        of: &Of,
     ) -> bool {
-        let Some(told) = self.call_speak(chat, text, ends) else {
+        if self
+            .call_room(chat)
+            .is_some_and(|room| self.muted(&room, of))
+        {
+            self.notice(text, To::chat(chat).pane(pane).quiet());
+            return true;
+        }
+        let Some(told) = self.call_speak(chat, text, ends, of) else {
             return false;
         };
         let unsaid = Unsaid {
@@ -2118,20 +2522,33 @@ impl Bot {
     /// the first plays while the next are made; a barge-in drops the
     /// sentences not yet sent. Without a voice it says nothing, which the
     /// journal says once a call. A failure is logged, and drops the rest.
-    pub(super) fn call_say(&mut self, chat: Option<&Chat>, text: &str) -> Option<Told> {
-        self.call_speak(chat, text, true)
+    /// `text` is `of` an agent or the bot.
+    pub(super) fn call_say(&mut self, chat: Option<&Chat>, text: &str, of: &Of) -> Option<Told> {
+        self.call_speak(chat, text, true, of)
     }
 
     /// `call_say`; the journal gets the times of the call turn only when
-    /// `ends`.
+    /// `ends`. While the helper hushes, the sentences wait unmade. An
+    /// answer of an agent whose turn the owner's words dropped is not said.
     pub(super) fn call_speak(
         &mut self,
         chat: Option<&Chat>,
         text: &str,
         ends: bool,
+        of: &Of,
     ) -> Option<Told> {
         let room = self.call_room(chat)?;
+        if self.muted(&room, of) {
+            return Some(Told {
+                files: Vec::new(),
+                whole: false,
+            });
+        }
         let Speech { said, left_out } = speech(text);
+        let number = self.rtc.joined.get_mut(&room).map_or(0, |joined| {
+            joined.texts += 1;
+            joined.texts
+        });
         let mut told = Told {
             files: Vec::new(),
             whole: false,
@@ -2143,8 +2560,22 @@ impl Bot {
             self.call_once(&room, "no voice; answers come as text only");
             return Some(told);
         }
+        if let Some(joined) = self.rtc.joined.get_mut(&room)
+            && *of != Of::Bot
+            && joined.saying.is_empty()
+        {
+            (joined.heard_to, joined.cut) = (None, None);
+        }
         for sentence in sentences(&said) {
             told.whole = false;
+            if self.hush_waits(&room) {
+                let Some(file) = self.unmade(&room, sentence, of, number) else {
+                    break;
+                };
+                told.files.push(file);
+                told.whole = !left_out;
+                continue;
+            }
             let Some(speak) = self.deps.speak.as_ref() else {
                 break;
             };
@@ -2158,18 +2589,7 @@ impl Bot {
             let file = match spoken.and_then(|(wav, _)| self.write_say(&room, &wav)) {
                 Ok(file) => file,
                 Err(err) => {
-                    let at = self.call_at(&room);
-                    self.log(&format!("error: {at} call say: {err}"));
-                    self.tell_helper(&room, &Command::Cue(Tone::Failed));
-                    let first = self
-                        .rtc
-                        .joined
-                        .get_mut(&room)
-                        .is_some_and(|joined| joined.told.insert("voice"));
-                    if first {
-                        let said = failure("speak the answer", &err);
-                        self.notice(&said, To::chat(chat).quiet());
-                    }
+                    self.voice_failed(&room, chat, &err);
                     break;
                 }
             };
@@ -2178,7 +2598,8 @@ impl Bot {
                     .rtc
                     .joined
                     .get(&room)
-                    .is_some_and(|j| j.speaking.is_some() || j.ducked);
+                    .is_some_and(|j| j.speaking.is_some() || j.over != Over::No)
+                || self.hush_waits(&room);
             if !speaking && !self.tell_helper(&room, &Command::Say(file.clone())) {
                 if let Err(err) = files::remove(&file) {
                     self.log(&format!("error: {}: {err}", file.display()));
@@ -2189,7 +2610,13 @@ impl Bot {
                 if speaking {
                     joined.held.push(file.clone());
                 }
-                joined.saying.push((file.clone(), sentence.clone()));
+                joined.saying.push(Saying {
+                    file: file.clone(),
+                    sentence: sentence.clone(),
+                    made: true,
+                    of: of.clone(),
+                    text: number,
+                });
             }
             told.files.push(file);
             told.whole = !left_out;
@@ -2212,6 +2639,23 @@ impl Bot {
         Some(told)
     }
 
+    /// The voice could not make a sentence for the call in `room`: the
+    /// journal and the call say so, and the chat of `chat` once a call.
+    fn voice_failed(&mut self, room: &str, chat: Option<&Chat>, err: &Error) {
+        let at = self.call_at(room);
+        self.log(&format!("error: {at} call say: {err}"));
+        self.tell_helper(room, &Command::Cue(Tone::Failed));
+        let first = self
+            .rtc
+            .joined
+            .get_mut(room)
+            .is_some_and(|joined| joined.told.insert("voice"));
+        if first {
+            let said = failure("speak the answer", err);
+            self.notice(&said, To::chat(chat).quiet());
+        }
+    }
+
     /// Where the call in `room` is, as the journal names it.
     fn call_at(&self, room: &str) -> String {
         let pane = self.rtc.joined.get(room).and_then(|j| j.pane.as_deref());
@@ -2225,14 +2669,48 @@ impl Bot {
         let joined = self.rtc.joined.get_mut(room).ok_or_else(ended)?;
         joined.written += 1;
         let file = joined.dir.join(format!("say-{}.wav", joined.written));
-        // A new file: the helper can write in the directory, and a symlink
-        // it left there may point anywhere
-        let mut out = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&file)?;
-        out.write_all(wav)?;
+        write_new(&file, wav)?;
         Ok(file)
+    }
+
+    /// True when `of` is an answer of an agent whose turn the owner's words
+    /// in the call in `room` dropped, until his next prompt reaches it.
+    fn muted(&self, room: &str, of: &Of) -> bool {
+        self.rtc.joined.get(room).is_some_and(
+            |joined| matches!(of, Of::Answer(pane) if joined.muted.as_ref().is_some_and(|m| m.pane == *pane)),
+        )
+    }
+
+    /// Keeps `sentence`, `of` an agent or the bot, to make and say in the
+    /// call in `room` once what the owner says over the helper decides;
+    /// the file it is to be made in.
+    fn unmade(&mut self, room: &str, sentence: String, of: &Of, text: u64) -> Option<PathBuf> {
+        let joined = self.rtc.joined.get_mut(room)?;
+        joined.written += 1;
+        let file = joined.dir.join(format!("say-{}.wav", joined.written));
+        joined.held.push(file.clone());
+        joined.saying.push(Saying {
+            file: file.clone(),
+            sentence,
+            made: false,
+            of: of.clone(),
+            text,
+        });
+        Some(file)
+    }
+
+    /// True while the helper of the call in `room` hushed, or wrote that it
+    /// did, and what the owner says decides what it says next.
+    fn hush_waits(&mut self, room: &str) -> bool {
+        let Some(joined) = self.rtc.joined.get_mut(room) else {
+            return false;
+        };
+        joined.pull();
+        matches!(joined.over, Over::Hushed { .. })
+            || joined
+                .unread
+                .iter()
+                .any(|(_, e)| matches!(e, Some(Event::Hushed { .. })))
     }
 
     /// Reads the lines the helper of the call in `room` wrote since the
@@ -2310,6 +2788,27 @@ mod tests {
         ] {
             assert!(!unfinished(text), "{text}");
         }
+    }
+
+    #[test]
+    fn cut_note_quotes_one_flat_line_of_60_characters_at_most() {
+        assert_eq!(
+            cut_note(Some("Run \"ls\" [now]\nin (the) <dir>."), 2),
+            "[cut: heard up to \"Run ls now in the dir.\"; 2 sentences not heard]"
+        );
+        assert_eq!(
+            cut_note(Some("Done."), 1),
+            "[cut: heard up to \"Done.\"; 1 sentence not heard]"
+        );
+        assert_eq!(cut_note(None, 3), "[cut: heard nothing]");
+        let long = "The build is green on every target and the tests pass on both.";
+        let quoted = flat(long);
+        assert_eq!(quoted.chars().count(), CUT_QUOTE_MAX);
+        assert_eq!(
+            quoted,
+            "The build is green on every target and the tests pass on bo…"
+        );
+        assert_eq!(flat("“Yes”\t\u{1b}ok"), "Yes ok");
     }
 
     #[test]

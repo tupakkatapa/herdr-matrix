@@ -1061,7 +1061,7 @@ fn enter_spoken_escape_and_stop_answer_the_screen() {
             c(&["agent", "send-keys", "wA:p1", "esc"]),
         ]
     );
-    assert_eq!(t.herdr.raw_prompts(), ["/settings", "[Matrix] esc"]);
+    assert_eq!(t.herdr.raw_prompts(), ["/settings", "[Matrix]\nesc"]);
 }
 
 #[test]
@@ -1098,7 +1098,7 @@ fn number_without_numbered_options_is_a_prompt() {
     dialog(&mut t, DIALOG);
     t.tell("1");
     assert!(t.herdr.did("send-keys").is_empty());
-    assert_eq!(t.herdr.raw_prompts(), ["/settings", "[Matrix] 1"]);
+    assert_eq!(t.herdr.raw_prompts(), ["/settings", "[Matrix]\n1"]);
 }
 
 #[test]
@@ -1110,7 +1110,7 @@ fn text_after_a_slash_command_ends_its_screen() {
     assert!(t.herdr.did("send-keys").is_empty());
     assert_eq!(
         t.herdr.raw_prompts(),
-        ["/settings", "[Matrix] Hello", "[Matrix] esc"]
+        ["/settings", "[Matrix]\nHello", "[Matrix]\nesc"]
     );
 }
 
@@ -1126,7 +1126,7 @@ fn work_ends_the_screen_of_a_slash_command() {
     t.tell("esc");
     t.react(&id, &cap(1));
     assert!(t.herdr.did("send-keys").is_empty());
-    assert_eq!(t.herdr.raw_prompts(), ["/settings", "[Matrix] esc"]);
+    assert_eq!(t.herdr.raw_prompts(), ["/settings", "[Matrix]\nesc"]);
 }
 
 #[test]
@@ -1134,7 +1134,7 @@ fn key_word_without_a_slash_command_is_a_prompt() {
     let mut t = T::new();
     t.prompted("esc");
     assert!(t.herdr.did("send-keys").is_empty());
-    assert_eq!(t.herdr.raw_prompts(), ["[Matrix] esc"]);
+    assert_eq!(t.herdr.raw_prompts(), ["[Matrix]\nesc"]);
 }
 
 /// `wA:p1` works on a prompt from the chat and says it will ask, with a

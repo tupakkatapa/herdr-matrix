@@ -20,14 +20,15 @@ const GRACE: Duration = Duration::from_secs(2);
 const KEPT: [&str; 3] = ["PATH", "HOME", "LANG"];
 
 /// The first line to the helper: the media server, its token, the start
-/// of the owner's identity, `<user id>:`, and the directory of the call's
-/// audio.
+/// of the owner's identity, `<user id>:`, the directory of the call's
+/// audio, and how far below what it plays its echo can be heard, in dB.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Join {
     pub url: String,
     pub token: String,
     pub owner: String,
     pub dir: PathBuf,
+    pub echo_coupling: f64,
 }
 
 /// A tone the helper plays.
@@ -50,8 +51,6 @@ pub enum Command {
     Cue(Tone),
     /// Stop what it plays, and drop what waits
     Hush,
-    /// Play at full volume again what it ducked
-    Resume,
     /// Leave the room and exit
     Quit,
 }
@@ -66,7 +65,6 @@ impl Command {
             Self::Cue(Tone::Failed) => json!({"cue": "failed"}),
             Self::Cue(Tone::Notice) => json!({"cue": "notice"}),
             Self::Hush => json!({"hush": true}),
-            Self::Resume => json!({"resume": true}),
             Self::Quit => json!({"quit": true}),
         }
     }
@@ -111,8 +109,25 @@ pub enum Event {
     },
     /// The utterance under way is lost: no `heard` line follows
     Lost,
-    /// The owner spoke over what it played, which it dropped
+    /// The owner spoke over what it plays, which plays ducked until his
+    /// utterance ends
     BargeIn,
+    /// He spoke over it long enough that it stopped what it played, and
+    /// dropped what waited: his voiced ms since he started to, the echo of
+    /// what it played too
+    Hushed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        voiced: Option<u64>,
+        /// How far below what it plays its echo is heard, and the level
+        /// that his speech passed, in dB
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        coupling: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gate: Option<f64>,
+        /// The level of his steps that passed the gate, in dB
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        level: Option<f64>,
+    },
     /// It played this wav of a Say line to its end
     Said {
         path: PathBuf,
@@ -162,6 +177,11 @@ pub const SILENCE: Duration = Duration::from_millis(1500);
 pub const UNFINISHED_SILENCE: Duration = Duration::from_secs(3);
 /// The longest silence that can be set
 pub const SILENCE_MAX: Duration = Duration::from_secs(10);
+/// How far below what the helper plays its echo can be heard in the
+/// owner's audio, in dB, by default, and the bounds of that
+pub const ECHO_COUPLING: f64 = -15.0;
+pub const ECHO_COUPLING_MIN: f64 = -40.0;
+pub const ECHO_COUPLING_MAX: f64 = 0.0;
 
 /// What the bot needs to join a call.
 pub struct Calls {
@@ -175,6 +195,8 @@ pub struct Calls {
     pub silence: Duration,
     /// The same after a text that ends with no full stop
     pub unfinished_silence: Duration,
+    /// How far below what the helper plays its echo can be heard, in dB
+    pub echo_coupling: f64,
 }
 
 /// Puts off a delayed leave on a timer of its own, so slow work of the bot
@@ -349,12 +371,11 @@ mod tests {
         helper.send(&Command::Cue(Tone::Failed)).expect("sent");
         helper.send(&Command::Cue(Tone::Notice)).expect("sent");
         helper.send(&Command::Hush).expect("sent");
-        helper.send(&Command::Resume).expect("sent");
         helper.stop();
         assert!(!helper.running());
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut got = Vec::new();
-        while got.len() < 8 && Instant::now() < deadline {
+        while got.len() < 7 && Instant::now() < deadline {
             got.extend(helper.lines());
             thread::sleep(Duration::from_millis(10));
         }
@@ -365,7 +386,6 @@ mod tests {
             "cue_failed",
             "cue_notice",
             "hush",
-            "resume",
             "quit",
         ];
         assert_eq!(got, lines.map(fixture));
@@ -407,6 +427,15 @@ mod tests {
             ),
             ("lost", Event::Lost),
             ("barge_in", Event::BargeIn),
+            (
+                "hushed",
+                Event::Hushed {
+                    voiced: Some(610),
+                    coupling: Some(-15.0),
+                    gate: Some(-17.0),
+                    level: Some(-12.0),
+                },
+            ),
             (
                 "said",
                 Event::Said {

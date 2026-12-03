@@ -681,6 +681,16 @@ in
             It is at least {option}`programs.herdr.matrix.call.silence`.
           '';
         };
+        echoCoupling = lib.mkOption {
+          type = lib.types.numbers.between (-40) 0;
+          default = -15;
+          description = ''
+            How far below what the bot plays in a call its echo can come back in the owner's audio, in dB.
+            Speech over the bot stops it only when it is 10 dB louder than that echo.
+            Lower it when the bot does not stop as you speak over it; raise it when it stops on its own voice.
+            The journal line `call hushed` shows the `gate` and the `level` of each stop, to tune it.
+          '';
+        };
       };
       record = {
         enable = lib.mkOption {
@@ -983,6 +993,7 @@ in
             HERDR_MATRIX_CALL_HELPER = "${callHelper}";
             HERDR_MATRIX_CALL_SILENCE = toString cfg.matrix.call.silence;
             HERDR_MATRIX_CALL_UNFINISHED_SILENCE = toString cfg.matrix.call.unfinishedSilence;
+            HERDR_MATRIX_CALL_ECHO_COUPLING = toString cfg.matrix.call.echoCoupling;
           }
           // lib.optionalAttrs (cfg.matrix.call.enable && cfg.matrix.call.livekitServiceUrl != null) {
             HERDR_MATRIX_CALL_SERVICE = cfg.matrix.call.livekitServiceUrl;

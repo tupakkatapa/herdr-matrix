@@ -359,6 +359,10 @@ in
       on-service = lib.elem "\"HERDR_MATRIX_CALL_SERVICE=${url}\"" (service on).Service.Environment;
       on-silence = lib.elem "\"HERDR_MATRIX_CALL_SILENCE=1.500000\"" (service on).Service.Environment;
       on-unfinished = lib.elem "\"HERDR_MATRIX_CALL_UNFINISHED_SILENCE=3\"" (service on).Service.Environment;
+      on-echo-coupling = lib.elem "\"HERDR_MATRIX_CALL_ECHO_COUPLING=-15\"" (service on).Service.Environment;
+      echo-coupling-set = lib.elem "\"HERDR_MATRIX_CALL_ECHO_COUPLING=-25.500000\"" (service (withCall { call = call // { echoCoupling = -25.5; }; })).Service.Environment;
+      echo-coupling-max = !(builtins.tryEval (withCall { call = call // { echoCoupling = 5; }; }).programs.herdr.matrix.call.echoCoupling).success;
+      echo-coupling-min = !(builtins.tryEval (withCall { call = call // { echoCoupling = -41; }; }).programs.herdr.matrix.call.echoCoupling).success;
       silence-min = !(builtins.tryEval (withCall { call = call // { silence = 0.6; }; }).programs.herdr.matrix.call.silence).success;
       silence-max = !(builtins.tryEval (withCall { call = call // { unfinishedSilence = 11; }; }).programs.herdr.matrix.call.unfinishedSilence).success;
       unfinished-not-shorter = fails "programs.herdr.matrix.call.unfinishedSilence = 1: it is shorter than programs.herdr.matrix.call.silence = 2. Set programs.herdr.matrix.call.unfinishedSilence to 2 or more."

@@ -10,6 +10,7 @@ use serde_json::json;
 
 use std::time::Duration;
 
+use super::call::Of;
 use super::inbound::failure;
 use super::own_chats::Why;
 use super::route::{By, Call, Facts, Part, Show, route};
@@ -251,6 +252,7 @@ impl Bot {
         sweep: Sweep,
     ) -> Result<bool> {
         let Sweep { away, began } = sweep;
+        self.call_turn_seen(a);
         let (pane, status) = (&a.pane_id, &a.status);
         let changed = prev != Some(status)
             && status.notifies()
@@ -812,10 +814,10 @@ impl Bot {
             match call {
                 _ if waiting.called => {}
                 Call::Now if said => {
-                    bot.call_say(chat, "Done.");
+                    bot.call_say(chat, "Done.", &Of::Answer(pane.to_owned()));
                 }
                 Call::Now if route.chat != Show::Unsaid => {
-                    bot.call_say(chat, &text);
+                    bot.call_say(chat, &text, &Of::Answer(pane.to_owned()));
                 }
                 Call::Later => {
                     let of = if chat.is_none() {
@@ -831,7 +833,7 @@ impl Bot {
                 Show::Hidden => {}
                 Show::Unsaid if said => {}
                 Show::Unsaid => {
-                    bot.call_answer(chat, pane, &text, true);
+                    bot.call_answer(chat, pane, &text, true, &Of::Answer(pane.to_owned()));
                 }
                 Show::Quiet => {
                     bot.post(a, "", post.quiet())?;
@@ -1067,9 +1069,9 @@ impl Bot {
         }
         if route.call == Call::Now {
             if route.chat == Show::Unsaid {
-                self.call_answer(chat, pane, text, false);
+                self.call_answer(chat, pane, text, false, &Of::Answer(pane.to_owned()));
             } else {
-                self.call_speak(chat, text, false);
+                self.call_speak(chat, text, false, &Of::Answer(pane.to_owned()));
             }
             let id = waiting.seen.last().cloned().flatten().unwrap_or_default();
             self.waiting(pane).progress.said_first = Some(id);
@@ -1135,6 +1137,7 @@ impl Bot {
     /// one. A key or an answer to a choice goes on with the call and the
     /// record turn of the turn that the choice stopped.
     pub(super) fn expect(&mut self, pane: &str, turn: &Turn, what: Expect) {
+        self.call_unmute(pane);
         let Expect {
             reached,
             origin,

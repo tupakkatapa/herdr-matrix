@@ -168,9 +168,9 @@ fn message_in_a_contact_chat_reaches_only_its_agent() {
     assert_eq!(
         t.herdr.raw_prompts(),
         [
-            "[Matrix] 1",
-            "[Matrix] Pear please",
-            "[Matrix] y",
+            "[Matrix]\n1",
+            "[Matrix]\nPear please",
+            "[Matrix]\ny",
             "/compact"
         ]
     );

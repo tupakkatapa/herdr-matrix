@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use crate::testutil::TempDir;
-use herdr_matrix::bot::{Bot, Deps, MARK, To};
+use herdr_matrix::bot::{Bot, Deps, MARK, To, VOICE};
 use herdr_matrix::herdr::Herdr;
 use herdr_matrix::kind::Turn;
 use herdr_matrix::matrix::{Matrix, Source, quote};
@@ -98,17 +98,15 @@ impl FakeHerdr {
         self.calls().last().cloned().unwrap_or_default()
     }
 
-    /// Calls of one verb, prompts without the bot's marker.
+    /// Calls of one verb, prompts without the bot's marker and the mark
+    /// of a transcript, and the other marks on the line of the text.
     pub fn did(&self, verb: &str) -> Vec<Vec<String>> {
-        let mark = format!("{MARK} ");
         self.calls()
             .into_iter()
             .filter(|c| c.len() >= 2 && c[0] == "agent" && c[1] == verb)
             .map(|mut c| {
-                if verb == "prompt"
-                    && let Some(bare) = c[3].strip_prefix(&mark).map(str::to_owned)
-                {
-                    c[3] = bare;
+                if verb == "prompt" {
+                    c[3] = bare(&c[3]);
                 }
                 c
             })
@@ -121,6 +119,19 @@ impl FakeHerdr {
             .filter(|c| c[0] == "agent" && c[1] == "prompt")
             .map(|c| c[3].clone())
             .collect()
+    }
+}
+
+/// `prompt` without the bot's marker and the mark of a transcript, with
+/// the other marks on the line of the text.
+fn bare(prompt: &str) -> String {
+    let Some(rest) = prompt.strip_prefix(MARK) else {
+        return prompt.to_owned();
+    };
+    let rest = rest.strip_prefix(&format!(" {VOICE}")).unwrap_or(rest);
+    match rest.strip_prefix('\n') {
+        Some(text) => text.to_owned(),
+        None => rest.trim_start_matches(' ').replacen('\n', " ", 1),
     }
 }
 

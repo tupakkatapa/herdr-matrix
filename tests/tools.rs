@@ -1834,6 +1834,7 @@ fn guide_names_each_marker_and_agent_command() {
     let (_, usage, _) = run(&["help"], &[], "");
     for word in [
         herdr_matrix::bot::MARK,
+        herdr_matrix::bot::VOICE,
         herdr_matrix::bot::SPOKEN,
         herdr_matrix::bot::CALL,
         herdr_matrix::bot::SILENT,

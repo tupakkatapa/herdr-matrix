@@ -34,9 +34,13 @@ pub use record::Record;
 
 /// Marks a prompt from the chat, so the agent answers for a phone
 pub const MARK: &str = "[Matrix]";
-/// Follows [`MARK`] when the last message of the answer is spoken
+/// Follows [`MARK`] when the words are a transcript of a voice message
+pub const VOICE: &str = "[voice]";
+/// Follows [`MARK`], or [`VOICE`], when the last message of the answer is
+/// spoken
 pub const SPOKEN: &str = "[spoken]";
-/// Follows [`MARK`], in place of [`SPOKEN`], when a call says the answer
+/// Follows [`MARK`], in place of [`VOICE`] and [`SPOKEN`], when a call says
+/// the answer
 pub const CALL: &str = "[call]";
 /// The whole last message of a turn that posts nothing
 pub const SILENT: &str = "NOOP";
