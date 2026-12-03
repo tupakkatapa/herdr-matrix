@@ -49,6 +49,13 @@ const LAST_LINE_MARGIN: Duration = Duration::from_secs(1);
 /// How long after the helper said a sentence the owner's microphone may
 /// still give it back
 const ECHO_AFTER: Duration = Duration::from_secs(1);
+/// What the chat says of a mode that a call heard while the bot played
+pub(super) const NOT_QUIET: &str = "Mode not changed: say it again when the call is quiet.";
+/// The longest cue tone of the helper
+const CUE_LONGEST: Duration = Duration::from_millis(400);
+/// How long the bot keeps what it played in a call: longer than an
+/// utterance takes to reach it
+const PLAYED_KEPT: Duration = Duration::from_mins(2);
 
 /// Why the bot leaves a call: as the journal says it, and as the chat
 /// says it after "I left the call: "; none when the owner need not know.
@@ -212,11 +219,17 @@ struct Joined {
     music_of: Option<String>,
     /// What keyword mode keeps of the window
     window: listen::Window,
+    /// Since when the helper plays a sentence or a cue of the bot, and
+    /// until when it did last, none while it does not; and when it played
+    /// before, each span to the end of its echo
+    playing: Option<(f64, f64)>,
+    played: Vec<(f64, f64)>,
 }
 
 /// An utterance of the owner that whisper hears: its job, its wav, its
 /// length in ms, the end of its last sound, when the helper wrote its
-/// line, and when the bot read that, in seconds since 1970.
+/// line, and when the bot read that, in seconds since 1970; and true when
+/// it started while the bot played.
 struct Utterance {
     job: u64,
     path: PathBuf,
@@ -224,6 +237,7 @@ struct Utterance {
     end: f64,
     wrote: Option<f64>,
     read: f64,
+    over_bot: bool,
 }
 
 /// The start of a wav of `ms` that ended at `end`; `end` without its
@@ -243,6 +257,9 @@ struct Kept {
     last: f64,
     /// True when the owner's microphone may have heard the music in it
     over_music: bool,
+    /// True when an utterance of it started while the bot played, or its
+    /// echo could come back
+    over_bot: bool,
     /// In keyword mode, true when its first utterance started with the
     /// keyword
     keyed: bool,
@@ -262,6 +279,7 @@ impl Kept {
         let first = start.map(|start| start + secs(from));
         let last = start.map_or(end, |start| start + secs(to));
         let kept_over_music = kept.as_ref().is_some_and(|kept| kept.over_music);
+        let over_bot = kept.as_ref().is_some_and(|kept| kept.over_bot);
         let keyed = kept.as_ref().is_some_and(|kept| kept.keyed);
         let (heard, start) = match kept {
             None => (heard.clone(), start),
@@ -282,6 +300,7 @@ impl Kept {
             start,
             last,
             over_music: kept_over_music,
+            over_bot,
             keyed,
         }
     }
@@ -291,7 +310,7 @@ impl Kept {
 /// it: the call's room and pane, what the bot kept of it, the utterances
 /// that whisper hears and the jobs of those that started over the music,
 /// the pane of the agent that played the music, in keyword mode the
-/// keyword and whether the next utterance is the first after the wake, the
+/// keyword and the job of the utterance that the wake started, the
 /// directory of their wavs, and whether it goes to the agent, or to the
 /// chat as not sent.
 struct Orphan {
@@ -302,7 +321,7 @@ struct Orphan {
     over_music: Vec<u64>,
     music_of: Option<String>,
     keyword: Option<String>,
-    woke: bool,
+    wake: Option<u64>,
     dir: PathBuf,
     deliver: bool,
 }
@@ -510,6 +529,41 @@ impl Joined {
     /// become speech, and whisper hears nothing that he said.
     fn quiet(&self) -> bool {
         self.speaking.is_none() && self.rising.is_none() && self.hearing_now.is_empty()
+    }
+
+    /// The helper plays from `now` until `until` at least.
+    fn plays(&mut self, now: f64, until: f64) {
+        let (_, last) = self.playing.get_or_insert((now, now));
+        *last = last.max(until);
+    }
+
+    /// What the helper plays at `now`: while it has a sentence of the bot,
+    /// it plays on; else what it played is over, and goes to `played`
+    /// with its echo.
+    fn play_seen(&mut self, now: f64) {
+        match self.playing {
+            Some((from, last)) if !self.saying.is_empty() => {
+                self.playing = Some((from, last.max(now)));
+            }
+            Some((from, last)) if now > last => {
+                self.played.push((from, last + ECHO_AFTER.as_secs_f64()));
+                self.playing = None;
+            }
+            _ => {}
+        }
+        let kept = PLAYED_KEPT.as_secs_f64();
+        self.played.retain(|(_, until)| now - until < kept);
+    }
+
+    /// True when the owner's microphone may have heard the bot at `at`:
+    /// a sentence, a cue or the music played, or its echo could come back.
+    fn bot_heard(&self, at: f64) -> bool {
+        self.playing.is_some_and(|(from, _)| from <= at)
+            || self
+                .played
+                .iter()
+                .any(|&(from, until)| from <= at && at <= until)
+            || music::music_heard(self, at)
     }
 
     /// Reads what the helper wrote since the last look into `unread`.
@@ -1163,7 +1217,8 @@ impl Bot {
         let greeting = match (name, keyword) {
             (Some(name), Some((_, call))) => format!("Hello. You talk to {name}. {call}"),
             (Some(name), None) => format!("Hello. You talk to {name}."),
-            (None, _) => self.no_agent_line().to_owned(),
+            (None, Some((_, call))) => format!("{} {call}", self.no_agent_line()),
+            (None, None) => self.no_agent_line().to_owned(),
         };
         self.call_line(chat.as_ref(), &greeting);
         self.join_turn(pane.as_deref(), chat.as_ref());
@@ -1274,6 +1329,9 @@ impl Bot {
             }
         };
         let now = self.now();
+        let agent = pane
+            .map(str::to_owned)
+            .or_else(|| self.attached(&self.listed).map(|a| a.pane_id.clone()));
         self.rtc.joined.insert(
             room.to_owned(),
             Joined {
@@ -1325,7 +1383,12 @@ impl Bot {
                 music: None,
                 music_until: 0.0,
                 music_of: None,
-                window: listen::Window::default(),
+                window: listen::Window {
+                    agent,
+                    ..listen::Window::default()
+                },
+                playing: None,
+                played: Vec::new(),
             },
         );
         Ok(())
@@ -1566,7 +1629,7 @@ impl Bot {
             over_music,
             music_of: joined.music_of.clone(),
             keyword: self.call_keyword(joined.pane.as_deref()),
-            woke: joined.window.woke,
+            wake: joined.window.wake,
             dir: joined.dir.clone(),
             deliver,
         };
@@ -1611,7 +1674,7 @@ impl Bot {
         if self.music_refuses(&kept, orphan.music_of.as_deref(), agent.as_deref()) {
             self.log(&format!("{} call heard over the music", place(pane, room)));
             self.post_unheard(room, pane, text, music::OVER_MUSIC);
-        } else if !self.open_refused(pane, text, kept.keyed) {
+        } else if !self.open_refused(pane, &kept) {
             self.deliver_heard(&kept.heard, pane);
         }
     }
@@ -1633,7 +1696,7 @@ impl Bot {
         }
         let orphan = &mut self.rtc.orphans[i];
         let over_music = orphan.over_music.contains(&utterance.job);
-        let woke = std::mem::take(&mut orphan.woke);
+        let woke = orphan.wake == Some(utterance.job);
         let keyed = listen::strip_heard(&mut heard, orphan.keyword.as_deref(), woke);
         match heard {
             Ok((heard, _)) if no_words(&heard.text) || filler(&heard.text, over_music) => {}
@@ -1641,6 +1704,7 @@ impl Bot {
                 let first = orphan.kept.is_none();
                 let mut kept = Kept::add(orphan.kept.take(), &heard, utterance.ms, utterance.end);
                 kept.over_music |= over_music;
+                kept.over_bot |= utterance.over_bot;
                 kept.keyed |= first && keyed;
                 orphan.kept = Some(kept);
             }
@@ -1764,7 +1828,7 @@ impl Bot {
         let Some(speak) = self.deps.speak.as_ref().filter(|_| running) else {
             return;
         };
-        let spoken = speak(&speech(text).said, Audio::Wav);
+        let spoken = speak(&self.unkeyed(&speech(text).said), Audio::Wav);
         let (file, ms) = match spoken.and_then(|(wav, ms)| Ok((self.write_say(room, &wav)?, ms))) {
             Ok(written) => written,
             Err(err) => {
@@ -1835,6 +1899,7 @@ impl Bot {
                 Some(why) => self.leave_call(&room, why),
                 None => {
                     self.music_follows_the_call();
+                    self.keyword_follows_the_agent();
                     self.speech_lost(&room, now);
                     self.say_held(&room);
                     self.deliver_kept(&room, now);
@@ -1946,6 +2011,7 @@ impl Bot {
     /// heard is dropped.
     fn helper_lines(&mut self, room: &str, now: f64) -> Option<Why> {
         let joined = self.rtc.joined.get_mut(room)?;
+        joined.play_seen(now);
         joined.pull();
         let lines = std::mem::take(&mut joined.unread);
         let at = place(joined.pane.as_deref(), room);
@@ -2004,9 +2070,7 @@ impl Bot {
                     self.hushed(room);
                 }
                 Some(event) if is_crowded(&event) => {}
-                Some(event @ (Event::Woke { .. } | Event::Slept { .. })) => {
-                    self.window_line(room, &at, &event);
-                }
+                Some(event) if listen::of_window(&event) => self.window_line(room, &at, &event),
                 Some(Event::Error { message }) => {
                     if let Some(joined) = self.rtc.joined.get_mut(room) {
                         joined.speaking = None;
@@ -2063,6 +2127,7 @@ impl Bot {
         };
         let end = stamp(end, read).unwrap_or(read - joined.end_lag);
         joined.speaking = None;
+        let woke = std::mem::take(&mut joined.window.woke);
         let place = place(joined.pane.as_deref(), room);
         if path.parent() != Some(joined.dir.as_path())
             || !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file())
@@ -2086,6 +2151,10 @@ impl Bot {
         };
         self.rtc.jobs += 1;
         let job = self.rtc.jobs;
+        if woke {
+            joined.window.wake = Some(job);
+        }
+        let over_bot = joined.bot_heard(started(ms, end));
         joined.hearing_now.push_back(Utterance {
             job,
             path: path.clone(),
@@ -2093,6 +2162,7 @@ impl Bot {
             end,
             wrote: at,
             read,
+            over_bot,
         });
         hear.start(job, path);
         self.take_heard();
@@ -2123,7 +2193,7 @@ impl Bot {
     /// transcript without words is dropped.
     fn heard_utterance(&mut self, room: &str, utterance: Utterance, (heard, took): Transcript) {
         let mut heard = heard;
-        let keyed = self.strip_keyword(room, &mut heard);
+        let keyed = self.strip_keyword(room, utterance.job, &mut heard);
         let Utterance {
             job,
             path,
@@ -2131,6 +2201,7 @@ impl Bot {
             end,
             wrote,
             read,
+            over_bot,
         } = utterance;
         if let Err(err) = files::remove(&path) {
             self.log(&format!("error: {}: {err}", path.display()));
@@ -2222,7 +2293,7 @@ impl Bot {
                     times.runs.add(&runs);
                     times.hear += took;
                 }
-                self.keep_heard(room, (&heard, keyed), ms, end);
+                self.keep_heard(room, (&heard, keyed, over_bot), ms, end);
             }
         }
     }
@@ -2238,7 +2309,7 @@ impl Bot {
     fn keep_heard(
         &mut self,
         room: &str,
-        (heard, keyed): (&Heard, bool),
+        (heard, keyed, over_bot): (&Heard, bool, bool),
         ms: Option<u64>,
         end: f64,
     ) {
@@ -2265,6 +2336,7 @@ impl Bot {
         let first = joined.kept.is_none();
         let mut kept = Kept::add(joined.kept.take(), heard, ms, end);
         kept.over_music |= over_music;
+        kept.over_bot |= over_bot;
         kept.keyed |= first && keyed;
         let silence = if unfinished(&kept.heard.text) {
             calls.unfinished_silence
@@ -2691,7 +2763,7 @@ impl Bot {
             ));
             return;
         }
-        if self.open_refused(pane.as_deref(), text, kept.keyed) || self.music_word(room, text) {
+        if self.open_refused(pane.as_deref(), &kept) || self.music_word(room, text) {
             return;
         }
         let music_of = self.rtc.joined.get(room).and_then(|j| j.music_of.clone());
@@ -2934,12 +3006,21 @@ impl Bot {
     }
 
     /// Writes `line` to the helper of the call in `room`; true when it took
-    /// it. A failure is logged once a call.
+    /// it. A sentence, a cue or a follow-up note that it took plays from
+    /// now. A failure is logged once a call.
     fn tell_helper(&mut self, room: &str, command: &Command) -> bool {
+        let now = self.now();
         let Some(joined) = self.rtc.joined.get_mut(room) else {
             return false;
         };
         let Err(err) = joined.helper.send(command) else {
+            match command {
+                Command::Say(_) => joined.plays(now, now),
+                Command::Cue(_) | Command::Follow => {
+                    joined.plays(now, now + CUE_LONGEST.as_secs_f64());
+                }
+                _ => {}
+            }
             return true;
         };
         if joined.logged.insert("input") {
@@ -3259,6 +3340,10 @@ impl Bot {
             (joined.heard_to, joined.cut) = (None, None);
         }
         for sentence in sentences(&said) {
+            let sentence = self.unkeyed(&sentence);
+            if sentence.is_empty() {
+                continue;
+            }
             told.whole = false;
             let goes = (!self.hush_waits(&room)).then_some(ends);
             let Some(file) = self.keep_saying(&room, sentence, of, number, goes) else {

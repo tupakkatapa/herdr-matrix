@@ -8,6 +8,7 @@ use serde_json::Value;
 
 use super::helpers::{plain_words, quoted};
 use super::{Delivery, Holder, How, Kept, Message, Unsent};
+use crate::bot::call::NOT_QUIET;
 use crate::bot::poll::{Expect, Reached};
 use crate::bot::{
     Bot, CALL, MARK, REPLY_HINT, SENT_MAX, SPOKEN, To, VOICE, herdr_failed, not_running,
@@ -108,7 +109,7 @@ impl Bot {
         // The voice of an agent can come back through the microphone
         let refused = match word.as_str() {
             "!attach" => Some("Not attached: say attach again when the call is quiet."),
-            "!listen" => Some("Mode not changed: say it again when the call is quiet."),
+            "!listen" => Some(NOT_QUIET),
             _ => None,
         };
         if kind == Delivery::Call

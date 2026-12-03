@@ -98,6 +98,7 @@ impl Bot {
         self.state.own_chats.insert(to.clone(), chat);
         self.missing.shift_remove(from);
         self.state.pending.shift_remove(from);
+        self.window_turn_over(from);
         self.end_choice(from);
         if self.state.attached.as_deref() == Some(from) {
             self.state.attached = Some(to.clone());

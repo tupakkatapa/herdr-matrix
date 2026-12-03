@@ -688,6 +688,7 @@ impl Bot {
         for pane in &gone {
             self.end_choice(pane);
             self.state.pending.shift_remove(pane);
+            self.window_turn_over(pane);
         }
         self.reported.retain(|p, _| current.contains_key(p));
         self.outside.retain(|p, _| current.contains_key(p));
@@ -945,7 +946,7 @@ impl Bot {
         waiting: &Pending,
         post: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<()> {
-        self.done(pane)?;
+        self.drop_turn(pane)?;
         let here = std::mem::replace(&mut self.here, Here::of(waiting.thread.clone()));
         let posted = post(self);
         self.here = here;
@@ -953,6 +954,7 @@ impl Bot {
             self.state.pending.insert(pane.to_owned(), waiting.clone());
             self.save()?;
         }
+        self.window_turn_over(pane);
         posted
     }
 
@@ -1254,7 +1256,15 @@ impl Bot {
         }
     }
 
+    /// Ends the turn under way in `pane`.
     pub(super) fn done(&mut self, pane: &str) -> Result<()> {
+        self.drop_turn(pane)?;
+        self.window_turn_over(pane);
+        Ok(())
+    }
+
+    /// Forgets the turn under way in `pane`.
+    fn drop_turn(&mut self, pane: &str) -> Result<()> {
         if self.state.pending.shift_remove(pane).is_some() {
             self.save()?;
         }

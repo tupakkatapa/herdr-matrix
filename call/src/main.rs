@@ -318,6 +318,10 @@ enum Event {
     Slept {
         why: &'static str,
     },
+    /// In keyword mode, the spotter cannot load: the helper hears nothing
+    SpotterFailed {
+        message: String,
+    },
     /// The media server rates the connection of this participant of the
     /// owner anew: `excellent`, `good`, `poor` or `lost`
     Quality {
@@ -1197,7 +1201,9 @@ fn spotter(model: Option<&Path>, keyword: Option<&str>, threshold: f32) -> Optio
     match Spotter::new(model, keyword, threshold) {
         Ok(spotter) => Some(Box::new(spotter)),
         Err(error) => {
-            report(&error.context("the keyword spotter"));
+            emit(&Event::SpotterFailed {
+                message: format!("{:#}", error.context("the keyword spotter")),
+            });
             None
         }
     }
@@ -2025,8 +2031,17 @@ mod tests {
             at: 1_700_000_000_000,
         };
         let slept = Event::Slept { why: "quiet" };
+        let failed = Event::SpotterFailed {
+            message: "the keyword spotter: the keyword has the token ▁XX, which the model does \
+                      not know"
+                .into(),
+        };
         assert_eq!(serde_json::to_string(&woke).unwrap(), fixture!("woke"));
         assert_eq!(serde_json::to_string(&slept).unwrap(), fixture!("slept"));
+        assert_eq!(
+            serde_json::to_string(&failed).unwrap(),
+            fixture!("spotter_failed")
+        );
     }
 
     #[test]

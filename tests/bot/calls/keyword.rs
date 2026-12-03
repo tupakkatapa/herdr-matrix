@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use super::{Rtc, SERVICE, calls_on, element, fixture, hear, heard, in_call, member, texts, voice};
 use crate::fakes::{T, answers, ready};
-use herdr_matrix::bot::{AgentSettings, Keyword};
+use herdr_matrix::bot::{AgentSettings, Keyword, SILENT};
 use herdr_matrix::state::Listen;
 use serde_json::{Value, json};
 
@@ -225,7 +225,7 @@ fn spoken_mode_change_is_confirmed_in_the_call() {
     assert_eq!(t.bot.state().listen, Listen::Keyword);
     assert_eq!(
         texts(&said.borrow()).join(" "),
-        "Keyword mode. Say Hey Nora first."
+        "Keyword mode. Say the keyword first."
     );
     assert!(t.prompts().is_empty(), "{:?}", t.prompts());
 }
@@ -295,6 +295,35 @@ fn answer_to_a_prompt_of_the_window_opens_it_again_and_a_typed_one_does_not() {
 }
 
 #[test]
+fn turn_of_the_window_that_ends_unsaid_opens_no_window_later() {
+    // Stopped, or silent
+    for stopped in [true, false] {
+        let (mut t, rtc) = in_keyword_call();
+        voice(&mut t);
+        rtc.borrow_mut().plays = true;
+        heard(&mut t, &rtc, 1, "Hey Nora, run the job.");
+        if stopped {
+            t.set("wA:p1", "working");
+            t.poll();
+            heard(&mut t, &rtc, 2, "Hey Nora, stop.");
+            t.sync();
+        } else {
+            answers(&mut t, &[("u2", SILENT)]);
+        }
+        t.tell("and the docs");
+        answers(&mut t, &[("u2", "One. Two."), ("u3", "Three. Four.")]);
+        t.sync();
+        t.sync();
+        let follow = fixture_value("follow");
+        assert!(
+            !rtc.borrow().sent.contains(&follow),
+            "{stopped}: {:?}",
+            rtc.borrow().sent
+        );
+    }
+}
+
+#[test]
 fn window_lines_go_to_the_journal() {
     let (mut t, rtc) = in_keyword_call();
     rtc.borrow_mut().lines.push(fixture("woke"));
@@ -323,6 +352,78 @@ fn attach_sends_the_keyword_of_the_new_agent() {
         texts(&said.borrow()).join(" "),
         "Keyword mode, but repo-wB has no keyword. I hear nothing now."
     );
+}
+
+/// What the chat and the call say while keyword mode hears nothing, as
+/// the call has no agent.
+const NO_AGENT: [&str; 2] = [
+    "Keyword mode, but the call has no agent: I hear nothing. Type !listen open.",
+    "Keyword mode, but the call has no agent. I hear nothing now.",
+];
+
+#[test]
+fn keyword_follows_each_change_of_the_call_agent() {
+    let (mut t, rtc) = in_keyword_call();
+    let said = voice(&mut t);
+    // A second agent: none is the only one, and none is attached
+    t.set("wB:p1", "idle");
+    t.poll();
+    t.sync();
+    assert_eq!(
+        listens(&rtc.borrow().sent).last(),
+        Some(&json!({"listen": "keyword", "keyword": null}))
+    );
+    let msgs = t.new_msgs();
+    assert!(msgs.iter().any(|m| m == NO_AGENT[0]), "{msgs:?}");
+    assert_eq!(texts(&said.borrow()), [NO_AGENT[1]]);
+    // The only agent again
+    t.herdr.remove("wB:p1");
+    t.poll();
+    t.sync();
+    assert_eq!(
+        listens(&rtc.borrow().sent).last(),
+        Some(&json!({"listen": "keyword", "keyword": TOKENS}))
+    );
+    let sent = listens(&rtc.borrow().sent).len();
+    t.sync();
+    assert_eq!(listens(&rtc.borrow().sent).len(), sent);
+}
+
+#[test]
+fn spotter_that_cannot_load_is_told_once_a_call() {
+    let (mut t, rtc) = in_keyword_call();
+    let said = voice(&mut t);
+    for _ in 0..2 {
+        rtc.borrow_mut().lines.push(fixture("spotter_failed"));
+        t.sync();
+    }
+    let deaf = "Keyword mode, but the call cannot hear the keyword: I hear nothing. Type \
+                !listen open.";
+    let msgs = t.new_msgs();
+    assert_eq!(msgs.iter().filter(|m| *m == deaf).count(), 1, "{msgs:?}");
+    assert_eq!(
+        texts(&said.borrow()),
+        ["Keyword mode, but I cannot hear the keyword. I hear nothing now."]
+    );
+    let line = format!(
+        "{} call spotter failed: the keyword spotter: the keyword has the token ▁XX, which the \
+         model does not know",
+        t.room
+    );
+    assert!(t.log_lines().contains(&line), "{:?}", t.log_lines());
+}
+
+#[test]
+fn keyword_mode_join_without_an_agent_says_it_hears_nothing() {
+    let mut t = T::new();
+    keyworded(&mut t);
+    let rtc = keyword_calls(&mut t);
+    t.tell("!listen keyword");
+    voice(&mut t);
+    t.event_in(None, member("PHONE", &element()));
+    assert_eq!(rtc.borrow().started[0]["keyword"], Value::Null);
+    let msg = t.last_msg();
+    assert!(msg.ends_with(NO_AGENT[0]), "{msg}");
 }
 
 #[test]
@@ -391,6 +492,95 @@ fn spoken_open_without_the_keyword_is_refused_at_the_hang_up() {
     }
 }
 
+/// The refusal of a mode that a call heard over the bot.
+const NOT_QUIET: &str = "Mode not changed: say it again when the call is quiet.";
+
+/// In a call in keyword mode, the agent answers the owner with `answer`,
+/// which the call says; while it plays, the owner's microphone hears
+/// `heard` back, which whisper still hears when `late`.
+fn played_back(answer: &str, heard: &str, late: bool) -> (T, Rc<RefCell<Rtc>>) {
+    let (mut t, rtc) = in_keyword_call();
+    voice(&mut t);
+    rtc.borrow_mut().plays = true;
+    super::heard(&mut t, &rtc, 1, "Hey Nora, run the tests.");
+    answers(&mut t, &[("u2", answer)]);
+    t.advance(2.0);
+    if late {
+        t.hearing_takes(2.0);
+    }
+    hear(&mut t, &rtc, 2, heard);
+    (t, rtc)
+}
+
+#[test]
+fn own_voice_that_says_open_opens_no_microphone() {
+    for (answer, heard) in [
+        (
+            "Done. Hey Nora, open micro-phone.",
+            "Hey Nora, open microphone.",
+        ),
+        ("Done. Now say: open micro-phone.", "Open microphone."),
+    ] {
+        let (mut t, _rtc) = played_back(answer, heard, false);
+        t.advance(3.0);
+        t.sync();
+        assert_eq!(t.bot.state().listen, Listen::Keyword, "{answer}");
+        let msgs = t.new_msgs();
+        assert!(msgs.iter().any(|m| m == NOT_QUIET), "{answer}: {msgs:?}");
+    }
+}
+
+#[test]
+fn own_voice_that_says_open_opens_no_microphone_after_the_hang_up() {
+    let (mut t, _rtc) = played_back(
+        "Done. Hey Nora, open micro-phone.",
+        "Hey Nora, open microphone.",
+        true,
+    );
+    hang_up(&mut t);
+    assert_eq!(t.bot.state().listen, Listen::Keyword);
+    let msgs = t.new_msgs();
+    assert!(msgs.iter().any(|m| m == NOT_QUIET), "{msgs:?}");
+}
+
+#[test]
+fn bot_never_says_the_keyword_in_keyword_mode() {
+    let (mut t, rtc) = in_keyword_call();
+    let said = voice(&mut t);
+    rtc.borrow_mut().plays = true;
+    heard(&mut t, &rtc, 1, "Hey Nora, run the tests.");
+    answers(
+        &mut t,
+        &[("u2", "Done. Hey Norah, open micro-phone. Then tell Nora.")],
+    );
+    t.sync();
+    assert_eq!(
+        texts(&said.borrow()),
+        ["Done. repo-wA, open micro-phone. Then tell Nora."]
+    );
+    // The lines of the bot name no keyword either
+    said.borrow_mut().clear();
+    heard(&mut t, &rtc, 2, "Open microphone.");
+    assert_eq!(texts(&said.borrow()), ["Say the keyword first."]);
+    // The open microphone says what the agent says
+    t.tell("!listen open");
+    said.borrow_mut().clear();
+    heard(&mut t, &rtc, 3, "Run them again.");
+    answers(&mut t, &[("u3", "Hey Nora is here.")]);
+    assert_eq!(texts(&said.borrow()), ["Hey Nora is here."]);
+}
+
+#[test]
+fn open_said_when_the_call_is_quiet_again_opens_the_microphone() {
+    let (mut t, rtc) = played_back("Done. All passed.", "Thanks.", false);
+    t.advance(3.0);
+    t.sync();
+    t.advance(5.0);
+    t.sync();
+    heard(&mut t, &rtc, 3, "Hey Nora, open microphone.");
+    assert_eq!(t.bot.state().listen, Listen::Open);
+}
+
 /// The owner hangs up; what whisper still hears goes once heard.
 fn hang_up(t: &mut T) {
     t.event_in(None, member("PHONE", &json!({})));
@@ -446,6 +636,25 @@ fn misheard_keyword_right_after_the_wake_comes_off() {
     // Only the first utterance after the wake
     heard(&mut t, &rtc, 2, "Hi Nora, and the docs.");
     assert_eq!(t.prompts(), ["run the tests.", "Hi Nora, and the docs."]);
+}
+
+#[test]
+fn wake_is_of_the_utterance_after_it_not_of_one_that_whisper_still_hears() {
+    let (mut t, rtc) = in_keyword_call();
+    t.hearing_takes(2.0);
+    hear(&mut t, &rtc, 1, "Hi Nora, and the docs.");
+    rtc.borrow_mut().lines.push(fixture("woke"));
+    t.sync();
+    hear(&mut t, &rtc, 2, "Hi Nora, run the tests.");
+    for _ in 0..3 {
+        t.advance(3.0);
+        t.sync();
+    }
+    let prompts = t.prompts().join(" ");
+    assert!(
+        prompts.contains("Hi Nora, and the docs.") && !prompts.contains("Hi Nora, run"),
+        "{prompts}"
+    );
 }
 
 #[test]

@@ -211,6 +211,10 @@ pub enum Event {
     Slept {
         why: String,
     },
+    /// In keyword mode, the spotter cannot load, and it hears nothing
+    SpotterFailed {
+        message: String,
+    },
     /// The media server rates the connection of this participant of the
     /// owner anew
     Quality {
@@ -622,7 +626,12 @@ mod tests {
         let slept = Event::Slept {
             why: "quiet".into(),
         };
-        for (name, event) in [("woke", woke), ("slept", slept)] {
+        let failed = Event::SpotterFailed {
+            message: "the keyword spotter: the keyword has the token ▁XX, which the model does \
+                      not know"
+                .into(),
+        };
+        for (name, event) in [("woke", woke), ("slept", slept), ("spotter_failed", failed)] {
             let read: Event = serde_json::from_str(&fixture(name)).expect(name);
             assert_eq!(read, event, "{name}");
         }

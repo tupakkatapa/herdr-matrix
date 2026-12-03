@@ -8,9 +8,10 @@
 let
   manifest = (lib.importTOML ../../../call/Cargo.toml).package;
 in
-# call/src/spot.rs writes the structs of the C API by hand, as 1.12 has them
-assert lib.assertMsg (lib.versions.majorMinor sherpa-onnx.version == "1.12")
-  "sherpa-onnx ${sherpa-onnx.version}: call/src/spot.rs writes the structs of the C API of sherpa-onnx 1.12 by hand. Compare them with include/sherpa-onnx/c-api/c-api.h of ${sherpa-onnx.version}, then change the version in nix/packages/herdr-matrix-call/default.nix.";
+# call/src/spot.rs writes the structs of the C API by hand, as 1.12.38 has
+  # them; a patch release can change them
+assert lib.assertMsg (sherpa-onnx.version == "1.12.38")
+  "sherpa-onnx ${sherpa-onnx.version}: call/src/spot.rs writes the structs of the C API of sherpa-onnx 1.12.38 by hand. Compare them with include/sherpa-onnx/c-api/c-api.h of ${sherpa-onnx.version}, then change the version in nix/packages/herdr-matrix-call/default.nix.";
 rustPlatform.buildRustPackage {
   pname = manifest.name;
   inherit (manifest) version;
