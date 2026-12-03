@@ -1681,8 +1681,9 @@ fn hang_up_gives_the_agent_what_was_heard_and_another_end_drops_it() {
     assert!(silent(&mut t, 5.0).is_empty());
 }
 
-#[test]
-fn journal_times_each_stage_of_a_call_turn() {
+/// The owner said a prompt in the call: whisper takes 0.6 s and the voice
+/// 0.4 s a sentence.
+fn timed_call_turn() -> T {
     let (mut t, rtc) = in_call();
     let clock = t.clock.clone();
     t.bot.deps_mut().transcribe = Some(Box::new(move |_, _| {
@@ -1691,6 +1692,7 @@ fn journal_times_each_stage_of_a_call_turn() {
             convert: 30,
             cut: 0,
             whisper: vec![(120, true), (450, false)],
+            load: vec![310],
         };
         Ok(("Run the tests.".into(), runs))
     }));
@@ -1708,6 +1710,12 @@ fn journal_times_each_stage_of_a_call_turn() {
     t.advance(0.1);
     t.sync();
     assert_eq!(t.prompts().len(), 1);
+    t
+}
+
+#[test]
+fn journal_times_each_stage_of_a_call_turn() {
+    let mut t = timed_call_turn();
     t.set("wA:p1", "working");
     t.advance(1.0);
     t.poll();
@@ -1722,10 +1730,40 @@ fn journal_times_each_stage_of_a_call_turn() {
         t.log_lines(),
         [format!(
             "{} call turn: detect=700 pickup=200 convert=30 cut=0 whisper=120!+450 \
-             hear=600 wait=1500 deliver=0 first=2100 end=2750 sure=150 voice=400/400 \
-             play=400 total=4650",
+             load=310 hear=600 wait=1500 deliver=0 first=2100 progress=- end=2750 sure=150 \
+             voice=400/400 play=400 total=4650",
             t.room
         )]
+    );
+}
+
+#[test]
+fn journal_times_the_progress_the_call_said_apart_from_the_answer() {
+    let mut t = timed_call_turn();
+    t.set("wA:p1", "working");
+    t.advance(1.0);
+    t.poll();
+    let first = [("u2", "Let me run them.")];
+    t.said("wA:p1", &first, None);
+    t.answers
+        .borrow_mut()
+        .get_mut("wA:p1")
+        .expect("a turn")
+        .tool_waits = true;
+    t.advance(1.0);
+    t.poll();
+    t.said("wA:p1", &[first[0], ("u3", "All tests pass.")], None);
+    t.advance(1.0);
+    t.poll();
+    t.set("wA:p1", "idle");
+    t.advance(0.5);
+    t.clear_log();
+    t.poll();
+    let line = t.log_lines().join("\n");
+    assert!(
+        line.contains(" first=2100 progress=2500 end=4150 ")
+            && line.contains(" voice=400/400 play=400 "),
+        "{line}"
     );
 }
 
@@ -2080,6 +2118,468 @@ fn answer_is_said_a_sentence_at_a_time() {
     );
 }
 
+/// The agent in `wA:p1` works and writes `messages` one by one, a poll
+/// after each, then stops.
+fn says_in_turn(t: &mut T, messages: &[(&str, &str)]) {
+    let mut all = vec![("u1", "old answer")];
+    t.set("wA:p1", "working");
+    t.poll();
+    for message in messages {
+        all.push(*message);
+        t.said("wA:p1", &all, None);
+        t.poll();
+    }
+    t.set("wA:p1", "idle");
+    t.poll();
+    t.poll();
+}
+
+#[test]
+fn first_progress_of_a_call_turn_is_said_before_the_turn_ends() {
+    let (mut t, rtc) = in_call();
+    let said = voice(&mut t);
+    heard(&mut t, &rtc, 1, "run the tests");
+    t.set("wA:p1", "working");
+    t.poll();
+    let first = [("u1", "old answer"), ("u2", "Let me run them.")];
+    t.said("wA:p1", &first, None);
+    t.poll();
+    t.said("wA:p1", &[first[0], first[1], ("u3", "All pass.")], None);
+    t.poll();
+    assert_eq!(texts(&said.borrow()), ["Let me run them."]);
+    t.set("wA:p1", "idle");
+    t.poll();
+    assert_eq!(texts(&said.borrow()), ["Let me run them.", "All pass."]);
+    assert!(t.bot.state().pending.is_empty());
+}
+
+#[test]
+fn first_message_before_a_tool_call_is_said_before_the_answer_comes() {
+    let (mut t, rtc) = in_call();
+    let said = voice(&mut t);
+    heard(&mut t, &rtc, 1, "run the tests");
+    t.set("wA:p1", "working");
+    t.poll();
+    let first = [("u1", "old answer"), ("u2", "Let me run them.")];
+    t.said("wA:p1", &first, None);
+    t.answers
+        .borrow_mut()
+        .get_mut("wA:p1")
+        .expect("a turn")
+        .tool_waits = true;
+    t.poll();
+    assert_eq!(texts(&said.borrow()), ["Let me run them."]);
+    t.poll();
+    t.said("wA:p1", &[first[0], first[1], ("u3", "All pass.")], None);
+    t.set("wA:p1", "idle");
+    t.poll();
+    t.poll();
+    assert_eq!(texts(&said.borrow()), ["Let me run them.", "All pass."]);
+}
+
+#[test]
+fn turn_that_ends_on_the_progress_the_call_said_says_done() {
+    let (mut t, rtc) = in_call();
+    let said = voice(&mut t);
+    heard(&mut t, &rtc, 1, "run the tests");
+    t.set("wA:p1", "working");
+    t.poll();
+    let first = [("u1", "old answer"), ("u2", "Let me run them.")];
+    t.said("wA:p1", &first, None);
+    t.answers
+        .borrow_mut()
+        .get_mut("wA:p1")
+        .expect("a turn")
+        .tool_waits = true;
+    t.poll();
+    t.answers
+        .borrow_mut()
+        .get_mut("wA:p1")
+        .expect("a turn")
+        .tool_waits = false;
+    t.set("wA:p1", "idle");
+    t.poll();
+    t.poll();
+    t.poll();
+    assert_eq!(texts(&said.borrow()), ["Let me run them.", "Done."]);
+    assert_eq!(t.new_msgs(), Vec::<String>::new());
+}
+
+#[test]
+fn message_said_after_the_hold_that_ends_the_turn_says_done() {
+    let (mut t, rtc) = in_call();
+    let said = voice(&mut t);
+    t.tell("!transcript on");
+    t.start = t.matrix.sent().len();
+    heard(&mut t, &rtc, 1, "run the tests");
+    t.set("wA:p1", "working");
+    t.poll();
+    t.said("wA:p1", &[("u1", "old answer"), ("u2", "All pass.")], None);
+    t.poll();
+    t.advance(25.0);
+    t.poll();
+    t.set("wA:p1", "idle");
+    t.poll();
+    t.poll();
+    assert_eq!(texts(&said.borrow()), ["All pass.", "Done."]);
+    assert_eq!(
+        t.new_msgs(),
+        ["\u{1F5E3}\u{FE0F} run the tests", "All pass.", "All pass."]
+    );
+}
+
+#[test]
+fn first_message_without_a_tool_call_after_it_is_held() {
+    let (mut t, rtc) = in_call();
+    let said = voice(&mut t);
+    heard(&mut t, &rtc, 1, "run the tests");
+    t.set("wA:p1", "working");
+    t.poll();
+    t.said("wA:p1", &[("u1", "old answer"), ("u2", "All pass.")], None);
+    t.poll();
+    t.poll();
+    assert!(said.borrow().is_empty());
+    t.set("wA:p1", "idle");
+    t.poll();
+    assert_eq!(texts(&said.borrow()), ["All pass."]);
+}
+
+#[test]
+fn call_turn_says_its_first_progress_and_its_answer_only() {
+    let (mut t, rtc) = in_call();
+    let said = voice(&mut t);
+    heard(&mut t, &rtc, 1, "run the tests");
+    says_in_turn(
+        &mut t,
+        &[
+            ("u2", "Let me run them."),
+            ("u3", "Two failed; I fix them."),
+            ("u4", "All pass."),
+        ],
+    );
+    assert_eq!(texts(&said.borrow()), ["Let me run them.", "All pass."]);
+}
+
+#[test]
+fn turn_from_the_machine_says_no_progress_in_the_call() {
+    let (mut t, _rtc) = in_call();
+    let said = voice(&mut t);
+    from_the_machine(&mut t, "Check the mail.");
+    says_in_turn(&mut t, &[("u2", "Let me look."), ("u3", "Two new mails.")]);
+    t.sync();
+    assert_eq!(
+        texts(&said.borrow()),
+        ["From a timer of repo-wA. Two new mails."]
+    );
+}
+
+#[test]
+fn transcript_off_hides_the_progress_the_call_says() {
+    let (mut t, rtc) = in_call();
+    let said = voice(&mut t);
+    t.tell("!transcript off");
+    t.start = t.matrix.sent().len();
+    heard(&mut t, &rtc, 1, "run the tests");
+    says_in_turn(&mut t, &[("u2", "Let me run them."), ("u3", "All pass.")]);
+    assert_eq!(texts(&said.borrow()), ["Let me run them.", "All pass."]);
+    assert_eq!(t.new_msgs(), Vec::<String>::new());
+}
+
+#[test]
+fn spoken_prompt_that_joins_a_turn_started_elsewhere_is_answered_in_the_call() {
+    let (mut t, rtc) = in_call();
+    let said = voice(&mut t);
+    let home = t.dir.path().join("home");
+    let record = home.join(".claude/projects/-w-a/s-wA:p1.jsonl");
+    fs::create_dir_all(record.parent().expect("a directory")).expect("mkdir");
+    t.bot.deps_mut().answer = crate::kinds::read_in(home);
+    let write = |lines: &[Value]| {
+        let mut text = fs::read_to_string(&record).unwrap_or_default();
+        for line in lines {
+            text.push_str(&line.to_string());
+            text.push('\n');
+        }
+        fs::write(&record, text).expect("write");
+    };
+    let text = |uuid: &str, said: &str| {
+        json!({"parentUuid": null, "isSidechain": false, "type": "assistant", "uuid": uuid,
+               "timestamp": "2026-10-29T13:24:40.000Z", "sessionId": "s-wA:p1",
+               "message": {"role": "assistant", "content": [{"type": "text", "text": said}]}})
+    };
+    write(&[
+        json!({"parentUuid": null, "isSidechain": false, "type": "user", "uuid": "q1",
+               "timestamp": "2026-10-29T13:24:30.000Z", "sessionId": "s-wA:p1",
+               "message": {"role": "user", "content": "Build it"}}),
+        text("a1", "Building."),
+    ]);
+    t.set("wA:p1", "working");
+    t.poll();
+    heard(&mut t, &rtc, 1, "and run the tests");
+    let prompt = "[Matrix] [call] and run the tests";
+    write(&[
+        json!({"type": "queue-operation", "operation": "enqueue", "sessionId": "s-wA:p1",
+               "timestamp": "2026-10-29T13:24:46.311Z", "content": prompt}),
+        json!({"type": "queue-operation", "operation": "remove", "sessionId": "s-wA:p1",
+               "timestamp": "2026-10-29T13:25:01.659Z", "content": prompt,
+               "reason": "absorbed_mid_turn"}),
+        json!({"parentUuid": "a1", "isSidechain": false, "type": "attachment", "uuid": "q2",
+               "timestamp": "2026-10-29T13:24:46.311Z",
+               "attachment": {"type": "queued_command", "prompt": prompt,
+                              "source_uuid": "db05187a", "commandMode": "prompt",
+                              "origin": {"kind": "human"}, "humanTurn": true,
+                              "timestamp": "2026-10-29T13:24:46.311Z"}}),
+        text("a2", "Built, and all tests pass."),
+    ]);
+    t.poll();
+    t.set("wA:p1", "idle");
+    t.poll();
+    assert_eq!(texts(&said.borrow()), ["Built, and all tests pass."]);
+}
+
+#[test]
+fn turn_started_elsewhere_is_said_in_the_call_at_a_quiet_moment() {
+    let (mut t, rtc) = in_call();
+    let said = voice(&mut t);
+    t.set("wA:p1", "working");
+    t.poll();
+    rtc.borrow_mut().lines.push(fixture("rising"));
+    t.sync();
+    t.said(
+        "wA:p1",
+        &[("u1", "old answer"), ("u2", "Two new mails.")],
+        None,
+    );
+    t.set("wA:p1", "idle");
+    t.poll();
+    t.poll();
+    assert!(said.borrow().is_empty());
+    rtc.borrow_mut().lines.push(fixture("fizzled"));
+    t.sync();
+    t.set("wA:p1", "working");
+    t.poll();
+    t.set("wA:p1", "idle");
+    t.poll();
+    t.poll();
+    t.sync();
+    assert_eq!(texts(&said.borrow()), ["Outside the call. Two new mails."]);
+    assert_eq!(t.new_msgs(), Vec::<String>::new());
+}
+
+/// The agent in `pane`, which worked on a prompt from outside the bot,
+/// stops after `messages`; the bot looks twice.
+fn ends_elsewhere(t: &mut T, pane: &str, messages: &[(&str, &str)]) {
+    t.set(pane, "working");
+    t.poll();
+    t.said(pane, messages, None);
+    t.set(pane, "idle");
+    t.poll();
+    t.poll();
+    t.sync();
+}
+
+#[test]
+fn turn_started_elsewhere_is_said_once_its_last_message_is_sure() {
+    let (mut t, _rtc) = in_call();
+    let said = voice(&mut t);
+    t.set("wA:p1", "working");
+    t.poll();
+    t.said("wA:p1", &[("u1", "old answer"), ("u2", "Looking.")], None);
+    t.poll();
+    t.set("wA:p1", "idle");
+    t.poll();
+    let all = [
+        ("u1", "old answer"),
+        ("u2", "Looking."),
+        ("u3", "Two new mails."),
+    ];
+    t.said("wA:p1", &all, None);
+    t.poll();
+    t.poll();
+    t.sync();
+    t.sync();
+    assert_eq!(texts(&said.borrow()), ["Outside the call. Two new mails."]);
+}
+
+#[test]
+fn turn_started_elsewhere_with_code_shows_it_quietly() {
+    let (mut t, _rtc) = in_call();
+    let said = voice(&mut t);
+    t.start = t.matrix.sent().len();
+    let code = "Run this:\n```\nls\n```";
+    ends_elsewhere(&mut t, "wA:p1", &[("u1", "old answer"), ("u2", code)]);
+    assert_eq!(t.new_msgs(), [code]);
+    assert_eq!(last_msgtype(&t), "m.notice");
+    assert_eq!(said.borrow().len(), 1);
+}
+
+#[test]
+fn turn_started_elsewhere_that_ends_on_noop_says_nothing() {
+    let (mut t, _rtc) = in_call();
+    let said = voice(&mut t);
+    t.start = t.matrix.sent().len();
+    ends_elsewhere(&mut t, "wA:p1", &[("u1", "old answer"), ("u2", "NOOP")]);
+    assert!(said.borrow().is_empty());
+    assert_eq!(t.new_msgs(), Vec::<String>::new());
+}
+
+#[test]
+fn turn_started_elsewhere_while_away_posts_once_and_is_said_once() {
+    let (mut t, rtc) = in_call();
+    let said = voice(&mut t);
+    t.start = t.matrix.sent().len();
+    t.set("wA:p1", "working");
+    t.poll();
+    t.go_away();
+    t.said(
+        "wA:p1",
+        &[("u1", "old answer"), ("u2", "Two new mails.")],
+        None,
+    );
+    t.set("wA:p1", "idle");
+    t.poll();
+    t.poll();
+    t.poll();
+    t.sync();
+    t.sync();
+    assert_eq!(t.new_msgs().len(), 1, "{:?}", t.new_msgs());
+    assert!(t.new_msgs()[0].contains("Two new mails."));
+    assert_eq!(texts(&said.borrow()), ["Outside the call. Two new mails."]);
+    rtc.borrow_mut().lines.push(fixture("barge_in"));
+    t.sync();
+    hear(&mut t, &rtc, 1, "And the calendar.");
+    t.sync();
+    assert_eq!(t.new_msgs().len(), 1, "{:?}", t.new_msgs());
+}
+
+/// True when a tick 0.5 s after the last asks herdr for its agents.
+fn polled_at_once(t: &mut T) -> bool {
+    t.bot.tick().expect("tick");
+    t.herdr.0.borrow_mut().calls.clear();
+    t.advance(0.5);
+    t.bot.tick().expect("tick");
+    t.herdr.calls().iter().any(|c| c[..] == ["agent", "list"])
+}
+
+#[test]
+fn outside_turn_of_a_pane_that_closed_is_dropped() {
+    let (mut t, _rtc) = in_call();
+    let said = voice(&mut t);
+    t.set("wA:p1", "working");
+    t.poll();
+    t.said(
+        "wA:p1",
+        &[("u1", "old answer"), ("u2", "Two new mails.")],
+        None,
+    );
+    t.set("wA:p1", "idle");
+    t.poll();
+    t.herdr.remove("wA:p1");
+    t.poll();
+    assert!(!polled_at_once(&mut t));
+    t.set("wA:p1", "idle");
+    t.poll();
+    t.poll();
+    t.sync();
+    assert!(said.borrow().is_empty());
+}
+
+#[test]
+fn outside_turn_waits_a_poll_for_a_message_that_comes_after_the_end() {
+    let (mut t, _rtc) = in_call();
+    let said = voice(&mut t);
+    t.set("wA:p1", "working");
+    t.poll();
+    t.said("wA:p1", &[("u1", "old answer"), ("u2", "Looking.")], None);
+    t.set("wA:p1", "idle");
+    t.poll();
+    let all = [
+        ("u1", "old answer"),
+        ("u2", "Looking."),
+        ("u3", "Two new mails."),
+    ];
+    t.said("wA:p1", &all, None);
+    t.poll();
+    t.sync();
+    assert!(said.borrow().is_empty());
+    t.poll();
+    t.sync();
+    assert_eq!(texts(&said.borrow()), ["Outside the call. Two new mails."]);
+}
+
+#[test]
+fn outside_turn_that_ends_on_the_answer_already_said_says_nothing() {
+    let (mut t, rtc) = in_call();
+    let said = voice(&mut t);
+    heard(&mut t, &rtc, 1, "run the tests");
+    answers(&mut t, &[("u2", "All tests pass.")]);
+    assert_eq!(texts(&said.borrow()), ["All tests pass."]);
+    let wav = json!({"event": "said", "path": said_wav(&rtc, 1)}).to_string();
+    rtc.borrow_mut().lines.push(wav);
+    t.sync();
+    t.set("wA:p1", "working");
+    t.poll();
+    t.set("wA:p1", "idle");
+    t.poll();
+    t.poll();
+    t.sync();
+    assert_eq!(texts(&said.borrow()), ["All tests pass."]);
+}
+
+#[test]
+fn outside_turn_without_a_record_is_dropped_and_one_not_read_waits() {
+    let (mut t, _rtc) = in_call();
+    let said = voice(&mut t);
+    t.answers.borrow_mut().remove("wA:p1");
+    t.set("wA:p1", "working");
+    t.poll();
+    t.set("wA:p1", "idle");
+    t.poll();
+    assert!(!polled_at_once(&mut t));
+    t.set("wA:p1", "working");
+    t.poll();
+    t.said(
+        "wA:p1",
+        &[("u1", "old answer"), ("u2", "Two new mails.")],
+        None,
+    );
+    t.unread.set(1);
+    t.set("wA:p1", "idle");
+    t.poll();
+    t.poll();
+    t.poll();
+    t.sync();
+    assert_eq!(texts(&said.borrow()), ["Outside the call. Two new mails."]);
+}
+
+#[test]
+fn turn_started_elsewhere_by_an_agent_not_attached_says_nothing() {
+    let (mut t, _rtc) = in_call();
+    let said = voice(&mut t);
+    ends_elsewhere(&mut t, "wB:p1", &[("v1", "Two new mails.")]);
+    assert!(said.borrow().is_empty());
+}
+
+#[test]
+fn first_progress_the_voice_cannot_say_goes_to_the_chat() {
+    let (mut t, rtc) = in_call();
+    t.bot.deps_mut().speak = Some(Box::new(|text, _| {
+        if text.starts_with("Let me") {
+            return Err(Error::Tool("the voice server timed out".into()));
+        }
+        Ok((b"wav".to_vec(), 1500))
+    }));
+    t.start = t.matrix.sent().len();
+    heard(&mut t, &rtc, 1, "run the tests");
+    says_in_turn(&mut t, &[("u2", "Let me run them."), ("u3", "All pass.")]);
+    assert_eq!(
+        t.new_msgs(),
+        [
+            "Could not speak the answer: the voice server timed out",
+            "Let me run them."
+        ]
+    );
+}
+
 #[test]
 fn barge_in_holds_the_sentences_not_yet_sent_until_what_was_heard_decides() {
     // The owner speaks while the bot makes the first sentence, or the
@@ -2144,7 +2644,7 @@ fn bot_heard_saying_its_own_answer_is_dropped() {
     t.sync();
     assert_eq!(
         t.prompts(),
-        ["[spoken] run the tests", "[spoken] all done here"]
+        ["[call] run the tests", "[call] all done here"]
     );
 }
 
@@ -2180,10 +2680,10 @@ fn yes_alone_answers_the_agent_unless_the_call_plays() {
     let (mut t, rtc) = in_call();
     voice(&mut t);
     heard(&mut t, &rtc, 1, "Yeah.");
-    assert_eq!(t.prompts(), ["[spoken] y"]);
+    assert_eq!(t.prompts(), ["[call] y"]);
     answers(&mut t, &[(SENTENCES, SENTENCES)]);
     heard(&mut t, &rtc, 2, "Okay.");
-    assert_eq!(t.prompts(), ["[spoken] y"]);
+    assert_eq!(t.prompts(), ["[call] y"]);
 }
 
 #[test]
@@ -2302,16 +2802,16 @@ fn typed_prompt_in_a_call_is_marked_shown_and_said() {
     let (mut t, rtc) = in_call();
     let said = voice(&mut t);
     t.tell("run the tests");
-    assert_eq!(t.herdr.raw_prompts(), ["[Matrix] [spoken] run the tests"]);
+    assert_eq!(t.herdr.raw_prompts(), ["[Matrix] [call] run the tests"]);
     answers(
         &mut t,
         &[("u2", "Running them."), ("u3", "All tests pass.")],
     );
     assert_eq!(t.new_msgs(), ["Running them.", "All tests pass."]);
     assert_eq!(last_msgtype(&t), "m.text");
-    assert_eq!(texts(&said.borrow()), ["All tests pass."]);
-    let wav = said_wav(&rtc, 1);
-    assert_eq!(rtc.borrow().sent, [json!({"say": wav})]);
+    assert_eq!(texts(&said.borrow()), ["Running them.", "All tests pass."]);
+    let wavs = [1, 2].map(|n| json!({"say": said_wav(&rtc, n)}));
+    assert_eq!(rtc.borrow().sent, wavs);
     assert_eq!(voices(&t, None).len(), 0);
 }
 
@@ -2321,7 +2821,7 @@ fn voice_message_in_a_call_is_said_in_it() {
     let said = voice(&mut t);
     t.tell("!speak voice");
     t.speak("run the tests");
-    assert_eq!(t.herdr.raw_prompts(), ["[Matrix] [spoken] run the tests"]);
+    assert_eq!(t.herdr.raw_prompts(), ["[Matrix] [call] run the tests"]);
     answers(&mut t, &[("u2", "All tests pass.")]);
     assert_eq!(t.last_msg(), "All tests pass.");
     assert_eq!(*said.borrow(), [("All tests pass.".to_owned(), Audio::Wav)]);
@@ -2450,7 +2950,7 @@ fn answer_from_the_machine_is_said_once_the_owner_is_silent() {
     let (mut t, rtc) = in_call();
     let said = voice(&mut t);
     from_the_machine(&mut t, "Check the mail.");
-    assert_eq!(t.herdr.raw_prompts(), ["[spoken] Check the mail."]);
+    assert_eq!(t.herdr.raw_prompts(), ["[call] Check the mail."]);
     speaking(&mut t, &rtc);
     answers(&mut t, &[("u2", "Two new mails.")]);
     assert_eq!(t.last_msg(), "Two new mails.");
@@ -2461,7 +2961,7 @@ fn answer_from_the_machine_is_said_once_the_owner_is_silent() {
     t.advance(3.0);
     t.sync();
     let last = t.herdr.raw_prompts().pop().expect("a prompt");
-    assert_eq!(last, "[Matrix] [spoken] And the calendar.");
+    assert_eq!(last, "[Matrix] [call] And the calendar.");
     assert!(said.borrow().is_empty());
     answers(&mut t, &[("u3", "Nothing on it.")]);
     let wav = json!({"event": "said", "path": said_wav(&rtc, 1)}).to_string();
@@ -2774,11 +3274,11 @@ fn hang_up_removes_the_files_of_the_call() {
 }
 
 #[test]
-fn heard_prompt_is_marked_spoken_even_while_speak_is_off() {
+fn heard_prompt_is_marked_call_even_while_speak_is_off() {
     let (mut t, rtc) = in_call();
     voice(&mut t);
     heard(&mut t, &rtc, 1, " run the tests");
-    assert_eq!(t.herdr.raw_prompts(), ["[Matrix] [spoken]  run the tests"]);
+    assert_eq!(t.herdr.raw_prompts(), ["[Matrix] [call]  run the tests"]);
 }
 
 #[test]
@@ -2898,6 +3398,29 @@ fn whisper_that_fails_in_a_call_says_so_once_in_the_call_and_the_chat() {
 }
 
 #[test]
+fn lines_of_the_bot_ask_whether_the_voice_is_ready_once_in_10_s() {
+    let (mut t, rtc) = in_call();
+    voice(&mut t);
+    let asked = Rc::new(Cell::new(0));
+    let ready = Rc::new(Cell::new(false));
+    let (count, answer) = (Rc::clone(&asked), Rc::clone(&ready));
+    t.bot.deps_mut().speak_ready = Box::new(move || {
+        count.set(count.get() + 1);
+        answer.get()
+    });
+    heard(&mut t, &rtc, 1, "Away.");
+    heard(&mut t, &rtc, 2, "Here.");
+    assert_eq!(asked.get(), 1);
+    let failed = json!({"cue": "failed"});
+    assert_eq!(rtc.borrow().sent, [failed.clone(), failed]);
+    ready.set(true);
+    t.advance(10.0);
+    heard(&mut t, &rtc, 3, "Away.");
+    heard(&mut t, &rtc, 4, "Here.");
+    assert_eq!(asked.get(), 2);
+}
+
+#[test]
 fn line_the_voice_cannot_say_plays_the_failure_tone() {
     let (mut t, rtc) = in_call();
     heard(&mut t, &rtc, 1, "Away.");
@@ -3001,7 +3524,15 @@ fn join_says_what_works_in_the_call() {
     t.event_in(None, member("PHONE", &element()));
     assert_eq!(
         t.last_msg(),
-        "Joined the call: I hear you and say each answer."
+        "Joined the call: I hear you and say each answer. If you hear nothing, check the audio \
+         output of the call."
+    );
+    t.bot.deps_mut().hear_ready = Box::new(|| false);
+    t.event_in(None, member("PHONE", &json!({})));
+    t.event_in(None, member("PHONE", &element()));
+    assert_eq!(
+        t.last_msg(),
+        "Joined the call, but I cannot hear you yet: the model is still downloading."
     );
     t.bot.deps_mut().transcribe = None;
     t.event_in(None, member("PHONE", &json!({})));
@@ -3046,7 +3577,7 @@ fn spoken_exchange_stays_out_of_the_chat_after_transcript_off() {
         &[("u2", "Running them."), ("u3", "All tests pass.")],
     );
     assert_eq!(t.new_msgs(), Vec::<String>::new());
-    assert_eq!(texts(&said.borrow()), ["All tests pass."]);
+    assert_eq!(texts(&said.borrow()), ["Running them.", "All tests pass."]);
     assert!(t.bot.state().pending.is_empty());
     assert_eq!(t.matrix.typing().last(), Some(&false));
     t.tell("!last");
@@ -3378,4 +3909,45 @@ fn record_keeps_a_line_for_its_days() {
     t.advance(86_400.0);
     t.bot.tick().expect("tick");
     assert!(!spoken.join("2026-11.jsonl").exists());
+}
+
+/// The owner makes a sound in the call while the attached agent ends a
+/// turn that started outside the bot: its answer waits.
+fn outside_answer_waits(t: &mut T, rtc: &Rc<RefCell<Rtc>>) {
+    t.set("wA:p1", "working");
+    t.poll();
+    rtc.borrow_mut().lines.push(fixture("rising"));
+    t.sync();
+    t.start = t.matrix.sent().len();
+    let all = [("u1", "old answer"), ("u2", "Two new mails.")];
+    t.said("wA:p1", &all, None);
+    t.set("wA:p1", "idle");
+    t.poll();
+    t.poll();
+}
+
+#[test]
+fn outside_answer_not_said_before_the_hang_up_goes_to_the_chat() {
+    let (mut t, rtc) = in_call();
+    let said = voice(&mut t);
+    outside_answer_waits(&mut t, &rtc);
+    t.event_in(None, member("PHONE", &json!({})));
+    t.poll();
+    t.sync();
+    assert!(said.borrow().is_empty());
+    assert_eq!(t.new_msgs(), ["Outside the call: Two new mails."]);
+    assert_eq!(last_msgtype(&t), "m.notice");
+}
+
+#[test]
+fn outside_answer_dropped_at_a_barge_in_goes_to_the_chat() {
+    let (mut t, rtc) = in_call();
+    let said = voice(&mut t);
+    outside_answer_waits(&mut t, &rtc);
+    rtc.borrow_mut().lines.push(fixture("barge_in"));
+    t.sync();
+    hear(&mut t, &rtc, 1, "And the calendar.");
+    t.sync();
+    assert!(said.borrow().is_empty());
+    assert_eq!(t.new_msgs(), ["Outside the call: Two new mails."]);
 }

@@ -24,7 +24,7 @@ The detailed rules of the bot. [README.md](../README.md) explains the model and 
 ## Messages and answers
 
 - The bot puts `[Matrix]` before each message, so that the agent answers for a phone. The [agent guide](#agent-guide) tells the agent what the prefix means. A message that starts with `/` goes without it, as a Claude Code slash command.
-- With `speak.enable`, the prefix is `[Matrix] [spoken]` when the answer is to be spoken: in a call, also for a typed message, a voice message or a note to the agent of the call's chat; after `!speak on`; and for a voice message after `!speak voice`. When a call ends before the turn does, `!speak` decides. See [Spoken answers](#spoken-answers) and [Speaking](#speaking).
+- With `speak.enable`, the prefix is `[Matrix] [call]` when a call says the answer: what you say in the call, and a typed message, a voice message or a note to the agent of the call's chat. It is `[Matrix] [spoken]` when the answer also comes as a voice message: after `!speak on`, and for a voice message after `!speak voice`. When a call ends before the turn does, `!speak` decides. See [Spoken answers](#spoken-answers) and [Speaking](#speaking).
 - A slash command that gives no answer in the transcript shows the agent's screen, under the line `Keys work on this screen: write esc or enter.`
   - While that screen is up, a message that is one key with a name goes to the agent as that key. The keys are `esc`, `enter`, `tab`, `space`, `up`, `down`, `left` and `right`. A word for a key (`escape`, `cancel`) works too, also spoken.
   - When the screen has numbered options, the bot shows them as a [choice](#choices). A tap or a number picks one, and `y` and `n` go as keys too. Without numbered options, a number, `y` and `n` go as prompts.
@@ -221,7 +221,7 @@ The bot can say the last message of a turn as a voice message. Gradium Phonon ma
 programs.herdr.matrix.speak.enable = true;
 ```
 
-- The user service `herdr-matrix-speak` runs the audio.cpp server. The bot reaches it on the socket `$XDG_RUNTIME_DIR/herdr-matrix/speak.sock`.
+- The user service `herdr-matrix-speak` runs the audio.cpp server. The bot reaches it on the socket `$XDG_RUNTIME_DIR/herdr-matrix/speak.sock`. The server is ready when it answers `GET /health` with a success within 300 ms.
 - The service is confined: it has no network and only unix sockets, the file system is read-only, and the home holds only the model, the voice and the directory of the socket. Of the devices, it has `/dev/dri`, the GPU. See [SECURITY.md](SECURITY.md#calls).
 - `herdr-matrix-models` downloads the model (`speak.model`) and the voice (`speak.voice`) to `~/.config/herdr/models`. Each start of `herdr-matrix-speak` waits for that download.
 - When the model or the voice is still missing after the download, `herdr-matrix-speak` fails and does not start again by itself. A later download that succeeds starts it.
@@ -372,7 +372,7 @@ programs.herdr.matrix.call = {
 - The bot is in the call once the helper joined the room of the media server.
 - The bot tries again to join when one of these fails: the homeserver or the call service cannot be reached or fails, the helper writes an error or exits before it joined the room, or the helper does not join the room within 20 s. It tries 3 s later, then twice as long after each failure, 1 minute at most, while your membership lasts. The journal says the failure once. At the first failure, the chat says `Could not join the call yet: <why>. I try again while you are in the call.` `<why>` is the helper's error, for example `join the room: <error of LiveKit>`.
 - When the bot cannot join for another reason, it says once in that chat `Could not join the call: <why>`, for example `its service <url> is not call.livekitServiceUrl`. A helper that cannot start at all, as when its program is missing, gives this message too. The bot tries again when you start a new call.
-- When the helper joined the room, the bot says what works as a quiet notice: `Joined the call: I hear you and say each answer.` Without `speak.enable`, it says `Joined the call: I hear you; answers come as text only.` Without transcription, it says `Joined the call, but I cannot hear you: set transcribe.enable.` Only a bot without the module can say this: evaluation refuses `call.enable` without `transcribe.enable`.
+- When the helper joined the room, the bot says what works as a quiet notice: `Joined the call: I hear you and say each answer.` Without `speak.enable`, it says `Joined the call: I hear you; answers come as text only.` Without transcription, it says `Joined the call, but I cannot hear you: set transcribe.enable.` Only a bot without the module can say this: evaluation refuses `call.enable` without `transcribe.enable`. When the bot hears you and the voice server is ready, the notice ends with `If you hear nothing, check the audio output of the call.`
 - Then the bot greets you in the call with the name of the agent: "Hello. You talk to <agent>.", or "No agent is attached; say attach and its name."
 - When the model of `transcribe.model` is not there yet, or the voice server does not run, the notice says so and notifies: `Joined the call, but I cannot hear you yet: the model is still downloading.`, or `Joined the call: I hear you, but the voice is not ready yet; answers come as text until it is.` When both hold, the first notice ends with `The voice is not ready yet either.`
 - The bot leaves the call in these cases:
@@ -443,20 +443,22 @@ programs.herdr.matrix.call = {
 - When what you said does not reach the agent, the chat shows it as `🗣️ <text>` before the failure, also after `!transcript off`.
 - The chat says the failure of whisper once a call, as `Could not hear what you said: <error>`.
 - Before each line of the bot itself, such as the greeting, what a command did, a refusal or why it leaves, the call plays a tone: two high blips of 50 ms, with no gap between them. The words of the agent and the read-out of a choice come without it.
-- While the voice server does not run, the call plays the failure tone in place of a line of the bot: two falling notes, lower than the cue. Without `speak.enable`, only a failure or a refusal plays it.
+- While the voice server does not run, the call plays the failure tone in place of a line of the bot: two falling notes, lower than the cue. Without `speak.enable`, only a failure or a refusal plays it. For these lines, the bot asks the server whether it is ready once in 10 s at most.
 
 ### Speaking
 
 - While the bot is in a call, the call says the last message of each turn that a prompt to the agent of its chat starts: what you say, a typed message, a voice message, a note of the bot (a reaction, a correction) and a [prompt from the machine](#prompts-from-the-machine). In the main chat, this holds for the attached agent.
-- That prompt starts with `[Matrix] [spoken]`, or `[spoken]` for a prompt from the machine. The bot marks the prompt when it reaches the agent. From then on, the turn belongs to the call.
-- When the bot joins a call, a turn may be under way already: a turn of the agent of the call that started in the chat of the call. The call says the answer of that turn too, except of a slash command. Its prompt has no `[spoken]`.
+- That prompt starts with `[Matrix] [call]`, or `[call]` for a prompt from the machine. The bot marks the prompt when it reaches the agent. From then on, the turn belongs to the call.
+- In a turn that you start in the call or type while it is up, the call also says the first progress message. It says it as soon as the record shows a tool call after it that has not returned yet, as for Claude Code and OpenCode. Else it says it when the next message comes, or 20 s after the message while the agent works, as for pi, whose record shows no tool call that waits. When the turn ends on that message, the call says "Done." in place of it. The chat shows that message as it shows other progress. When the chat hides it and the call does not say all of it, the chat shows it as it shows such a last message. A turn of a prompt from the machine says no progress.
+- The call also says the last message of a turn that started outside the bot, such as a prompt typed at the desk, at a quiet moment after "Outside the call:". The bot takes the last message once two polls in a row after the end show it, as herdr may tell the end before the agent wrote it. When the speech leaves part of it out, or you speak over the bot, or the call ends before the bot said it, the chat shows it as a quiet notice.
+- When the bot joins a call, a turn may be under way already: a turn of the agent of the call that started in the chat of the call. The call says the answer of that turn too, except of a slash command. Its prompt has no `[call]`.
 - When the bot joins a call while that agent waits on a choice, the bot reads the choice out. The call says the answer after it.
 - The bot says the message with the rules of [Spoken answers](#spoken-answers): no code, and a cut after about 1500 characters. It sends no voice message, and it says the message whatever `!speak` says. `!speak` decides only for answers in the chat.
 - The bot says the answer a sentence at a time: the call plays the first sentence while the bot makes the next.
   - A sentence ends after `.`, `!`, `?` or `:` before a space, and at each line end.
   - A piece shorter than 20 characters joins the next one. The last piece joins the one before.
   - A first piece longer than 80 characters is cut after its last comma, semicolon or dash in the first 80, so the call starts sooner.
-- Without `speak.enable`, the bot marks no prompt `[spoken]`, and the answers come as text only. The journal says `<room or pane> call: no voice; answers come as text only` once a call.
+- Without `speak.enable`, the bot marks no prompt `[call]`, and the answers come as text only. The journal says `<room or pane> call: no voice; answers come as text only` once a call.
 - A turn without text says "Done." in the call, except a turn of a prompt from the machine. A turn that ends on `NOOP` says nothing.
 - `!transcript` decides what the chat shows of a turn that you started by voice in the call:
   - After `!transcript off`, the default, the chat shows neither its progress nor its last message while the call is up.
@@ -512,12 +514,12 @@ programs.herdr.matrix.call = {
 The journal line of a turn is:
 
 ```text
-<room or pane> call turn: detect=<ms> pickup=<ms> convert=<ms> cut=<ms> whisper=<ms>+<ms> hear=<ms> wait=<ms> deliver=<ms> first=<ms> end=<ms> sure=<ms> voice=<ms>/<ms> play=<ms> total=<ms>
+<room or pane> call turn: detect=<ms> pickup=<ms> convert=<ms> cut=<ms> whisper=<ms>+<ms> load=<ms>+<ms> hear=<ms> wait=<ms> deliver=<ms> first=<ms> progress=<ms> end=<ms> sure=<ms> voice=<ms>/<ms> play=<ms> total=<ms>
 ```
 
 - The bot logs it after it sent the sentences of the answer to the helper, or at the end of a turn that the call does not say.
 - `-` marks a stage that did not come.
-- `detect` and `pickup` are of the last utterance of the prompt. `convert`, `cut`, `whisper` and `hear` add up its utterances.
+- `detect` and `pickup` are of the last utterance of the prompt. `convert`, `cut`, `whisper`, `load` and `hear` add up its utterances.
 
 | Stage | What it measures |
 |---|---|
@@ -525,10 +527,12 @@ The journal line of a turn is:
 | `pickup` | From the `heard` line to the bot's read of it |
 | `convert`, `cut` | The runs of ffmpeg: 0 in a call |
 | `whisper` | Each run of whisper-cli, joined by `+`. `!` marks a run that failed and ran again: with a VAD model that failed, or on a GPU that failed |
+| `load` | The load time that each run of whisper-cli that worked printed, joined by `+`: the model, and the GPU |
 | `hear` | All of whisper's time |
 | `wait` | From the end of your speech to the prompt to herdr |
 | `deliver` | From the prompt to herdr to the cue |
 | `first` | From the cue to the first message of the turn that the bot read |
+| `progress` | From the cue to the first sentence of the progress message that the call said, sent to the helper |
 | `end` | From the cue to the end of the turn |
 | `sure` | From the poll that last saw the agent stop to the end of the turn |
 | `voice` | The time of the voice server for the first sentence, and for all |
@@ -693,7 +697,7 @@ herdr-matrix prompt --cwd <dir> <text>...
 
 - The command queues the prompt and exits. It names the agent like `!attach`, or by its working directory.
 - The bot hands the text to the agent as written, without `[Matrix]`. It posts the last message of the turn in the agent's own chat, else in the main chat.
-- While the bot is in a call in that chat, it puts `[spoken]` before the text, and the call says the last message at a quiet moment. See [Speaking](#speaking).
+- While the bot is in a call in that chat, it puts `[call]` before the text, and the call says the last message at a quiet moment. See [Speaking](#speaking).
 - While the agent works or waits on a choice, the prompt waits in the queue. It waits too while the last message of a turn from the chat is not posted yet. The bot hands it over when the agent is idle, and drops it 10 minutes after it was queued.
 - While prompts wait, the bot looks at the queue once per poll (3 s).
 - Prompts with the same text for one agent that wait together go as one prompt.
@@ -800,6 +804,7 @@ herdr-matrix help                           this text
 - A number or a 👍 that picks a choice has the kind `reaction`, with the key. A reaction note has the kind `reacted`, and the note of a removed reaction `unreacted`. What you said in a call has the kind `call`. A prompt from the machine has the kind `local`.
 - A reaction of an agent shows as `<pane> react <emoji>` or `<pane> react cleared`. A dropped one shows as `reaction for "<pane>" dropped: <why>`.
 - A dropped prompt or note shows why, and so does a prompt that waits or a note that is held.
+- A tick of the service loop with a stage that takes more than 500 ms shows as `slow tick: calls=<ms> onboard=<ms> sync=<ms> inbound=<ms> call=<ms> files=<ms> local=<ms> poll=<ms> purge=<ms>`. `sync` holds the wait of the homeserver for new events: it is slow only when it takes 500 ms more than that wait. `call` is the work of the calls: the lines of the helper, hearing and speech. `poll` is the poll of the agents, with the answers that it posts and says. The line comes once a minute at most. `skipped=<n>` at its end counts the slow ticks since the last line that it left out.
 - Data from herdr or the homeserver that the bot cannot read shows as `unexpected data`.
 - An event of yours that the bot cannot read shows as `unread <type>`, with the msgtype of a message, after the pane in an agent's own chat: for example `unread m.room.message dm.filament.poll` or `wA:p1 unread m.sticker`. Items of a gallery that the bot cannot read show as `unread <n> gallery items`.
 - State events, answers to polls and deleted messages show nothing. So do calls without `call.enable`. With it, a call has its own lines (see [Calls](#calls)).

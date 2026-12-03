@@ -8,6 +8,7 @@ use herdr_matrix::commands::command;
 use herdr_matrix::matrix::{TYPING_TIMEOUT, quote};
 use herdr_matrix::state::Away;
 use serde_json::json;
+use std::rc::Rc;
 
 #[test]
 fn onboarding_creates_the_chat_once() {
@@ -363,6 +364,28 @@ fn unread_record_at_a_prompt_keeps_the_turn_read_before() {
 }
 
 #[test]
+fn answer_to_a_choice_keeps_how_far_the_waiting_turn_got() {
+    let mut t = T::new();
+    t.herdr
+        .0
+        .borrow_mut()
+        .screens
+        .insert("wA:p1".into(), crate::fakes::PERMISSION.into());
+    t.prompted("Hello");
+    t.set("wA:p1", "working");
+    t.said("wA:p1", &[("u2", "Looking.")], None);
+    t.poll();
+    t.tell("And one more thing");
+    t.said_late("wA:p1", &[("u2", "Looking.")]);
+    t.poll();
+    assert!(t.bot.state().pending["wA:p1"].progress.worked);
+    t.set("wA:p1", "blocked");
+    t.poll();
+    t.tell("1");
+    assert!(t.bot.state().pending["wA:p1"].progress.worked);
+}
+
+#[test]
 fn prompt_that_waits_outlives_a_choice_of_the_turn_before() {
     let mut t = T::new();
     t.herdr
@@ -483,6 +506,67 @@ fn answer_posts_at_the_next_tick() {
     t.bot.tick().expect("tick");
     assert_eq!(t.new_msgs(), ["Answer."]);
     assert_eq!(sync_waits(&t, from), ["500", "500"]);
+}
+
+#[test]
+fn tick_with_a_slow_stage_logs_each_stage() {
+    let mut t = T::new();
+    t.set("wA:p1", "idle");
+    t.bot.tick().expect("tick");
+    assert_eq!(t.log_lines(), Vec::<String>::new());
+    let clock = t.clock.clone();
+    t.herdr.0.borrow_mut().hook = Some(Box::new(move |args: &[&str]| {
+        if args == ["agent", "list"] {
+            clock.set(clock.get() + 0.6);
+        }
+    }));
+    t.advance(3.0);
+    t.bot.tick().expect("tick");
+    assert_eq!(
+        t.log_lines(),
+        ["slow tick: calls=0 onboard=0 sync=0 inbound=0 call=0 files=0 local=0 poll=600 purge=0"]
+    );
+}
+
+/// Each sync of the bot takes its wait, and `more` seconds.
+fn sync_takes(t: &T, more: f64) {
+    let clock = t.clock.clone();
+    t.matrix.0.borrow_mut().on_sync = Some(Rc::new(move |wait| {
+        clock.set(clock.get() + f64::from(u32::try_from(wait).expect("ms")) / 1000.0 + more);
+    }));
+}
+
+#[test]
+fn sync_that_takes_its_wait_is_not_slow() {
+    let mut t = T::new();
+    t.set("wA:p1", "idle");
+    sync_takes(&t, 0.0);
+    t.bot.tick().expect("tick");
+    t.bot.tick().expect("tick");
+    assert_eq!(t.log_lines(), Vec::<String>::new());
+    sync_takes(&t, 0.6);
+    t.bot.tick().expect("tick");
+    assert_eq!(
+        t.log_lines(),
+        ["slow tick: calls=0 onboard=0 sync=3600 inbound=0 call=0 files=0 local=0 poll=0 purge=0"]
+    );
+}
+
+#[test]
+fn slow_ticks_are_logged_once_a_minute_with_the_count_left_out() {
+    let mut t = T::new();
+    t.set("wA:p1", "idle");
+    sync_takes(&t, 0.6);
+    for _ in 0..3 {
+        t.bot.tick().expect("tick");
+    }
+    assert_eq!(t.log_lines().len(), 1, "{:?}", t.log_lines());
+    t.advance(60.0);
+    t.clear_log();
+    t.bot.tick().expect("tick");
+    let lines = t.log_lines();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].ends_with(" skipped=2"), "{lines:?}");
 }
 
 #[test]

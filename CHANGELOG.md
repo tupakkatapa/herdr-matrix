@@ -6,6 +6,8 @@ All notable changes to this project are in this file. The format follows [Keep a
 
 ### Changed
 
+- **Breaking:** a prompt that a call answers starts with `[Matrix] [call]`, or `[call]` from the machine, not `[spoken]`. `[spoken]` marks only an answer that comes as a voice message. Migration: where your own agent instructions name `[spoken]` for calls, name `[call]`.
+- An agent session started before the upgrade keeps the old guide until it restarts: it does not know `[call]`.
 - **Breaking:** the mark before your messages is `[Matrix]`, not `[Element]`. Migration: rename it in your agents' instructions.
 - **Breaking:** an agent gets your reactions (as feedback) and your edits (as corrections), and each starts a turn. Migration: an agent answers `NOOP` when a note asks for nothing. The guide says so.
 - **Breaking:** a message in a thread goes to the agent of the thread, not to the attached agent. Migration: write in the main timeline to reach the attached agent.
@@ -39,6 +41,11 @@ All notable changes to this project are in this file. The format follows [Keep a
 
 ### Added
 
+- The join notice of a call that the bot speaks in says to check the audio output when you hear nothing.
+- The `call turn:` line shows whisper's load time of each run, as `load`.
+- The journal logs the stages of a tick that has a stage of more than 500 ms, as `slow tick:`.
+- The guide asks an agent in a call to start the turn with one short sentence that names its first step.
+- A call says the first progress message of a turn that you start there, as soon as a tool call follows it.
 - **pi** beside Claude Code. `agents.<id>.kind` sets what `!new` starts.
 - **OpenCode** beside Claude Code and pi: `kind = "opencode"`. The bot reads its answers from OpenCode's database. See [Agent kinds](docs/REFERENCE.md#agent-kinds) for what works.
 - **Agent settings** in `agents.<id>`: display name, avatar, own chat (on by default), `autostart`, and scheduled `prompts`.
@@ -87,6 +94,9 @@ All notable changes to this project are in this file. The format follows [Keep a
 
 ### Fixed
 
+- The check that the voice server is ready asks `GET /health`, so the server no longer logs `failed to send error response`.
+- A prompt that Claude Code takes in while it works starts a turn of its own: a call says its answer.
+- A call says the answer of a turn that started outside the bot.
 - The last message of a turn is not lost when you write during the turn, or right after you answer a choice.
 - The answer to a message that you write during a turn is not lost when that turn then waits on a choice.
 - A restart right after the last message of a turn does not post or speak it again.

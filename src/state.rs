@@ -241,13 +241,16 @@ pub struct Thread {
     pub reply: String,
 }
 
-/// How far an agent got with a prompt: it worked on it, and said
-/// something.
+/// How far an agent got with a prompt: it worked on it, said something,
+/// and the id of the first progress message of the turn, once the call
+/// said it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Progress {
     pub worked: bool,
     pub said: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub said_first: Option<String>,
 }
 
 /// Where a prompt came from: a slash command, the start of a new agent, an
@@ -521,6 +524,17 @@ mod tests {
         assert_eq!(pending.thread, Some(thread));
         assert!(pending.extra.is_empty());
         assert_eq!(serde_json::to_value(&pending).expect("JSON"), threaded);
+    }
+
+    #[test]
+    fn first_progress_the_call_said_is_kept() {
+        let saved = serde_json::json!({"seen": [], "worked": true, "said": true,
+            "said_first": "u2", "slash": false, "started": false, "spawned": false, "polls": 0,
+            "held": null, "at": 1.0});
+        let pending: Pending = serde_json::from_value(saved.clone()).expect("a turn");
+        assert_eq!(pending.progress.said_first.as_deref(), Some("u2"));
+        assert!(pending.extra.is_empty());
+        assert_eq!(serde_json::to_value(&pending).expect("JSON"), saved);
     }
 
     #[test]

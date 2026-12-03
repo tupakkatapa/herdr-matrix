@@ -176,8 +176,16 @@ struct Joined {
     /// True while the helper plays ducked, as the owner spoke over it,
     /// until what he said decides
     ducked: bool,
-    /// The answers to prompts from the machine that wait for a quiet moment
-    later: Vec<String>,
+    /// The answers to prompts from the machine, and of turns that started
+    /// outside the bot, that wait for a quiet moment
+    later: Vec<Later>,
+}
+
+/// A text to say at a quiet moment, and the pane of its agent when the
+/// chat did not show it.
+struct Later {
+    text: String,
+    unshown: Option<String>,
 }
 
 /// An answer to what the owner said in a call, which the chat did not show:
@@ -194,6 +202,14 @@ pub(super) struct Told {
     files: Vec<PathBuf>,
     whole: bool,
 }
+
+/// How long a line of the bot in a call trusts what the voice server last
+/// said of whether it is ready
+const READY_EVERY: Duration = Duration::from_secs(10);
+
+/// Ends the join notice when all works in the call: a phone may play
+/// the call on another output than the one at the owner's ear
+const CHECK_OUTPUT: &str = "If you hear nothing, check the audio output of the call.";
 
 /// When the stages of a call turn ended, in seconds on the bot's clock;
 /// none for one that did not come. The journal says them in ms.
@@ -213,6 +229,9 @@ pub(super) struct Times {
     /// When the bot read the first message of the turn, last saw the agent
     /// stop, and ended the turn
     pub(super) first: Option<f64>,
+    /// When the first sentence of the progress message that the call said
+    /// went to the helper
+    progress: Option<f64>,
     pub(super) stopped: Option<f64>,
     pub(super) ended: Option<f64>,
     /// How long the voice took for the first sentence, and for all
@@ -243,21 +262,27 @@ impl Times {
             .iter()
             .map(|(ms, failed)| format!("{ms}{}", if *failed { "!" } else { "" }))
             .collect();
-        let whisper = if whisper.is_empty() {
-            "-".into()
-        } else {
-            whisper.join("+")
+        let joined = |all: Vec<String>| {
+            if all.is_empty() {
+                "-".into()
+            } else {
+                all.join("+")
+            }
         };
+        let whisper = joined(whisper);
+        let load = joined(self.runs.load.iter().map(u64::to_string).collect());
         let (first, all) = self.voice.unzip();
         [
             format!("detect={}", span(Some(self.spoke), self.wrote)),
             format!("pickup={}", span(self.wrote, Some(self.read))),
             format!("convert={} cut={}", self.runs.convert, self.runs.cut),
             format!("whisper={whisper}"),
+            format!("load={load}"),
             format!("hear={}", span(Some(0.0), Some(self.hear))),
             format!("wait={}", span(Some(self.spoke), Some(self.asked))),
             format!("deliver={}", span(Some(self.asked), Some(self.delivered))),
             format!("first={}", span(Some(self.delivered), self.first)),
+            format!("progress={}", span(Some(self.delivered), self.progress)),
             format!("end={}", span(Some(self.delivered), self.ended)),
             format!("sure={}", span(self.stopped, self.ended)),
             format!("voice={}/{}", span(Some(0.0), first), span(Some(0.0), all)),
@@ -271,6 +296,21 @@ impl Times {
 impl Joined {
     fn by(&self) -> As<'_> {
         by(self.user.as_deref())
+    }
+
+    /// Drops the texts that wait for a quiet moment: those that the chat
+    /// did not show, to post there.
+    fn drop_later(&mut self) -> Vec<Unsaid> {
+        std::mem::take(&mut self.later)
+            .into_iter()
+            .filter_map(|later| {
+                later.unshown.map(|pane| Unsaid {
+                    text: later.text,
+                    pane,
+                    files: Vec::new(),
+                })
+            })
+            .collect()
     }
 
     /// True while the owner neither speaks nor makes a sound that may
@@ -810,10 +850,15 @@ impl Bot {
             }
             (true, true, true, true) => "Joined the call: I hear you and say each answer.",
         };
+        let said = if hears && hear_ready && voiced && voice_ready {
+            format!("{said} {CHECK_OUTPUT}")
+        } else {
+            said.to_owned()
+        };
         let ready = hear_ready && (!voiced || voice_ready);
         let chat = self.call_chat(pane.as_deref());
         let to = To::chat(chat.as_ref());
-        self.notice(said, if ready || !hears { to.quiet() } else { to });
+        self.notice(&said, if ready || !hears { to.quiet() } else { to });
         let name = match &pane {
             Some(pane) => self.known_name(pane),
             None => self.attached(&self.listed).map(|a| a.name.clone()),
@@ -1099,7 +1144,8 @@ impl Bot {
                 joined.played(&path);
             }
         }
-        let unsaid = std::mem::take(&mut joined.unsaid);
+        let mut unsaid = std::mem::take(&mut joined.unsaid);
+        unsaid.extend(joined.drop_later());
         let kept = joined.kept.take();
         let key = state_key(&joined.me, DEVICE);
         self.end_membership(room, joined.by(), &key, joined.delay.as_deref());
@@ -1844,9 +1890,9 @@ impl Bot {
             return;
         };
         let hushed = std::mem::take(&mut joined.saying);
-        let unsaid = std::mem::take(&mut joined.unsaid);
+        let mut unsaid = std::mem::take(&mut joined.unsaid);
+        unsaid.extend(joined.drop_later());
         joined.held.clear();
-        joined.later.clear();
         let pane = joined.pane.clone();
         for (file, _) in hushed {
             if let Err(err) = files::remove(&file) {
@@ -1885,6 +1931,21 @@ impl Bot {
         }
     }
 
+    /// True when the voice server is ready, as it said in the last
+    /// `READY_EVERY`: a server that hangs costs its timeout once in that
+    /// time.
+    fn voice_ready(&mut self) -> bool {
+        let now = self.now();
+        if let Some((ready, at)) = self.voice_ready
+            && !due(now, at, READY_EVERY)
+        {
+            return ready;
+        }
+        let ready = (self.deps.speak_ready)();
+        self.voice_ready = Some((ready, now));
+        ready
+    }
+
     /// Says `line`, a line of the bot's own, in the call in the room of
     /// `chat`, if the bot is in one, after the tone of such a line. When the
     /// voice cannot say it, the helper plays the failure tone; without a
@@ -1894,7 +1955,7 @@ impl Bot {
             return;
         };
         let voiced = self.deps.speak.is_some();
-        if voiced && (self.deps.speak_ready)() {
+        if voiced && self.voice_ready() {
             self.tell_helper(&room, &Command::Cue(Tone::Notice));
             self.call_say(chat, line);
         } else if voiced || failure {
@@ -1956,17 +2017,26 @@ impl Bot {
                     .is_some_and(|x| x.pane_id == a.pane_id))
     }
 
-    /// Keeps `text`, the answer to a prompt from the machine, to say in the
-    /// call in the room of `chat` at a quiet moment; false when the bot is
-    /// in no call there.
-    pub(super) fn call_later(&mut self, chat: Option<&Chat>, text: &str) -> bool {
+    /// Keeps `text`, the answer to a prompt from the machine or of a turn
+    /// that started outside the bot, to say in the call in the room of
+    /// `chat` at a quiet moment; `unshown` names the pane of its agent when
+    /// the chat did not show it. False when the bot is in no call there.
+    pub(super) fn call_later(
+        &mut self,
+        chat: Option<&Chat>,
+        text: &str,
+        unshown: Option<String>,
+    ) -> bool {
         let Some(joined) = self
             .call_room(chat)
             .and_then(|room| self.rtc.joined.get_mut(&room))
         else {
             return false;
         };
-        joined.later.push(text.to_owned());
+        joined.later.push(Later {
+            text: text.to_owned(),
+            unshown,
+        });
         true
     }
 
@@ -1996,19 +2066,34 @@ impl Bot {
         {
             return;
         }
-        let (text, pane) = (joined.later.remove(0), joined.pane.clone());
+        let (later, pane) = (joined.later.remove(0), joined.pane.clone());
         let chat = self.call_chat(pane.as_deref());
-        self.call_say(chat.as_ref(), &text);
+        match later.unshown {
+            Some(of) => {
+                self.call_answer(chat.as_ref(), &of, &later.text, true);
+            }
+            None => {
+                self.call_say(chat.as_ref(), &later.text);
+            }
+        }
     }
 
     /// Says `text`, the answer of the agent in `pane` to what the owner
-    /// said in the call in the room of `chat`, in that call; false when the
-    /// bot is in no call there. The chat gets the answer once when the
-    /// call does not carry all of it: at once, to notify, when the voice
-    /// leaves some of it out or fails; quietly when a barge-in or the end
-    /// of the call comes before the helper said it.
-    pub(super) fn call_answer(&mut self, chat: Option<&Chat>, pane: &str, text: &str) -> bool {
-        let Some(told) = self.call_say(chat, text) else {
+    /// said in the call in the room of `chat`, or the first progress
+    /// message of that turn, in that call; false when the bot is in no
+    /// call there. The chat gets the text once when the call does not
+    /// carry all of it: at once, to notify, when the voice leaves some of
+    /// it out or fails; quietly when a barge-in or the end of the call
+    /// comes before the helper said it. With `ends`, the text ends the
+    /// turn, whose times the journal gets.
+    pub(super) fn call_answer(
+        &mut self,
+        chat: Option<&Chat>,
+        pane: &str,
+        text: &str,
+        ends: bool,
+    ) -> bool {
+        let Some(told) = self.call_speak(chat, text, ends) else {
             return false;
         };
         let unsaid = Unsaid {
@@ -2034,6 +2119,17 @@ impl Bot {
     /// sentences not yet sent. Without a voice it says nothing, which the
     /// journal says once a call. A failure is logged, and drops the rest.
     pub(super) fn call_say(&mut self, chat: Option<&Chat>, text: &str) -> Option<Told> {
+        self.call_speak(chat, text, true)
+    }
+
+    /// `call_say`; the journal gets the times of the call turn only when
+    /// `ends`.
+    pub(super) fn call_speak(
+        &mut self,
+        chat: Option<&Chat>,
+        text: &str,
+        ends: bool,
+    ) -> Option<Told> {
         let room = self.call_room(chat)?;
         let Speech { said, left_out } = speech(text);
         let mut told = Told {
@@ -2098,13 +2194,21 @@ impl Bot {
             told.files.push(file);
             told.whole = !left_out;
             let now = self.now();
-            if let Some(times) = self.rtc.joined.get_mut(&room).and_then(|j| j.turn.as_mut()) {
-                let (first, all) = times.voice.unwrap_or((took, 0.0));
-                times.voice = Some((first, all + took));
-                times.said.get_or_insert(now);
+            match self.rtc.joined.get_mut(&room).and_then(|j| j.turn.as_mut()) {
+                Some(times) if ends => {
+                    let (first, all) = times.voice.unwrap_or((took, 0.0));
+                    times.voice = Some((first, all + took));
+                    times.said.get_or_insert(now);
+                }
+                Some(times) => {
+                    times.progress.get_or_insert(now);
+                }
+                None => {}
             }
         }
-        self.log_turn(&room);
+        if ends {
+            self.log_turn(&room);
+        }
         Some(told)
     }
 

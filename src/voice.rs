@@ -67,13 +67,15 @@ impl Default for Speaking {
 }
 
 /// How long the runs that heard a recording took, in ms: ffmpeg's
-/// conversion and cut, and each run of whisper-cli, true for one that
-/// failed and ran again.
+/// conversion and cut, each run of whisper-cli, true for one that failed
+/// and ran again, and the load time that each run of whisper-cli that
+/// worked printed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Runs {
     pub convert: u64,
     pub cut: u64,
     pub whisper: Vec<(u64, bool)>,
+    pub load: Vec<u64>,
 }
 
 impl Runs {
@@ -82,7 +84,27 @@ impl Runs {
         self.convert += other.convert;
         self.cut += other.cut;
         self.whisper.extend_from_slice(&other.whisper);
+        self.load.extend_from_slice(&other.load);
     }
+}
+
+/// The load time, in ms, in the timings that whisper-cli printed on
+/// `stderr`.
+fn load_time(stderr: &str) -> Option<u64> {
+    let line = stderr
+        .lines()
+        .filter_map(|line| line.strip_prefix("whisper_print_timings:"))
+        .find_map(|line| line.trim_start().strip_prefix("load time"))?;
+    let ms: f64 = line
+        .trim_start()
+        .strip_prefix('=')?
+        .trim()
+        .strip_suffix("ms")?
+        .trim()
+        .parse()
+        .ok()?;
+    let took = Duration::try_from_secs_f64(ms / 1000.0).ok()?;
+    u64::try_from((took.as_micros() + 500) / 1000).ok()
 }
 
 /// The ms since `started`.
@@ -511,8 +533,8 @@ pub fn whisper(
             Some(false) => pieces.iter().map(PathBuf::as_path).collect(),
         };
         let said = transcribe(hearing, &inputs, model, language, hint, log, deadline);
-        said.map(|(text, whisper)| {
-            runs.whisper = whisper;
+        said.map(|(text, heard)| {
+            runs.add(&heard);
             text
         })
     });
@@ -623,8 +645,7 @@ fn split(
 }
 
 /// What whisper-cli hears in `inputs`, one run each, all by `deadline`,
-/// joined by the mark of a pause; and the time of each run, true for one
-/// that failed.
+/// joined by the mark of a pause; and the runs of whisper-cli.
 fn transcribe(
     hearing: &Hearing,
     inputs: &[&Path],
@@ -633,8 +654,8 @@ fn transcribe(
     hint: &str,
     log: &dyn Fn(&str),
     deadline: Instant,
-) -> Result<(String, Vec<(u64, bool)>)> {
-    let runs = RefCell::new(Vec::new());
+) -> Result<(String, Runs)> {
+    let runs = RefCell::new(Runs::default());
     let timed = |args: &[&str]| {
         let started = Instant::now();
         let ran = run_tool(
@@ -642,7 +663,11 @@ fn transcribe(
             args,
             deadline.saturating_duration_since(started),
         );
-        runs.borrow_mut().push((ms_since(started), ran.is_err()));
+        let mut runs = runs.borrow_mut();
+        runs.whisper.push((ms_since(started), ran.is_err()));
+        if let Some(load) = ran.as_ref().ok().and_then(|ran| load_time(&ran.stderr)) {
+            runs.load.push(load);
+        }
         ran
     };
     let threads = std::thread::available_parallelism()
@@ -861,18 +886,26 @@ fn encode(
     Ok(fs::read(&files[1])?)
 }
 
-/// True while a voice server listens on `socket`.
+/// How long the voice server has to answer whether it is ready
+const READY_TIMEOUT: Duration = Duration::from_millis(300);
+
+/// True while the voice server on `socket` answers `GET /health` with a
+/// success, within `READY_TIMEOUT`.
 #[must_use]
 pub fn ready(socket: &Path) -> bool {
-    std::os::unix::net::UnixStream::connect(socket).is_ok()
+    let request = "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    std::os::unix::net::UnixStream::connect(socket)
+        .map_err(Error::from)
+        .and_then(|stream| exchange(stream, request, Instant::now() + READY_TIMEOUT))
+        .is_ok_and(|(status, _)| (200..300).contains(&status))
 }
 
 /// The wav that the voice server on `socket` makes of `text`, by `POST
 /// /v1/audio/speech`.
 fn synthesize(socket: &Path, text: &str, deadline: Instant) -> Result<Vec<u8>> {
-    use std::io::{ErrorKind, Read as _, Write as _};
+    use std::io::ErrorKind;
 
-    let mut stream = std::os::unix::net::UnixStream::connect(socket).map_err(|err| {
+    let stream = std::os::unix::net::UnixStream::connect(socket).map_err(|err| {
         if matches!(
             err.kind(),
             ErrorKind::NotFound | ErrorKind::ConnectionRefused
@@ -889,26 +922,7 @@ fn synthesize(socket: &Path, text: &str, deadline: Instant) -> Result<Vec<u8>> {
          Connection: close\r\n\r\n{body}",
         body.len()
     );
-    let timed_out = || Error::Tool("the voice server timed out".into());
-    let left =
-        || Some(deadline.saturating_duration_since(Instant::now())).filter(|left| !left.is_zero());
-    stream.set_write_timeout(Some(left().ok_or_else(timed_out)?))?;
-    stream.write_all(request.as_bytes())?;
-    let mut data = Vec::new();
-    let mut chunk = vec![0; 64 * 1024];
-    let (status, body) = loop {
-        stream.set_read_timeout(Some(left().ok_or_else(timed_out)?))?;
-        let n = match stream.read(&mut chunk) {
-            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                return Err(timed_out());
-            }
-            n => n?,
-        };
-        data.extend_from_slice(&chunk[..n]);
-        if let Some(reply) = reply(&data, n == 0)? {
-            break reply;
-        }
-    };
+    let (status, body) = exchange(stream, &request, deadline)?;
     if !(200..300).contains(&status) {
         return Err(Error::Tool(format!(
             "the voice server answered {status}: {}",
@@ -922,6 +936,37 @@ fn synthesize(socket: &Path, text: &str, deadline: Instant) -> Result<Vec<u8>> {
         )));
     }
     Ok(body)
+}
+
+/// The status and body of the reply of the voice server on `stream` to
+/// `request`, by `deadline`.
+fn exchange(
+    mut stream: std::os::unix::net::UnixStream,
+    request: &str,
+    deadline: Instant,
+) -> Result<(u16, Vec<u8>)> {
+    use std::io::{ErrorKind, Read as _, Write as _};
+
+    let timed_out = || Error::Tool("the voice server timed out".into());
+    let left =
+        || Some(deadline.saturating_duration_since(Instant::now())).filter(|left| !left.is_zero());
+    stream.set_write_timeout(Some(left().ok_or_else(timed_out)?))?;
+    stream.write_all(request.as_bytes())?;
+    let mut data = Vec::new();
+    let mut chunk = vec![0; 64 * 1024];
+    loop {
+        stream.set_read_timeout(Some(left().ok_or_else(timed_out)?))?;
+        let n = match stream.read(&mut chunk) {
+            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                return Err(timed_out());
+            }
+            n => n?,
+        };
+        data.extend_from_slice(&chunk[..n]);
+        if let Some(reply) = reply(&data, n == 0)? {
+            return Ok(reply);
+        }
+    }
 }
 
 /// Bytes of a reply of the voice server at most: some 20 minutes of speech
@@ -1062,6 +1107,29 @@ fn wav_length(wav: &[u8]) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn load_time_is_read_from_the_timings_of_whisper() {
+        let stderr = "whisper_init_from_file_with_params_no_state: loading model from 'm.bin'
+whisper_model_load: CPU total size =   574.04 MB
+system_info: n_threads = 8 / 16 | WHISPER : COREML = 0 | OPENVINO = 0 |
+
+main: processing 'u.wav' (52480 samples, 3.3 sec), 8 threads, 1 processors, 5 beams + best of 5, lang = en, task = transcribe, timestamps = 0 ...
+
+whisper_print_timings:     load time =   412.62 ms
+whisper_print_timings:     fallbacks =   0 p /   0 h
+whisper_print_timings:      mel time =     3.21 ms
+whisper_print_timings:   sample time =    17.80 ms /    52 runs (     0.34 ms per run)
+whisper_print_timings:   encode time =   590.11 ms /     1 runs (   590.11 ms per run)
+whisper_print_timings:    total time =  1104.95 ms
+";
+        assert_eq!(load_time(stderr), Some(413));
+        assert_eq!(
+            load_time("whisper_print_timings:     load time =  x ms"),
+            None
+        );
+        assert_eq!(load_time(""), None);
+    }
 
     #[test]
     fn rest_doubles_with_each_time_out_in_a_row_up_to_its_cap() {

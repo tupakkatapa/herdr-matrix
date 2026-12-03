@@ -37,6 +37,7 @@ With `call.enable`, the bot joins calls ([Calls](REFERENCE.md#calls)).
 - `!new` cannot be spoken, in a call or in a voice message. It starts an agent in a folder, and that agent can run the hooks of the folder without confinement. Speech near you must not start one.
 - The bot drops each `!` and `/` at the start of a transcript. A command comes only from a spoken command word, and a transcript runs no slash command.
 - The answer of an agent can come back through your microphone, and so can text that a confined agent chose. The bot drops an utterance of two words or more that holds only words of what it says, or said up to 1 s before. An echo of one word passes: a key such as "two", or a command word such as "stop", can come from the bot's own voice.
+- The call also says the answer of a turn that started outside the bot, such as a prompt typed at the desk, or a turn that a confined agent starts by itself. So text that the agent chose comes into the call, and the one-word echo above applies to it too.
 - While the call plays something of the bot, the bot refuses a spoken "attach". So an answer heard back cannot attach the chat to another agent.
 - The bot never approves anything by itself.
 - The audio of a call is in a private directory of the bot's user (mode `0700`). The bot removes each file after use, and the directory when the call ends. At start, it removes the audio of the calls of an earlier run.

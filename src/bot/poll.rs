@@ -13,7 +13,7 @@ use std::time::Duration;
 use super::inbound::failure;
 use super::own_chats::Why;
 use super::route::{By, Call, Facts, Part, Show, route};
-use super::{Bot, FOLLOW_UP, HOLD, Here, PENDING_TTL, Post, To, due, silent};
+use super::{Bot, FOLLOW_UP, HOLD, Here, Outside, PENDING_TTL, Post, To, due, silent};
 use crate::Result;
 use crate::herdr::{Agent, Status};
 use crate::kind::Turn;
@@ -277,6 +277,10 @@ impl Bot {
             self.ready(a, agents)?;
             return Ok(true);
         }
+        if changed && *status != Status::Blocked && !self.state.pending.contains_key(pane) {
+            self.outside_ended(a);
+        }
+        self.call_outside_turn(a);
         if away && (changed || missed) {
             return self.report(a, agents);
         }
@@ -293,6 +297,78 @@ impl Bot {
             }
         }
         Ok(true)
+    }
+
+    /// True when a call says the turns of `a`, and the chat of that call:
+    /// its own chat, else the main chat, while it is attached there.
+    fn outside_chat(&self, a: &Agent) -> (bool, Option<Chat>) {
+        let own = self.state.own_chats.get(&a.pane_id).cloned();
+        let own = own.filter(|chat| self.aloud(a, Some(chat)));
+        (own.is_some() || self.aloud(a, None), own)
+    }
+
+    /// A turn of `a` that started outside the bot ended while a call that
+    /// says it is up: the bot follows it until its last message is sure.
+    fn outside_ended(&mut self, a: &Agent) {
+        if !self.outside_chat(a).0 {
+            return;
+        }
+        let before = self.reported.get(&a.pane_id).cloned().flatten();
+        let outside = Outside {
+            looked: false,
+            last: None,
+            before,
+        };
+        self.outside.insert(a.pane_id.clone(), outside);
+    }
+
+    /// Keeps the last message of a turn of `a` that started outside the
+    /// bot, to say at a quiet moment in the call of its chat, once two looks
+    /// in a row show it: herdr may tell the end before the agent wrote it.
+    /// The chat gets it quietly when the speech leaves part of it out, and
+    /// the chat has not shown it.
+    fn call_outside_turn(&mut self, a: &Agent) {
+        let pane = a.pane_id.as_str();
+        if !self.outside.contains_key(pane) {
+            return;
+        }
+        let (up, chat) = self.outside_chat(a);
+        if !a.status.notifies() || self.state.pending.contains_key(pane) || !up {
+            self.outside.remove(pane);
+            return;
+        }
+        // A record not read this time is read again at the next poll
+        let Ok(turn) = self.read_turn(a) else {
+            return;
+        };
+        let Some(turn) = turn else {
+            self.outside.remove(pane);
+            return;
+        };
+        let last = turn.messages.last().cloned();
+        let id = last.as_ref().and_then(|(id, _)| id.clone());
+        let text = last.map(|(_, text)| text);
+        let outside = self.outside.get_mut(pane).expect("a turn followed");
+        if !outside.looked || outside.last != id {
+            outside.looked = true;
+            outside.last = id;
+            return;
+        }
+        let before = self.outside.remove(pane).and_then(|o| o.before);
+        let Some(text) = text.filter(|t| !silent(t)) else {
+            return;
+        };
+        if id.is_some() && before == id {
+            return;
+        }
+        let mut shown = self.reported.get(pane) == Some(&id);
+        if !shown && speech(&text).left_out {
+            self.notice(&text, To::chat(chat.as_ref()).pane(pane).quiet());
+            shown = true;
+        }
+        let unshown = (!shown).then(|| pane.to_owned());
+        self.call_later(chat.as_ref(), &format!("Outside the call: {text}"), unshown);
+        self.reported.insert(pane.to_owned(), id);
     }
 
     /// True for a moment after the owner's answer to a choice went to the
@@ -566,6 +642,7 @@ impl Bot {
             self.state.pending.shift_remove(pane);
         }
         self.reported.retain(|p, _| current.contains_key(p));
+        self.outside.retain(|p, _| current.contains_key(p));
         self.last_read.retain(|p, _| current.contains_key(p));
         self.on_screen.retain(|p| current.contains_key(p));
         if gone.is_empty() { Ok(()) } else { self.save() }
@@ -616,7 +693,14 @@ impl Bot {
                 waiting.progress.worked = true;
                 waiting.polls = 0;
                 waiting.at = now;
-                if held.is_some_and(|(_, at)| due(now, at, HOLD)) {
+                // A message with a tool call after it is not the answer
+                let first = waiting.progress.said && waiting.progress.said_first.is_none();
+                let waiting = waiting.clone();
+                let said_now = turn.tool_waits
+                    && first
+                    && route(self.facts(Part::Progress { first }, &waiting, chat)).call
+                        == Call::Now;
+                if said_now || held.is_some_and(|(_, at)| due(now, at, HOLD)) {
                     self.flush(a, agents, chat)?;
                 }
                 return Ok(false);
@@ -704,7 +788,16 @@ impl Bot {
             },
             part => part,
         };
+        // An end on the progress message that the call said: the call says
+        // that the turn is done
+        let said = matches!(part, Part::Answer { .. })
+            && waiting.held.is_none()
+            && waiting.progress.said_first.is_some()
+            && waiting.progress.said_first
+                == waiting.seen.last().map(|id| id.clone().unwrap_or_default());
+        let done = route(self.facts(Part::Done, waiting, chat)).call;
         let route = route(self.facts(part, waiting, chat));
+        let call = if said { done } else { route.call };
         let again = Pending {
             called: true,
             ..waiting.clone()
@@ -716,8 +809,11 @@ impl Bot {
             {
                 bot.echo(heard, None, chat, true)?;
             }
-            match route.call {
+            match call {
                 _ if waiting.called => {}
+                Call::Now if said => {
+                    bot.call_say(chat, "Done.");
+                }
                 Call::Now if route.chat != Show::Unsaid => {
                     bot.call_say(chat, &text);
                 }
@@ -727,14 +823,15 @@ impl Bot {
                     } else {
                         String::new()
                     };
-                    bot.call_later(chat, &format!("From a timer{of}: {text}"));
+                    bot.call_later(chat, &format!("From a timer{of}: {text}"), None);
                 }
                 Call::Now | Call::Never => {}
             }
             match route.chat {
                 Show::Hidden => {}
+                Show::Unsaid if said => {}
                 Show::Unsaid => {
-                    bot.call_answer(chat, pane, &text);
+                    bot.call_answer(chat, pane, &text, true);
                 }
                 Show::Quiet => {
                     bot.post(a, "", post.quiet())?;
@@ -906,7 +1003,7 @@ impl Bot {
             self.flush(a, agents, chat)?;
             // A message of the turn before is progress, never the answer
             if !ours {
-                self.progress(a, agents, chat, text)?;
+                self.progress(a, agents, chat, text, false)?;
             }
             let waiting = self.waiting(pane);
             if ours {
@@ -939,7 +1036,8 @@ impl Bot {
     /// Posts the held message as progress.
     fn flush(&mut self, a: &Agent, agents: &[Agent], chat: Option<&Chat>) -> Result<()> {
         if let Some((text, _)) = self.waiting(&a.pane_id).held.clone() {
-            self.progress(a, agents, chat, &text)?;
+            let ours = self.waiting(&a.pane_id).progress.said;
+            self.progress(a, agents, chat, &text, ours)?;
             let waiting = self.waiting(&a.pane_id);
             waiting.last = Some(text);
             waiting.held = None;
@@ -949,22 +1047,40 @@ impl Bot {
     }
 
     /// Posts `text` quietly, unless `route` hides it; what the owner said
-    /// in a call that the chat did not show goes first.
+    /// in a call that the chat did not show goes first. The call says the
+    /// first progress message of a turn the owner started in it, when
+    /// `ours`: of the turn of the prompt.
     fn progress(
         &mut self,
         a: &Agent,
         agents: &[Agent],
         chat: Option<&Chat>,
         text: &str,
+        ours: bool,
     ) -> Result<()> {
-        let waiting = self.waiting(&a.pane_id).clone();
-        let shown = route(self.facts(Part::Progress, &waiting, chat)).chat;
-        if silent(text) || shown == Show::Hidden {
+        let pane = a.pane_id.as_str();
+        let waiting = self.waiting(pane).clone();
+        let first = ours && waiting.progress.said_first.is_none();
+        let route = route(self.facts(Part::Progress { first }, &waiting, chat));
+        if silent(text) {
+            return Ok(());
+        }
+        if route.call == Call::Now {
+            if route.chat == Show::Unsaid {
+                self.call_answer(chat, pane, text, false);
+            } else {
+                self.call_speak(chat, text, false);
+            }
+            let id = waiting.seen.last().cloned().flatten().unwrap_or_default();
+            self.waiting(pane).progress.said_first = Some(id);
+            self.save()?;
+        }
+        if matches!(route.chat, Show::Hidden | Show::Unsaid) {
             return Ok(());
         }
         if let Some(heard) = &waiting.heard {
             self.echo(heard, None, chat, true)?;
-            self.waiting(&a.pane_id).heard = None;
+            self.waiting(pane).heard = None;
             self.save()?;
         }
         self.post(
@@ -1061,8 +1177,13 @@ impl Bot {
             Reached::Prompt => (call, record),
         };
         let (record, medium) = record.unzip();
+        let progress = under_way
+            .filter(|_| reached == Reached::Other)
+            .map(|w| w.progress.clone())
+            .unwrap_or_default();
         let pending = Pending {
             seen,
+            progress,
             before,
             held,
             origin,
@@ -1115,7 +1236,11 @@ mod tests {
     /// after the end.
     fn turn(said: bool, worked: bool, polls: u64) -> Pending {
         Pending {
-            progress: Progress { worked, said },
+            progress: Progress {
+                worked,
+                said,
+                ..Progress::default()
+            },
             polls,
             last: Some("Answer.".into()),
             ..Pending::default()

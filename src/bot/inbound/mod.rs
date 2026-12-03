@@ -262,7 +262,9 @@ impl Bot {
     pub fn sync(&mut self) -> Result<()> {
         self.begin();
         let synced = self.sync_chats();
+        self.lap("inbound", Duration::ZERO);
         self.keep_calls();
+        self.lap("call", Duration::ZERO);
         synced
     }
 
@@ -274,9 +276,9 @@ impl Bot {
             SYNC_TURN
         };
         let wait = self.heard_due().map_or(wait, |due| wait.min(due));
-        let mut resp = self
-            .matrix
-            .sync(self.state.since.as_deref(), As::Bot, wait)?;
+        let synced = self.matrix.sync(self.state.since.as_deref(), As::Bot, wait);
+        self.lap("sync", wait);
+        let mut resp = synced?;
         let cut = match (self.state.control.clone(), self.state.since.clone()) {
             (Some(room), Some(since)) => self.fill_gap(&mut resp, &room, As::Bot, &since),
             _ => false,

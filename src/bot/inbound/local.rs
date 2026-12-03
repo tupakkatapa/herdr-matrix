@@ -13,7 +13,7 @@ use serde_json::json;
 use super::helpers::plain_words;
 use super::{Put, Unput};
 use crate::bot::poll::Expect;
-use crate::bot::{Bot, POLL_EVERY, RETRY_MAX, SENT_MAX, SPOKEN, STALE, Sandbox, To, due, same_dir};
+use crate::bot::{Bot, CALL, POLL_EVERY, RETRY_MAX, SENT_MAX, STALE, Sandbox, To, due, same_dir};
 use crate::commands::emoji;
 use crate::files;
 use crate::herdr::{self, Agent, Status};
@@ -624,7 +624,7 @@ impl Bot {
         let slash = prompt.text.starts_with('/');
         let aloud = !slash && self.aloud(a, chat.as_ref());
         let text = if aloud {
-            format!("{SPOKEN} {}", prompt.text)
+            format!("{CALL} {}", prompt.text)
         } else {
             prompt.text.clone()
         };

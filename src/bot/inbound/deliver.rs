@@ -9,7 +9,7 @@ use serde_json::Value;
 use super::helpers::{plain_words, quoted};
 use super::{Delivery, Holder, How, Kept, Message, Unsent};
 use crate::bot::poll::{Expect, Reached};
-use crate::bot::{Bot, MARK, REPLY_HINT, SENT_MAX, SPOKEN, To, herdr_failed, not_running};
+use crate::bot::{Bot, CALL, MARK, REPLY_HINT, SENT_MAX, SPOKEN, To, herdr_failed, not_running};
 use crate::commands::{KEY_HINT, KEYS, NUMBER_KEYS, named, typed_key};
 use crate::herdr::{self, Agent, Herdr, Status};
 use crate::kind::{self, Turn};
@@ -526,14 +526,15 @@ impl Bot {
     }
 
     /// The mark of a prompt from the chat that reaches the agent as `kind`:
-    /// [`MARK`], and [`SPOKEN`] when its answer is spoken in the chat, or
-    /// said in a call: one it came from, or one it is `aloud` in.
+    /// [`MARK`], and [`CALL`] when its answer is said in a call, one it
+    /// came from or one it is `aloud` in, else [`SPOKEN`] when its answer
+    /// is spoken in the chat.
     pub(super) fn mark(&self, kind: Delivery, aloud: bool) -> String {
-        let said = kind == Delivery::Call || aloud;
-        if self.deps.speak.is_some() && (said || self.spoken(kind)) {
-            format!("{MARK} {SPOKEN}")
-        } else {
-            MARK.to_owned()
+        match () {
+            () if self.deps.speak.is_none() => MARK.to_owned(),
+            () if kind == Delivery::Call || aloud => format!("{MARK} {CALL}"),
+            () if self.spoken(kind) => format!("{MARK} {SPOKEN}"),
+            () => MARK.to_owned(),
         }
     }
 

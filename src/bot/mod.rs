@@ -36,6 +36,8 @@ pub use record::Record;
 pub const MARK: &str = "[Matrix]";
 /// Follows [`MARK`] when the last message of the answer is spoken
 pub const SPOKEN: &str = "[spoken]";
+/// Follows [`MARK`], in place of [`SPOKEN`], when a call says the answer
+pub const CALL: &str = "[call]";
 /// The whole last message of a turn that posts nothing
 pub const SILENT: &str = "NOOP";
 /// Lines of a screen at most
@@ -53,6 +55,10 @@ const TXNS_KEPT: usize = 100;
 pub const POLL_EVERY: Duration = Duration::from_secs(3);
 /// The long poll while a turn is under way, when herdr is polled each tick
 const SYNC_TURN: Duration = Duration::from_millis(500);
+/// A stage of a tick that takes longer has the journal log the stages
+const SLOW_STAGE: Duration = Duration::from_millis(500);
+/// The journal logs a slow tick once in this time at most
+const SLOW_EVERY: Duration = Duration::from_mins(1);
 /// How long the newest message of a turn is held back
 pub const HOLD: Duration = Duration::from_secs(20);
 /// Messages older than this when they arrive are skipped
@@ -299,6 +305,23 @@ struct Turns {
     read: HashMap<String, kind::Read>,
     /// True during a tick
     ticking: bool,
+    /// The stages of the tick: each name, its time and the part of it that
+    /// is not slow, in seconds; and when the last one ended
+    stages: Vec<(&'static str, f64, f64)>,
+    lap: f64,
+    /// When the journal last logged a slow tick, and the slow ticks since
+    /// that it left out
+    slow_at: Option<f64>,
+    slow_skipped: u32,
+}
+
+/// A turn that started outside the bot and ended: the id of its last
+/// message at the last look, once `looked`, and the last message that the
+/// bot reported before the turn ended.
+struct Outside {
+    looked: bool,
+    last: Option<String>,
+    before: Option<String>,
 }
 
 /// A step that failed: how often in a row, when last, and what it said.
@@ -397,6 +420,12 @@ pub struct Bot {
     state: State,
     statuses: Option<IndexMap<String, Status>>,
     reported: IndexMap<String, Option<String>>,
+    /// Turns that started outside the bot and ended while a call that says
+    /// them was up, by pane, until their last message is sure
+    outside: HashMap<String, Outside>,
+    /// Whether the voice was ready for a line of the bot in a call, and
+    /// when the bot asked
+    voice_ready: Option<(bool, f64)>,
     last_poll: Option<f64>,
     was_away: bool,
     /// Panes with an own chat missing from the agent list: polls and since
@@ -517,6 +546,8 @@ impl Bot {
             store,
             statuses: None,
             reported: IndexMap::new(),
+            outside: HashMap::new(),
+            voice_ready: None,
             last_poll: None,
             was_away: state.away == Away::On,
             missing: IndexMap::new(),
@@ -769,29 +800,84 @@ impl Bot {
     /// When Matrix fails.
     pub fn tick(&mut self) -> Result<()> {
         self.turns.read.clear();
+        self.turns.stages.clear();
+        self.turns.lap = self.now();
         self.turns.ticking = true;
         let ticked = self.tick_steps();
         self.turns.ticking = false;
+        self.log_slow_tick();
         ticked
+    }
+
+    /// Ends the stage `name` of a tick, whose first `free` is not slow.
+    fn lap(&mut self, name: &'static str, free: Duration) {
+        if !self.turns.ticking {
+            return;
+        }
+        let now = self.now();
+        let took = now - self.turns.lap;
+        self.turns.stages.push((name, took, free.as_secs_f64()));
+        self.turns.lap = now;
+    }
+
+    /// Logs the stages of a tick in ms when one of them was slow, once in
+    /// `SLOW_EVERY` at most, with the count of slow ticks left out.
+    fn log_slow_tick(&mut self) {
+        let slow = SLOW_STAGE.as_secs_f64();
+        if !self
+            .turns
+            .stages
+            .iter()
+            .any(|(_, took, free)| took - free > slow)
+        {
+            return;
+        }
+        let now = self.now();
+        if self
+            .turns
+            .slow_at
+            .is_some_and(|at| !due(now, at, SLOW_EVERY))
+        {
+            self.turns.slow_skipped += 1;
+            return;
+        }
+        self.turns.slow_at = Some(now);
+        let skipped = std::mem::take(&mut self.turns.slow_skipped);
+        let skipped = if skipped > 0 {
+            format!(" skipped={skipped}")
+        } else {
+            String::new()
+        };
+        let stages: Vec<String> = self
+            .turns
+            .stages
+            .iter()
+            .map(|(name, took, _)| format!("{name}={:.0}", took * 1000.0))
+            .collect();
+        self.log(&format!("slow tick: {}{skipped}", stages.join(" ")));
     }
 
     /// The steps of `tick`.
     fn tick_steps(&mut self) -> Result<()> {
         self.start_calls();
+        self.lap("calls", Duration::ZERO);
         if !self.profiled {
             self.profiled = self.retry("profile", RETRY_MAX, Self::profile);
         }
         self.onboard()?;
+        self.lap("onboard", Duration::ZERO);
         let synced = self.sync();
         self.hand_over_files();
+        self.lap("files", Duration::ZERO);
         synced?;
         if !self.retries.contains_key("poll")
             && let Err(err) = self.local()
         {
             self.log(&format!("error: prompts: {err}"));
         }
+        self.lap("local", Duration::ZERO);
         let now = self.now();
-        let turn = !self.state.pending.is_empty();
+        let turn = !self.state.pending.is_empty() || !self.outside.is_empty();
         if self
             .last_poll
             .is_none_or(|last| turn || due(now, last, POLL_EVERY))
@@ -807,11 +893,13 @@ impl Bot {
                 self.poll_listed(&agents)?;
             }
         }
+        self.lap("poll", Duration::ZERO);
         if self.purged.is_none_or(|at| due(now, at, PURGE_EVERY)) {
             self.purged = Some(now);
             self.purge_files(now);
             self.prune_record(now);
         }
+        self.lap("purge", Duration::ZERO);
         Ok(())
     }
 

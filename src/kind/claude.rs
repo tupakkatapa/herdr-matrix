@@ -58,6 +58,15 @@ fn flag(entry: &Value, name: &str) -> bool {
     entry.get(name).and_then(Value::as_bool).unwrap_or(false)
 }
 
+/// True for a prompt of a person that Claude Code took in while it
+/// worked; a task notification or a message of a peer is not one.
+fn queued_by_owner(entry: &Value) -> bool {
+    let attachment = entry.get("attachment").unwrap_or(&Value::Null);
+    let human = attachment.get("humanTurn").and_then(Value::as_bool) == Some(true)
+        || attachment.pointer("/origin/kind").and_then(Value::as_str) == Some("human");
+    attachment.get("type").and_then(Value::as_str) == Some("queued_command") && human
+}
+
 /// The turn a transcript ends with.
 pub(super) fn parse(text: &str) -> Turn {
     let mut messages = Vec::new();
@@ -98,6 +107,13 @@ pub(super) fn parse(text: &str) -> Turn {
                     tools.clear();
                     prompt = entry.get("uuid").and_then(Value::as_str).map(str::to_owned);
                 }
+            }
+            // A prompt sent while the agent worked, which it took in mid-turn
+            Some("attachment") if queued_by_owner(&entry) => {
+                earlier = std::mem::take(&mut messages);
+                asked.clear();
+                tools.clear();
+                prompt = entry.get("uuid").and_then(Value::as_str).map(str::to_owned);
             }
             Some("assistant") => {
                 let said: Vec<&str> = blocks
@@ -374,5 +390,72 @@ mod tests {
             turn(&agent, &home.join(".claude")),
             Some(expect(&[("a1", "Looking.")], Some(fruit())))
         );
+    }
+
+    #[test]
+    fn prompt_taken_in_mid_turn_starts_a_turn() {
+        let text = [
+            json!({"type": "user", "uuid": "q1", "message": {"content": "Build it"}}),
+            json!({"type": "assistant", "uuid": "a1", "message": {"content": [{"type": "text", "text": "Building."}]}}),
+            json!({"type": "queue-operation", "operation": "enqueue", "content": "[Matrix] [call] and test it"}),
+            json!({"type": "queue-operation", "operation": "remove", "content": "[Matrix] [call] and test it",
+                "reason": "absorbed_mid_turn"}),
+            json!({"type": "attachment", "uuid": "q2", "attachment": {"type": "queued_command",
+                "prompt": "[Matrix] [call] and test it", "commandMode": "prompt", "humanTurn": true}}),
+            json!({"type": "assistant", "uuid": "a2", "message": {"content": [{"type": "text", "text": "Built; tests pass."}]}}),
+        ]
+        .map(|line| line.to_string())
+        .join("\n");
+        assert_eq!(
+            parse(&text),
+            Turn {
+                prompt: Some("q2".into()),
+                earlier: expect(&[("a1", "Building.")], None).messages,
+                ..expect(&[("a2", "Built; tests pass.")], None)
+            }
+        );
+    }
+
+    #[test]
+    fn prompt_taken_in_mid_turn_ends_the_tool_calls_before_it() {
+        let text = [
+            json!({"type": "user", "uuid": "q1", "message": {"content": "Build it"}}),
+            json!({"type": "assistant", "uuid": "a1", "message": {"content": [
+                {"type": "tool_use", "id": "t1", "name": "Bash", "input": {}}]}}),
+            json!({"type": "attachment", "uuid": "q2", "attachment": {"type": "queued_command",
+                "prompt": "and test it", "commandMode": "prompt", "origin": {"kind": "human"}}}),
+        ]
+        .map(|line| line.to_string())
+        .join("\n");
+        let turn = parse(&text);
+        assert_eq!(turn.prompt.as_deref(), Some("q2"));
+        assert!(!turn.tool_waits);
+    }
+
+    #[test]
+    fn queued_command_not_from_the_owner_starts_no_turn() {
+        for attachment in [
+            json!({"type": "queued_command", "prompt": "<task-notification>",
+                "commandMode": "task-notification"}),
+            json!({"type": "queued_command", "prompt": "from a peer", "commandMode": "prompt",
+                "origin": {"kind": "peer"}}),
+        ] {
+            let text = [
+                json!({"type": "user", "uuid": "q1", "message": {"content": "Build it"}}),
+                json!({"type": "assistant", "uuid": "a1", "message": {"content": [{"type": "text", "text": "Building."}]}}),
+                json!({"type": "attachment", "uuid": "q2", "attachment": attachment}),
+                json!({"type": "assistant", "uuid": "a2", "message": {"content": [{"type": "text", "text": "Built."}]}}),
+            ]
+            .map(|line| line.to_string())
+            .join("\n");
+            assert_eq!(
+                parse(&text),
+                Turn {
+                    prompt: Some("q1".into()),
+                    ..expect(&[("a1", "Building."), ("a2", "Built.")], None)
+                },
+                "{attachment}"
+            );
+        }
     }
 }

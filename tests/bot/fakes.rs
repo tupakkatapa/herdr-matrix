@@ -252,6 +252,8 @@ pub struct MatrixState {
     pub no_delays: bool,
     /// Runs with the content of each message the homeserver stores
     pub on_send: Option<SendHook>,
+    /// Runs with the wait of each sync of the bot, in ms
+    pub on_sync: Option<Rc<dyn Fn(u64)>>,
 }
 
 impl MatrixState {
@@ -547,6 +549,13 @@ impl Matrix for FakeMatrix {
                 } else {
                     queued.remove(0)
                 });
+            }
+            let wait = s.calls.last().and_then(|c| {
+                let timeout = c.3.iter().find(|(k, _)| k == "timeout")?;
+                timeout.1.parse().ok()
+            });
+            if let Some((hook, wait)) = s.on_sync.clone().zip(wait) {
+                hook(wait);
             }
             return Ok(if s.syncs.is_empty() {
                 json!({"next_batch": "n"})

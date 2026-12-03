@@ -125,6 +125,33 @@ fn whisper_hears_an_utterance_of_a_call_whole_without_ffmpeg() {
 }
 
 #[test]
+fn whisper_load_time_comes_from_its_timings() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    script(
+        dir.path(),
+        "whisper-cli",
+        "echo ' Hello.'\n\
+         echo 'whisper_print_timings:     load time =   412.62 ms' >&2\n\
+         echo 'whisper_print_timings:    total time =  1104.95 ms' >&2",
+    );
+    let utterance = dir.path().join("1.wav");
+    fs::write(&utterance, "RIFF").expect("write");
+    let (text, runs) = voice::whisper(
+        &hearing(dir.path()),
+        &utterance,
+        "model",
+        "auto",
+        "",
+        true,
+        &|_| {},
+    )
+    .expect("whisper");
+    assert_eq!(text, "Hello.");
+    assert_eq!(runs.load, [413]);
+}
+
+#[test]
 fn recording_larger_than_the_limit_is_not_copied() {
     let _serial = serial();
     let dir = TempDir::new();
@@ -903,7 +930,7 @@ fn voice_server(socket: &Path, reply: Vec<u8>) -> thread::JoinHandle<String> {
                 head.lines()
                     .find_map(|l| l.strip_prefix("Content-Length: "))
                     .and_then(|n| n.parse::<usize>().ok())
-                    == Some(body.len())
+                    .is_none_or(|n| n == body.len())
             });
             if n == 0 || whole {
                 break;
@@ -1096,6 +1123,33 @@ fn missing_voice_server_is_refused() {
         err.to_string(),
         "the voice is not ready; it may still start or download"
     );
+}
+
+#[test]
+fn voice_server_is_ready_when_its_health_is_ok() {
+    let dir = TempDir::new();
+    let socket = dir.path().join("speak.sock");
+    assert!(!voice::ready(&socket));
+    let body = br#"{"status":"ok","models":1}"#;
+    let headers = format!("Content-Length: {}\r\n", body.len());
+    let server = voice_server(&socket, http("200 OK", &headers, body));
+    assert!(voice::ready(&socket));
+    let request = server.join().expect("server");
+    assert!(request.starts_with("GET /health HTTP/1.1\r\n"), "{request}");
+    fs::remove_file(&socket).expect("remove");
+    let server = voice_server(&socket, http("503 Service Unavailable", "", b""));
+    assert!(!voice::ready(&socket));
+    server.join().expect("server");
+}
+
+#[test]
+fn voice_server_that_does_not_answer_is_not_ready() {
+    let dir = TempDir::new();
+    let socket = dir.path().join("speak.sock");
+    let _listener = UnixListener::bind(&socket).expect("bind");
+    let started = Instant::now();
+    assert!(!voice::ready(&socket));
+    assert!(started.elapsed() < Duration::from_secs(2));
 }
 
 #[test]
@@ -1781,6 +1835,7 @@ fn guide_names_each_marker_and_agent_command() {
     for word in [
         herdr_matrix::bot::MARK,
         herdr_matrix::bot::SPOKEN,
+        herdr_matrix::bot::CALL,
         herdr_matrix::bot::SILENT,
     ] {
         assert!(GUIDE.contains(word), "{word}");
