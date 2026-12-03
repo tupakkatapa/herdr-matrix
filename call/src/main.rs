@@ -104,6 +104,9 @@ const ECHO_COUPLING_MAX: f64 = 0.0;
 const RING_MS: u32 = 2000;
 /// How often the spotter starts afresh on the ring while asleep, in ms
 const SPOT_FRESH_MS: u32 = 60_000;
+/// How long after the call stopped playing its echo may still be in the
+/// owner's audio, in ms: the spotter hears nothing until then
+const SPOT_TAIL_MS: u32 = 500;
 /// The quiet after which the window closes, in ms, unless the join line
 /// says, and the bounds of that
 const FOLLOW_MS: u32 = 8000;
@@ -278,6 +281,15 @@ enum Event {
         /// How far below what plays its echo can be heard, the level that
         /// his speech passed, and the level of the steps that passed it,
         /// in dB
+        coupling: f64,
+        gate: f64,
+        level: f64,
+    },
+    /// In keyword mode, asleep, the owner spoke over what plays long
+    /// enough to stop the clips and pause the music, as for `Hushed`:
+    /// nothing of it is written, and no `heard` line follows
+    Quieted {
+        voiced: u32,
         coupling: f64,
         gate: f64,
         level: f64,
@@ -543,14 +555,19 @@ impl Detector {
     }
 
     /// Follows the noise floor of `frame` and keeps nothing of it: no
-    /// speech starts while the helper waits for the keyword.
-    fn idle(&mut self, frame: &[i16]) {
+    /// speech starts while the helper waits for the keyword. The power of
+    /// each step that is voiced and at `gate` or above; none for another.
+    fn idle(&mut self, frame: &[i16], gate: f64) -> Vec<Option<f64>> {
         let step = samples(STEP_MS, HEAR_RATE);
         self.partial.extend_from_slice(frame);
+        let mut steps = Vec::new();
         while self.partial.len() >= step {
             let chunk: Vec<i16> = self.partial.drain(..step).collect();
-            self.floor_at(level(&chunk));
+            let level = level(&chunk);
+            let voiced = level - self.floor_at(level) >= KEEP_DB;
+            steps.push((voiced && level >= gate).then(|| power(&chunk)));
         }
+        steps
     }
 
     /// The noise floor before a step at `level`, which it then follows.
@@ -1017,6 +1034,12 @@ impl<S: Sink> Player<S> {
         self.playing.as_ref().is_some_and(|p| !p.music) || !self.queue.is_empty()
     }
 
+    /// True while it has anything to play: a clip, a cue, or the music,
+    /// not paused.
+    fn plays(&self) -> bool {
+        self.busy() || self.bed.plays()
+    }
+
     /// True while a clip of the bot plays or waits.
     fn saying(&self) -> bool {
         self.playing.as_ref().is_some_and(|p| p.path.is_some())
@@ -1180,6 +1203,11 @@ struct Wake {
     spent: Duration,
     /// The samples the spotter heard since it last started afresh
     heard: usize,
+    /// When the call last played, until its echo passed
+    played: Option<Instant>,
+    /// While the call plays, the owner's loud ms over it, the sum of the
+    /// power of those steps, and the ms since the last of them
+    over: (u32, f64, u32),
 }
 
 impl Wake {
@@ -1296,13 +1324,32 @@ impl Ear {
         ended
     }
 
-    /// While asleep, the spotter hears `frame`, which only the ring keeps:
-    /// the owner's audio from the start of the keyword once he said it, and
-    /// its echo gate passed. Every `SPOT_FRESH_MS` the spotter starts
-    /// afresh on the ring, so what it keeps stays bounded. None while awake.
-    fn asleep<S: Sink>(&mut self, frame: &[i16], player: &Player<S>) -> Option<Vec<i16>> {
+    /// While asleep, the spotter hears `frame`, at `now`, which only the
+    /// ring keeps: the owner's audio from the start of the keyword once he
+    /// said it, and its echo gate passed. Every `SPOT_FRESH_MS` the spotter
+    /// starts afresh on the ring, so what it keeps stays bounded. For
+    /// `SPOT_TAIL_MS` after the call played, neither hears anything, and
+    /// then both start afresh: the bot cannot wake the call. None while
+    /// awake.
+    fn asleep<S: Sink>(
+        &mut self,
+        frame: &[i16],
+        player: &Player<S>,
+        now: Instant,
+    ) -> Option<Vec<i16>> {
         let wake = self.wake.as_mut().filter(|w| w.window.is_none())?;
-        self.detector.idle(frame);
+        wake.over = (0, 0.0, 0);
+        if let Some(played) = wake.played {
+            if now.duration_since(played) < Duration::from_millis(SPOT_TAIL_MS.into()) {
+                return None;
+            }
+            wake.played = None;
+            wake.ring.clear();
+            wake.heard = 0;
+            if let Some(spot) = &mut wake.spot {
+                spot.reset();
+            }
+        }
         wake.ring.extend(frame);
         let keep = samples(RING_MS, HEAR_RATE);
         if wake.ring.len() > keep {
@@ -1479,7 +1526,9 @@ impl Ear {
     /// stops the cue alone. Speech ducks the music until it ends. While
     /// there is music, only a step above the echo gate starts speech. In
     /// keyword mode, while asleep, only the spotter hears it, and nothing
-    /// goes to the bot; the keyword opens the window with the wake. The
+    /// goes to the bot; the keyword opens the window with the wake. While
+    /// asleep and the call plays, the spotter hears nothing, and speech
+    /// above the echo gate longer than `HUSH_MS` quiets the call. The
     /// lines for the bot.
     fn hear<S: Sink>(&mut self, frame: &[i16], player: &mut Player<S>) -> Vec<Event> {
         self.hear_at(frame, player, Instant::now())
@@ -1493,7 +1542,14 @@ impl Ear {
         now: Instant,
     ) -> Vec<Event> {
         if self.wake.as_ref().is_some_and(|w| w.window.is_none()) {
-            let Some(heard) = self.asleep(frame, player) else {
+            let gate = player.echo().map_or(f64::NEG_INFINITY, |echo| {
+                echo + self.coupling + ECHO_MARGIN_DB
+            });
+            let steps = self.detector.idle(frame, gate);
+            if player.plays() {
+                return self.quiet(&steps, gate, player, now).into_iter().collect();
+            }
+            let Some(heard) = self.asleep(frame, player, now) else {
                 return Vec::new();
             };
             self.open(now);
@@ -1505,6 +1561,46 @@ impl Ear {
         let mut events = self.hear_all(frame, player);
         events.extend(self.watch(player, now));
         events
+    }
+
+    /// Asleep, while the call plays at `now`: `steps`, the power of each
+    /// step of the owner's audio at `gate` or above, count toward
+    /// `HUSH_MS`, until `END_MS` without one. Past it, the clips stop and
+    /// the music pauses: the line of that. Nothing of his audio is kept.
+    fn quiet<S: Sink>(
+        &mut self,
+        steps: &[Option<f64>],
+        gate: f64,
+        player: &mut Player<S>,
+        now: Instant,
+    ) -> Option<Event> {
+        let wake = self.wake.as_mut()?;
+        wake.played = Some(now);
+        let (loud, power, since) = &mut wake.over;
+        for step in steps {
+            if let Some(step) = step {
+                (*loud, *power, *since) = (*loud + STEP_MS, *power + step, 0);
+            } else {
+                *since += STEP_MS;
+                if *since >= END_MS {
+                    (*loud, *power) = (0, 0.0);
+                }
+            }
+        }
+        if *loud <= HUSH_MS {
+            return None;
+        }
+        let level = db(*power / f64::from(*loud / STEP_MS));
+        let voiced = *loud;
+        wake.over = (0, 0.0, 0);
+        player.pause_music();
+        player.hush();
+        Some(Event::Quieted {
+            voiced,
+            coupling: self.coupling,
+            gate: tenths(gate),
+            level: tenths(level),
+        })
     }
 
     /// What `frame` brings while the helper hears all of it.
@@ -2041,6 +2137,16 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&failed).unwrap(),
             fixture!("spotter_failed")
+        );
+        let quieted = Event::Quieted {
+            voiced: 610,
+            coupling: -15.0,
+            gate: -17.0,
+            level: -12.0,
+        };
+        assert_eq!(
+            serde_json::to_string(&quieted).unwrap(),
+            fixture!("quieted")
         );
     }
 
@@ -3126,13 +3232,18 @@ mod tests {
     async fn spotter_runs_only_while_asleep_in_keyword_mode() {
         let (mut player, _finished) = Player::new(Track::default());
         let mut open = ear(&std::env::temp_dir());
-        assert!(open.asleep(&tone(10, 8000), &player).is_none());
+        assert!(
+            open.asleep(&tone(10, 8000), &player, Instant::now())
+                .is_none()
+        );
         // Its keyword comes at 20 ms of what it hears, and only once
         let (mut ear, resets) = counted_ear(&std::env::temp_dir(), 20, 10);
         ear.follow(Instant::now(), &mut player);
         hear(&mut ear, &tone(100, 8000), &mut player);
         ear.sleep("bot", &mut player, Instant::now());
         assert_eq!(resets.get(), 1, "the sleep starts the spotter afresh");
+        // The follow-up note and the sleep are over
+        player.hush();
         let heard = hear(&mut ear, &tone(30, 8000), &mut player);
         assert!(matches!(heard[..], [Event::Woke { .. }, ..]), "{heard:?}");
     }
@@ -3158,19 +3269,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wake_plays_before_what_waits() {
-        let (mut player, _finished) = Player::new(Track {
-            endless: true,
-            ..Track::default()
-        });
-        player.add(Some("/d/say-1.wav".into()), clip(8000));
-        player.add(Some("/d/say-2.wav".into()), clip(8000));
-        let mut ear = keyword_ear(&std::env::temp_dir(), 300, 200);
-        let mut audio = vec![0; samples(100, HEAR_RATE)];
-        audio.extend(tone(200, 30_000));
-        let heard = hear(&mut ear, &audio, &mut player);
-        assert!(matches!(heard[..], [Event::Woke { .. }, ..]), "{heard:?}");
-        assert_eq!(player.queue.front(), Some(&(None, cue(Tone::Wake))));
+    async fn spotter_hears_nothing_while_the_call_plays_and_for_its_echo_after() {
+        for what in ["clip", "cue", "music"] {
+            let (mut player, _finished) = Player::new(Track {
+                endless: true,
+                ..Track::default()
+            });
+            // The keyword comes once the spotter heard 300 ms
+            let (mut ear, resets) = counted_ear(&std::env::temp_dir(), 300, 200);
+            let silent = vec![0; samples(3000, PLAY_RATE)];
+            match what {
+                "clip" => player.add(Some("/d/say-1.wav".into()), silent),
+                "cue" => player.add(None, silent),
+                _ => player.music(MUSIC.into(), silent),
+            }
+            let start = Instant::now();
+            let (heard, now) = hear_from(&mut ear, &tone(1000, 3000), &mut player, start);
+            assert_eq!(heard, [], "{what}");
+            player.pause_music();
+            player.hush();
+            let tail = tone(SPOT_TAIL_MS - STEP_MS, 3000);
+            let (heard, now) = hear_from(&mut ear, &tail, &mut player, now);
+            assert_eq!((heard, resets.get()), (vec![], 0), "{what}");
+            let (heard, _) = hear_from(&mut ear, &tone(400, 3000), &mut player, now);
+            assert!(
+                matches!(heard[..], [Event::Woke { .. }, ..]),
+                "{what}: {heard:?}"
+            );
+            assert_eq!(resets.get(), 1, "{what}: the spotter starts afresh");
+        }
     }
 
     #[tokio::test]
@@ -3320,7 +3447,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn keyword_in_the_echo_of_the_music_does_not_wake_and_his_voice_over_it_does() {
+    async fn keyword_in_the_echo_of_the_music_that_ended_does_not_wake_and_his_voice_does() {
         let dir = scratch("music-wake");
         let (mut player, _finished) = Player::new(Track {
             endless: true,
@@ -3328,6 +3455,7 @@ mod tests {
         });
         player.music(MUSIC.into(), clip(8000));
         tokio::task::yield_now().await;
+        assert!(!player.plays(), "the track took the music whole");
         // The spotter hears the keyword in the echo, 20 dB below the music
         let mut ear = keyword_ear(&dir, 500, 300);
         let mut heard = Vec::new();
@@ -3344,6 +3472,47 @@ mod tests {
             player.played.push(power(&[8000; 16]));
         }
         assert!(matches!(heard[0], Event::Woke { .. }), "{heard:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn speech_over_the_call_asleep_quiets_it_unheard_and_the_keyword_works_after() {
+        let dir = scratch("quiet");
+        let (mut player, _finished) = Player::new(Track {
+            endless: true,
+            ..Track::default()
+        });
+        let mut ear = keyword_ear(&dir, 300, 200);
+        let start = Instant::now();
+        let (_, now) = hear_from(
+            &mut ear,
+            &vec![0; samples(200, HEAR_RATE)],
+            &mut player,
+            start,
+        );
+        player.add(Some("/d/say-1.wav".into()), clip(8000));
+        player.music(MUSIC.into(), clip(8000));
+        tokio::task::yield_now().await;
+        // Its echo, 20 dB below, and speech too short
+        let mut audio = tone(2000, 800);
+        audio.extend(vec![0; samples(END_MS, HEAR_RATE)]);
+        audio.extend(tone(HUSH_MS - 50, 8000));
+        let (heard, now) = hear_from(&mut ear, &audio, &mut player, now);
+        assert_eq!(heard, []);
+        assert!(player.busy());
+        let (heard, now) = hear_from(&mut ear, &tone(100, 8000), &mut player, now);
+        assert!(
+            matches!(&heard[..], [Event::Quieted { voiced, .. }] if *voiced > HUSH_MS),
+            "{heard:?}"
+        );
+        assert!(!player.plays() && player.bed.loaded());
+        assert_eq!(files(&dir), 0);
+        // After the echo of the call, the keyword wakes it
+        let quiet = vec![0; samples(SPOT_TAIL_MS, HEAR_RATE)];
+        let (heard, now) = hear_from(&mut ear, &quiet, &mut player, now);
+        assert_eq!(heard, []);
+        let (heard, _) = hear_from(&mut ear, &tone(400, 8000), &mut player, now);
+        assert!(matches!(heard[..], [Event::Woke { .. }, ..]), "{heard:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

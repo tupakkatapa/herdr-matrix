@@ -26,8 +26,8 @@ use crate::state::{Chat, InCall, Origin, Pending, Speaking};
 use crate::voice::Audio;
 
 /// Polls and time a pane is missing before its own chat ends
-const GONE_POLLS: u32 = 3;
-const GONE_AFTER: std::time::Duration = std::time::Duration::from_mins(1);
+pub(super) const GONE_POLLS: u32 = 3;
+pub(super) const GONE_AFTER: std::time::Duration = std::time::Duration::from_mins(1);
 /// Characters of an answer that went out quietly that go out again, to
 /// notify; a longer one is pointed to
 const AGAIN_MAX: usize = 500;

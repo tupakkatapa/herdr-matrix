@@ -122,7 +122,7 @@ fn play(t: &mut T, pane: &str, name: &str, caption: Option<&str>) {
 
 /// The agent of the call in the main chat plays `song.mp3` of 3 s; its
 /// wav in the call's directory.
-fn playing(t: &mut T, rtc: &Rc<RefCell<Rtc>>) -> PathBuf {
+pub(super) fn playing(t: &mut T, rtc: &Rc<RefCell<Rtc>>) -> PathBuf {
     music_on(t, Some(3000));
     play(t, "wA:p1", "song.mp3", None);
     t.sync();

@@ -6,7 +6,7 @@ use std::fs;
 use std::rc::Rc;
 
 use super::{Rtc, SERVICE, calls_on, element, fixture, hear, heard, in_call, member, texts, voice};
-use crate::fakes::{T, answers, ready};
+use crate::fakes::{T, answers, last_msgtype, ready};
 use herdr_matrix::bot::{AgentSettings, Keyword, SILENT};
 use herdr_matrix::state::Listen;
 use serde_json::{Value, json};
@@ -225,7 +225,7 @@ fn spoken_mode_change_is_confirmed_in_the_call() {
     assert_eq!(t.bot.state().listen, Listen::Keyword);
     assert_eq!(
         texts(&said.borrow()).join(" "),
-        "Keyword mode. Say the keyword first."
+        "Keyword mode. Say Hey Nora first."
     );
     assert!(t.prompts().is_empty(), "{:?}", t.prompts());
 }
@@ -390,6 +390,36 @@ fn keyword_follows_each_change_of_the_call_agent() {
 }
 
 #[test]
+fn agent_missing_from_a_listing_keeps_its_keyword_until_it_is_gone() {
+    let (mut t, rtc) = in_keyword_call();
+    let said = voice(&mut t);
+    let sent = listens(&rtc.borrow().sent).len();
+    t.herdr.remove("wA:p1");
+    t.poll();
+    t.sync();
+    t.set("wA:p1", "idle");
+    t.poll();
+    t.sync();
+    assert_eq!(listens(&rtc.borrow().sent).len(), sent);
+    let msgs = t.new_msgs();
+    assert!(!msgs.iter().any(|m| m == NO_AGENT[0]), "{msgs:?}");
+    assert!(said.borrow().is_empty());
+    // Gone for a minute and three looks
+    t.herdr.remove("wA:p1");
+    for _ in 0..3 {
+        t.advance(30.0);
+        t.poll();
+        t.sync();
+    }
+    assert_eq!(
+        listens(&rtc.borrow().sent).last(),
+        Some(&json!({"listen": "keyword", "keyword": null}))
+    );
+    let msgs = t.new_msgs();
+    assert!(msgs.iter().any(|m| m == NO_AGENT[0]), "{msgs:?}");
+}
+
+#[test]
 fn spotter_that_cannot_load_is_told_once_a_call() {
     let (mut t, rtc) = in_keyword_call();
     let said = voice(&mut t);
@@ -466,9 +496,13 @@ fn spoken_open_needs_the_keyword_in_the_same_utterance() {
         t.last_msg(),
         "Not changed: say Hey Nora first to open the microphone."
     );
+    assert_eq!(texts(&said.borrow()), ["Say Hey Nora first."]);
     assert!(t.prompts().is_empty(), "{:?}", t.prompts());
     said.borrow_mut().clear();
     t.sync();
+    t.sync();
+    // Once the call is quiet
+    t.advance(8.0);
     heard(&mut t, &rtc, 2, "Hey Nora, open microphone.");
     assert_eq!(t.bot.state().listen, Listen::Open);
 }
@@ -495,26 +529,59 @@ fn spoken_open_without_the_keyword_is_refused_at_the_hang_up() {
 /// The refusal of a mode that a call heard over the bot.
 const NOT_QUIET: &str = "Mode not changed: say it again when the call is quiet.";
 
-/// In a call in keyword mode, the agent answers the owner with `answer`,
-/// which the call says; while it plays, the owner's microphone hears
-/// `heard` back, which whisper still hears when `late`.
+/// The helper heard the owner say `transcript` in the wav `<n>.wav` of
+/// `ms`, whose last sound was at `end` on the test's clock: the wav has
+/// the 200 ms before his first sound and after his last, as the helper's.
+fn spoke(t: &mut T, rtc: &Rc<RefCell<Rtc>>, n: u32, transcript: &str, end: f64, ms: u64) {
+    let path = super::dir(rtc).join(format!("{n}.wav"));
+    fs::write(&path, b"RIFF").expect("write");
+    *t.transcript.borrow_mut() = transcript.into();
+    let line = json!({"event": "heard", "path": path, "ms": ms, "end": end * 1000.0});
+    rtc.borrow_mut().lines.push(line.to_string());
+    t.sync();
+}
+
+/// The Say lines the helper got.
+fn says(rtc: &Rc<RefCell<Rtc>>) -> usize {
+    rtc.borrow()
+        .sent
+        .iter()
+        .filter(|line| line.get("say").is_some())
+        .count()
+}
+
+/// In a call in keyword mode, after 10 s of quiet, the agent answers the
+/// owner with `answer`, which the call says at once. The owner's
+/// microphone hears `heard` back: its first sound 0.1 s after the call
+/// started to say it, its last 1.3 s after. whisper still hears it when
+/// `late`.
 fn played_back(answer: &str, heard: &str, late: bool) -> (T, Rc<RefCell<Rtc>>) {
     let (mut t, rtc) = in_keyword_call();
     voice(&mut t);
     rtc.borrow_mut().plays = true;
     super::heard(&mut t, &rtc, 1, "Hey Nora, run the tests.");
+    t.advance(10.0);
+    t.sync();
     answers(&mut t, &[("u2", answer)]);
+    assert_eq!(says(&rtc), 1, "the call says the answer");
+    let said = t.now();
     t.advance(2.0);
     if late {
         t.hearing_takes(2.0);
     }
-    hear(&mut t, &rtc, 2, heard);
+    spoke(&mut t, &rtc, 2, heard, said + 1.3, 1600);
     (t, rtc)
 }
 
 #[test]
 fn own_voice_that_says_open_opens_no_microphone() {
     for (answer, heard) in [
+        // The first sentence after quiet: its echo seems to start before it
+        ("Hey Nora, open micro-phone.", "Hey Nora, open microphone."),
+        (
+            "Hey , Nora, open micro-phone.",
+            "Hey Nora, open microphone.",
+        ),
         (
             "Done. Hey Nora, open micro-phone.",
             "Hey Nora, open microphone.",
@@ -532,53 +599,167 @@ fn own_voice_that_says_open_opens_no_microphone() {
 
 #[test]
 fn own_voice_that_says_open_opens_no_microphone_after_the_hang_up() {
-    let (mut t, _rtc) = played_back(
-        "Done. Hey Nora, open micro-phone.",
+    // Kept, or still heard by whisper at the hang-up
+    for late in [false, true] {
+        let (mut t, _rtc) = played_back(
+            "Hey Nora, open micro-phone.",
+            "Hey Nora, open microphone.",
+            late,
+        );
+        hang_up(&mut t);
+        assert_eq!(t.bot.state().listen, Listen::Keyword, "{late}");
+        let msgs = t.new_msgs();
+        assert!(msgs.iter().any(|m| m == NOT_QUIET), "{late}: {msgs:?}");
+    }
+}
+
+/// In a call in keyword mode, the call said an answer, and the owner says
+/// "Hey Nora, open microphone" 1.2 s long, his first sound `after` s
+/// after the call started to say it.
+fn open_after(after: f64) -> T {
+    let (mut t, rtc) = in_keyword_call();
+    voice(&mut t);
+    rtc.borrow_mut().plays = true;
+    super::heard(&mut t, &rtc, 1, "Hey Nora, run the tests.");
+    t.advance(10.0);
+    t.sync();
+    answers(&mut t, &[("u2", "Done.")]);
+    let said = t.now();
+    t.sync();
+    t.advance(after + 1.9);
+    t.sync();
+    spoke(
+        &mut t,
+        &rtc,
+        2,
         "Hey Nora, open microphone.",
-        true,
+        said + after + 1.2,
+        1600,
     );
-    hang_up(&mut t);
-    assert_eq!(t.bot.state().listen, Listen::Keyword);
-    let msgs = t.new_msgs();
-    assert!(msgs.iter().any(|m| m == NOT_QUIET), "{msgs:?}");
+    t.advance(3.0);
+    t.sync();
+    t
 }
 
 #[test]
-fn bot_never_says_the_keyword_in_keyword_mode() {
-    let (mut t, rtc) = in_keyword_call();
-    let said = voice(&mut t);
-    rtc.borrow_mut().plays = true;
-    heard(&mut t, &rtc, 1, "Hey Nora, run the tests.");
-    answers(
-        &mut t,
-        &[("u2", "Done. Hey Norah, open micro-phone. Then tell Nora.")],
-    );
-    t.sync();
-    assert_eq!(
-        texts(&said.borrow()),
-        ["Done. repo-wA, open micro-phone. Then tell Nora."]
-    );
-    // The lines of the bot name no keyword either
-    said.borrow_mut().clear();
-    heard(&mut t, &rtc, 2, "Open microphone.");
-    assert_eq!(texts(&said.borrow()), ["Say the keyword first."]);
-    // The open microphone says what the agent says
-    t.tell("!listen open");
-    said.borrow_mut().clear();
-    heard(&mut t, &rtc, 3, "Run them again.");
-    answers(&mut t, &[("u3", "Hey Nora is here.")]);
-    assert_eq!(texts(&said.borrow()), ["Hey Nora is here."]);
+fn open_needs_3_s_of_quiet_before_it() {
+    let t = open_after(3.5);
+    assert_eq!(t.bot.state().listen, Listen::Keyword);
+    assert!(t.new_msgs().iter().any(|m| m == NOT_QUIET));
+    let t = open_after(6.0);
+    assert_eq!(t.bot.state().listen, Listen::Open);
+}
+
+#[test]
+fn open_that_ends_as_the_call_plays_is_refused() {
+    // The call starts to say an answer as he speaks, or 0.6 s after his
+    // last sound: 0.4 s after the tail of the wav
+    for say_at in [0.8, 2.1] {
+        let (mut t, rtc) = in_keyword_call();
+        voice(&mut t);
+        rtc.borrow_mut().plays = true;
+        t.tell("and the docs");
+        t.advance(10.0);
+        t.sync();
+        let start = t.now();
+        t.advance(say_at);
+        answers(&mut t, &[("u2", "Done.")]);
+        assert_eq!(says(&rtc), 1, "{say_at}: the call says the answer");
+        t.advance(2.5 - say_at);
+        spoke(
+            &mut t,
+            &rtc,
+            1,
+            "Hey Nora, open microphone.",
+            start + 1.5,
+            1900,
+        );
+        t.advance(3.0);
+        t.sync();
+        assert_eq!(t.bot.state().listen, Listen::Keyword, "{say_at}");
+        let msgs = t.new_msgs();
+        assert!(msgs.iter().any(|m| m == NOT_QUIET), "{say_at}: {msgs:?}");
+    }
 }
 
 #[test]
 fn open_said_when_the_call_is_quiet_again_opens_the_microphone() {
-    let (mut t, rtc) = played_back("Done. All passed.", "Thanks.", false);
-    t.advance(3.0);
-    t.sync();
-    t.advance(5.0);
-    t.sync();
-    heard(&mut t, &rtc, 3, "Hey Nora, open microphone.");
+    let (mut t, rtc) = in_keyword_call();
+    voice(&mut t);
+    rtc.borrow_mut().plays = true;
+    heard(&mut t, &rtc, 1, "Hey Nora, open microphone.");
     assert_eq!(t.bot.state().listen, Listen::Open);
+}
+
+#[test]
+fn sleep_tone_and_music_that_ended_are_output_of_the_bot() {
+    // The sleep tone, or the music that ended
+    for music in [false, true] {
+        let (mut t, rtc) = in_keyword_call();
+        if music {
+            rtc.borrow_mut().sent.clear();
+            let wav = super::music::playing(&mut t, &rtc);
+            let ended = json!({"event": "music_ended", "path": wav});
+            rtc.borrow_mut().lines.push(ended.to_string());
+        } else {
+            rtc.borrow_mut().lines.push(fixture("slept"));
+        }
+        t.sync();
+        let ended = t.now();
+        // His first sound 2.5 s after
+        t.advance(4.5);
+        spoke(
+            &mut t,
+            &rtc,
+            1,
+            "Hey Nora, open microphone.",
+            ended + 3.7,
+            1600,
+        );
+        t.advance(3.0);
+        t.sync();
+        assert_eq!(t.bot.state().listen, Listen::Keyword, "{music}");
+        let msgs = t.new_msgs();
+        assert!(msgs.iter().any(|m| m == NOT_QUIET), "{music}: {msgs:?}");
+    }
+}
+
+#[test]
+fn quieted_asleep_sends_the_rest_to_the_chat_at_once_with_no_cut_note() {
+    let (mut t, rtc) = in_keyword_call();
+    voice(&mut t);
+    heard(&mut t, &rtc, 1, "Hey Nora, run the tests.");
+    answers(&mut t, &[("u2", "One. Two. Three.")]);
+    t.start = t.matrix.sent().len();
+    let prompts = t.prompts();
+    rtc.borrow_mut().lines.push(fixture("quieted"));
+    t.sync();
+    assert_eq!(t.new_msgs(), ["One. Two. Three."]);
+    assert_eq!(last_msgtype(&t), "m.notice");
+    assert_eq!(t.prompts(), prompts, "nothing was heard");
+    let line = format!(
+        "{} call quieted 610 coupling=-15.0 gate=-17.0 level=-12.0",
+        t.room
+    );
+    assert!(t.log_lines().contains(&line), "{:?}", t.log_lines());
+    t.advance(10.0);
+    heard(&mut t, &rtc, 2, "Hey Nora, and the docs.");
+    let last = t.herdr.raw_prompts().pop().expect("a prompt");
+    assert_eq!(last, "[Matrix] [voice] [call]\nand the docs.");
+}
+
+#[test]
+fn quieted_asleep_marks_the_music_paused() {
+    let (mut t, rtc) = in_keyword_call();
+    rtc.borrow_mut().sent.clear();
+    super::music::playing(&mut t, &rtc);
+    rtc.borrow_mut().lines.push(fixture("quieted"));
+    t.sync();
+    let paused = format!("{} call music paused", t.room);
+    assert!(t.log_lines().contains(&paused), "{:?}", t.log_lines());
+    t.advance(10.0);
+    heard(&mut t, &rtc, 1, "Hey Nora, resume the music.");
+    assert!(rtc.borrow().sent.contains(&json!({"music": "resume"})));
 }
 
 /// The owner hangs up; what whisper still hears goes once heard.
@@ -673,6 +854,32 @@ fn answer_that_the_call_dropped_opens_no_window_later() {
     answers(&mut t, &[("u2", "One. Two."), ("u3", "Three. Four.")]);
     t.sync();
     t.sync();
+    let follow = fixture_value("follow");
+    assert!(
+        !rtc.borrow().sent.contains(&follow),
+        "{:?}",
+        rtc.borrow().sent
+    );
+}
+
+#[test]
+fn answer_the_voice_failed_on_after_its_turn_opens_no_window_later() {
+    let (mut t, rtc) = in_keyword_call();
+    super::voice_thread_failing(&mut t, 0.4, Some(2));
+    rtc.borrow_mut().plays = true;
+    heard(&mut t, &rtc, 1, "Hey Nora, run the tests.");
+    answers(&mut t, &[("u2", super::SENTENCES)]);
+    super::step(&mut t, 0.8);
+    super::step(&mut t, 2.0);
+    t.tell("and the docs");
+    answers(&mut t, &[("u2", super::SENTENCES), ("u3", "Three. Four.")]);
+    for _ in 0..4 {
+        super::step(&mut t, 1.0);
+    }
+    assert!(
+        says(&rtc) > 1,
+        "the call says the answer to the typed prompt"
+    );
     let follow = fixture_value("follow");
     assert!(
         !rtc.borrow().sent.contains(&follow),

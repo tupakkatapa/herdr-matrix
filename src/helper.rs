@@ -172,6 +172,19 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         level: Option<f64>,
     },
+    /// In keyword mode, asleep, he spoke over it long enough that it
+    /// stopped what it played, dropped what waited and paused the music, as
+    /// for `Hushed`: it kept nothing of what he said
+    Quieted {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        voiced: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        coupling: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gate: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        level: Option<f64>,
+    },
     /// It played this wav of a Say line to its end
     Said {
         path: PathBuf,
@@ -631,7 +644,18 @@ mod tests {
                       not know"
                 .into(),
         };
-        for (name, event) in [("woke", woke), ("slept", slept), ("spotter_failed", failed)] {
+        let quieted = Event::Quieted {
+            voiced: Some(610),
+            coupling: Some(-15.0),
+            gate: Some(-17.0),
+            level: Some(-12.0),
+        };
+        for (name, event) in [
+            ("woke", woke),
+            ("slept", slept),
+            ("spotter_failed", failed),
+            ("quieted", quieted),
+        ] {
             let read: Event = serde_json::from_str(&fixture(name)).expect(name);
             assert_eq!(read, event, "{name}");
         }

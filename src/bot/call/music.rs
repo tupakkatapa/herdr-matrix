@@ -14,19 +14,26 @@ use crate::voice::{self, MUSIC_MAX};
 
 /// The music of a call: its wav in the call's directory, the name of the
 /// file it is of, the pane of the agent that plays it, whether it is
-/// paused, and whether it is paused because that agent waits on a choice.
+/// paused, whether it is paused because that agent waits on a choice, and
+/// since when it plays.
 pub(super) struct Song {
     file: PathBuf,
     name: String,
     pane: String,
     paused: bool,
     held: bool,
+    since: f64,
 }
 
 /// True when the owner's microphone in the call `joined` may hear its
 /// music at `at`: it plays, or went quiet up to `ECHO_AFTER` before.
 pub(super) fn music_heard(joined: &Joined, at: f64) -> bool {
     joined.music.as_ref().is_some_and(|song| !song.paused) || at <= joined.music_until
+}
+
+/// Since when `song` plays; none while it is paused.
+pub(super) fn playing_since(song: &Song) -> Option<f64> {
+    (!song.paused).then_some(song.since)
 }
 
 /// A file that ffmpeg makes music of: its job, the call it is for, by
@@ -204,6 +211,7 @@ impl Bot {
             self.music_notice(&said, chat.as_ref());
             return;
         }
+        let now = self.now();
         let Some(joined) = self.rtc.joined.get_mut(&room) else {
             return;
         };
@@ -214,7 +222,11 @@ impl Bot {
             pane: player,
             paused: false,
             held: false,
+            since: now,
         };
+        if let Some(since) = joined.music.as_ref().and_then(playing_since) {
+            joined.played.push((since, now + ECHO_AFTER.as_secs_f64()));
+        }
         if let Some(old) = joined.music.replace(song) {
             self.remove_music(&old.file);
         }
@@ -287,6 +299,7 @@ impl Bot {
         };
         if !song.paused {
             joined.music_until = now + ECHO_AFTER.as_secs_f64();
+            joined.played.push((song.since, joined.music_until));
         }
         self.remove_music(&song.file);
     }
@@ -303,10 +316,26 @@ impl Bot {
         };
         if paused && !song.paused {
             joined.music_until = now + ECHO_AFTER.as_secs_f64();
+            joined.played.push((song.since, joined.music_until));
+        } else if !paused && song.paused {
+            song.since = now;
         }
         (song.paused, song.held) = (paused, held);
         let music = if paused { Music::Pause } else { Music::Resume };
         self.tell_helper(room, &Command::Music(music));
+    }
+
+    /// The helper of the call in `room` paused the music that played.
+    pub(super) fn music_quieted(&mut self, room: &str) {
+        let Some(joined) = self.rtc.joined.get(room) else {
+            return;
+        };
+        if joined.music.as_ref().is_none_or(|song| song.paused) {
+            return;
+        }
+        let at = place(joined.pane.as_deref(), room);
+        self.pause_music(room, true, false);
+        self.log(&format!("{at} call music paused"));
     }
 
     /// Stops the music of each call that talks to another agent than the

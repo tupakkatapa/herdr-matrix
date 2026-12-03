@@ -53,6 +53,14 @@ const ECHO_AFTER: Duration = Duration::from_secs(1);
 pub(super) const NOT_QUIET: &str = "Mode not changed: say it again when the call is quiet.";
 /// The longest cue tone of the helper
 const CUE_LONGEST: Duration = Duration::from_millis(400);
+/// What the helper's wav of an utterance keeps after its last sound, its
+/// `TAIL_MS`; the length of the wav holds that and its `PRE_MS` before the
+/// first sound
+const HEARD_TAIL: Duration = Duration::from_millis(200);
+/// How long before an utterance, and after it, any output of the bot
+/// refuses a spoken open microphone in it: its echo may be in it
+const QUIET_BEFORE: Duration = Duration::from_secs(3);
+const QUIET_AFTER: Duration = Duration::from_millis(500);
 /// How long the bot keeps what it played in a call: longer than an
 /// utterance takes to reach it
 const PLAYED_KEPT: Duration = Duration::from_mins(2);
@@ -219,17 +227,16 @@ struct Joined {
     music_of: Option<String>,
     /// What keyword mode keeps of the window
     window: listen::Window,
-    /// Since when the helper plays a sentence or a cue of the bot, and
-    /// until when it did last, none while it does not; and when it played
-    /// before, each span to the end of its echo
+    /// Since when the helper plays a sentence, a cue or a tone of the bot,
+    /// and until when it did last, none while it does not; and when it and
+    /// the music played before, each span to the end of its echo
     playing: Option<(f64, f64)>,
     played: Vec<(f64, f64)>,
 }
 
 /// An utterance of the owner that whisper hears: its job, its wav, its
 /// length in ms, the end of its last sound, when the helper wrote its
-/// line, and when the bot read that, in seconds since 1970; and true when
-/// it started while the bot played.
+/// line, and when the bot read that, in seconds since 1970.
 struct Utterance {
     job: u64,
     path: PathBuf,
@@ -237,7 +244,16 @@ struct Utterance {
     end: f64,
     wrote: Option<f64>,
     read: f64,
-    over_bot: bool,
+}
+
+/// True when a span of `outputs`, in seconds since 1970, is near
+/// `spoke`, the span of what the owner said: from `QUIET_BEFORE` before it
+/// to `QUIET_AFTER` after it.
+fn output_near(outputs: &[(f64, f64)], (from, to): (f64, f64)) -> bool {
+    let (before, after) = (QUIET_BEFORE.as_secs_f64(), QUIET_AFTER.as_secs_f64());
+    outputs
+        .iter()
+        .any(|&(start, end)| start <= to + after && end >= from - before)
 }
 
 /// The start of a wav of `ms` that ended at `end`; `end` without its
@@ -257,9 +273,9 @@ struct Kept {
     last: f64,
     /// True when the owner's microphone may have heard the music in it
     over_music: bool,
-    /// True when an utterance of it started while the bot played, or its
-    /// echo could come back
-    over_bot: bool,
+    /// From the start of the wav of its first utterance to the end of the
+    /// wav of its last
+    spoke: (f64, f64),
     /// In keyword mode, true when its first utterance started with the
     /// keyword
     keyed: bool,
@@ -279,7 +295,11 @@ impl Kept {
         let first = start.map(|start| start + secs(from));
         let last = start.map_or(end, |start| start + secs(to));
         let kept_over_music = kept.as_ref().is_some_and(|kept| kept.over_music);
-        let over_bot = kept.as_ref().is_some_and(|kept| kept.over_bot);
+        let tail = HEARD_TAIL.as_secs_f64();
+        let wav = (start.unwrap_or(end) + tail, end + tail);
+        let spoke = kept.as_ref().map_or(wav, |kept| {
+            (kept.spoke.0.min(wav.0), kept.spoke.1.max(wav.1))
+        });
         let keyed = kept.as_ref().is_some_and(|kept| kept.keyed);
         let (heard, start) = match kept {
             None => (heard.clone(), start),
@@ -300,7 +320,7 @@ impl Kept {
             start,
             last,
             over_music: kept_over_music,
-            over_bot,
+            spoke,
             keyed,
         }
     }
@@ -311,8 +331,8 @@ impl Kept {
 /// that whisper hears and the jobs of those that started over the music,
 /// the pane of the agent that played the music, in keyword mode the
 /// keyword and the job of the utterance that the wake started, the
-/// directory of their wavs, and whether it goes to the agent, or to the
-/// chat as not sent.
+/// directory of their wavs, whether it goes to the agent, or to the chat
+/// as not sent, and what the bot played in the call.
 struct Orphan {
     room: String,
     pane: Option<String>,
@@ -324,6 +344,7 @@ struct Orphan {
     wake: Option<u64>,
     dir: PathBuf,
     deliver: bool,
+    outputs: Vec<(f64, f64)>,
 }
 
 /// How long the bot waits as it stops for whisper to hear the last words
@@ -555,15 +576,22 @@ impl Joined {
         self.played.retain(|(_, until)| now - until < kept);
     }
 
-    /// True when the owner's microphone may have heard the bot at `at`:
-    /// a sentence, a cue or the music played, or its echo could come back.
-    fn bot_heard(&self, at: f64) -> bool {
-        self.playing.is_some_and(|(from, _)| from <= at)
-            || self
-                .played
-                .iter()
-                .any(|&(from, until)| from <= at && at <= until)
-            || music::music_heard(self, at)
+    /// Each span in which the bot played in the call: a sentence, a cue, a
+    /// tone or the music, to the end of its echo; one that goes on ends
+    /// never.
+    fn outputs(&self) -> Vec<(f64, f64)> {
+        let playing = self.playing.map(|(from, _)| (from, f64::INFINITY));
+        let music = self
+            .music
+            .as_ref()
+            .and_then(music::playing_since)
+            .map(|since| (since, f64::INFINITY));
+        self.played
+            .iter()
+            .copied()
+            .chain(playing)
+            .chain(music)
+            .collect()
     }
 
     /// Reads what the helper wrote since the last look into `unread`.
@@ -693,11 +721,16 @@ fn echoes(heard: &str, said: &[String]) -> bool {
 
 /// The journal line of a `hushed` line of the helper of the call at `at`:
 /// its voiced ms, and its coupling, gate and level in dB.
-fn hushed_line(at: &str, voiced: Option<u64>, [coupling, gate, level]: [Option<f64>; 3]) -> String {
+fn hushed_line(
+    at: &str,
+    did: &str,
+    voiced: Option<u64>,
+    [coupling, gate, level]: [Option<f64>; 3],
+) -> String {
     let voiced = voiced.map_or_else(|| "-".into(), |ms| ms.to_string());
     let db = |db: Option<f64>| db.map_or_else(|| "-".into(), |db| format!("{db:.1}"));
     let (coupling, gate, level) = (db(coupling), db(gate), db(level));
-    format!("{at} call hushed {voiced} coupling={coupling} gate={gate} level={level}")
+    format!("{at} call {did} {voiced} coupling={coupling} gate={gate} level={level}")
 }
 
 /// Writes `wav` to `file`, a new file: the helper can write in the
@@ -1632,6 +1665,7 @@ impl Bot {
             wake: joined.window.wake,
             dir: joined.dir.clone(),
             deliver,
+            outputs: joined.outputs(),
         };
         if orphan.hearing.is_empty() {
             self.last_words(orphan);
@@ -1674,7 +1708,7 @@ impl Bot {
         if self.music_refuses(&kept, orphan.music_of.as_deref(), agent.as_deref()) {
             self.log(&format!("{} call heard over the music", place(pane, room)));
             self.post_unheard(room, pane, text, music::OVER_MUSIC);
-        } else if !self.open_refused(pane, &kept) {
+        } else if !self.open_refused(pane, &kept, &orphan.outputs) {
             self.deliver_heard(&kept.heard, pane);
         }
     }
@@ -1704,7 +1738,6 @@ impl Bot {
                 let first = orphan.kept.is_none();
                 let mut kept = Kept::add(orphan.kept.take(), &heard, utterance.ms, utterance.end);
                 kept.over_music |= over_music;
-                kept.over_bot |= utterance.over_bot;
                 kept.keyed |= first && keyed;
                 orphan.kept = Some(kept);
             }
@@ -1828,7 +1861,7 @@ impl Bot {
         let Some(speak) = self.deps.speak.as_ref().filter(|_| running) else {
             return;
         };
-        let spoken = speak(&self.unkeyed(&speech(text).said), Audio::Wav);
+        let spoken = speak(&speech(text).said, Audio::Wav);
         let (file, ms) = match spoken.and_then(|(wav, ms)| Ok((self.write_say(room, &wav)?, ms))) {
             Ok(written) => written,
             Err(err) => {
@@ -2060,14 +2093,8 @@ impl Bot {
                     }
                     self.log(&format!("{at} call barge-in"));
                 }
-                Some(Event::Hushed {
-                    voiced,
-                    coupling,
-                    gate,
-                    level,
-                }) => {
-                    self.log(&hushed_line(&at, voiced, [coupling, gate, level]));
-                    self.hushed(room);
+                Some(event @ (Event::Hushed { .. } | Event::Quieted { .. })) => {
+                    self.spoken_over(room, &at, &event);
                 }
                 Some(event) if is_crowded(&event) => {}
                 Some(event) if listen::of_window(&event) => self.window_line(room, &at, &event),
@@ -2154,7 +2181,6 @@ impl Bot {
         if woke {
             joined.window.wake = Some(job);
         }
-        let over_bot = joined.bot_heard(started(ms, end));
         joined.hearing_now.push_back(Utterance {
             job,
             path: path.clone(),
@@ -2162,7 +2188,6 @@ impl Bot {
             end,
             wrote: at,
             read,
-            over_bot,
         });
         hear.start(job, path);
         self.take_heard();
@@ -2201,7 +2226,6 @@ impl Bot {
             end,
             wrote,
             read,
-            over_bot,
         } = utterance;
         if let Err(err) = files::remove(&path) {
             self.log(&format!("error: {}: {err}", path.display()));
@@ -2293,7 +2317,7 @@ impl Bot {
                     times.runs.add(&runs);
                     times.hear += took;
                 }
-                self.keep_heard(room, (&heard, keyed, over_bot), ms, end);
+                self.keep_heard(room, (&heard, keyed), ms, end);
             }
         }
     }
@@ -2309,7 +2333,7 @@ impl Bot {
     fn keep_heard(
         &mut self,
         room: &str,
-        (heard, keyed, over_bot): (&Heard, bool, bool),
+        (heard, keyed): (&Heard, bool),
         ms: Option<u64>,
         end: f64,
     ) {
@@ -2336,7 +2360,6 @@ impl Bot {
         let first = joined.kept.is_none();
         let mut kept = Kept::add(joined.kept.take(), heard, ms, end);
         kept.over_music |= over_music;
-        kept.over_bot |= over_bot;
         kept.keyed |= first && keyed;
         let silence = if unfinished(&kept.heard.text) {
             calls.unfinished_silence
@@ -2497,6 +2520,46 @@ impl Bot {
             };
             joined.held = joined.saying.iter().map(|s| s.file.clone()).collect();
         }
+    }
+
+    /// The helper of the call in `room`, `at`, stopped what it played as
+    /// the owner spoke over it, as `event`, a `hushed` or `quieted` line,
+    /// says: the journal says so, with the levels.
+    fn spoken_over(&mut self, room: &str, at: &str, event: &Event) {
+        match *event {
+            Event::Hushed {
+                voiced,
+                coupling,
+                gate,
+                level,
+            } => {
+                self.log(&hushed_line(at, "hushed", voiced, [coupling, gate, level]));
+                self.hushed(room);
+            }
+            Event::Quieted {
+                voiced,
+                coupling,
+                gate,
+                level,
+            } => {
+                self.log(&hushed_line(at, "quieted", voiced, [coupling, gate, level]));
+                self.quieted(room);
+            }
+            _ => {}
+        }
+    }
+
+    /// The helper of the call in `room`, asleep in keyword mode, stopped
+    /// what it played and paused the music as the owner spoke over it, and
+    /// kept nothing of what he said: no transcript comes. The rest of the
+    /// answers goes to the chat quietly at once, the next prompt has no cut
+    /// note, and the music is paused.
+    fn quieted(&mut self, room: &str) {
+        self.barged_in(room, None, true);
+        if let Some(joined) = self.rtc.joined.get_mut(room) {
+            joined.cut = None;
+        }
+        self.music_quieted(room);
     }
 
     /// Stops waiting for the utterance of the owner in the call in `room`
@@ -2728,6 +2791,7 @@ impl Bot {
             .into_iter()
             .partition(|s| s.file == file || s.text == text && !s.made);
         joined.saying = kept;
+        joined.window.unsaid(&dropped);
         joined
             .held
             .retain(|held| !dropped.iter().any(|s| s.file == *held));
@@ -2763,7 +2827,13 @@ impl Bot {
             ));
             return;
         }
-        if self.open_refused(pane.as_deref(), &kept) || self.music_word(room, text) {
+        let outputs = self
+            .rtc
+            .joined
+            .get(room)
+            .map(Joined::outputs)
+            .unwrap_or_default();
+        if self.open_refused(pane.as_deref(), &kept, &outputs) || self.music_word(room, text) {
             return;
         }
         let music_of = self.rtc.joined.get(room).and_then(|j| j.music_of.clone());
@@ -2959,11 +3029,7 @@ impl Bot {
             let note = cut_note(heard.as_ref().map(|(_, s)| s.as_str()), unheard);
             joined.cut = Some((pane.clone(), note));
         }
-        for s in &dropped {
-            if let Of::Answer(pane) = &s.of {
-                joined.window.asked.remove(pane);
-            }
-        }
+        joined.window.unsaid(&dropped);
         joined.held = kept.iter().map(|s| s.file.clone()).collect();
         joined.saying = kept;
         let (mut unsaid, still): (Vec<Unsaid>, Vec<Unsaid>) = std::mem::take(&mut joined.unsaid)
@@ -3340,10 +3406,6 @@ impl Bot {
             (joined.heard_to, joined.cut) = (None, None);
         }
         for sentence in sentences(&said) {
-            let sentence = self.unkeyed(&sentence);
-            if sentence.is_empty() {
-                continue;
-            }
             told.whole = false;
             let goes = (!self.hush_waits(&room)).then_some(ends);
             let Some(file) = self.keep_saying(&room, sentence, of, number, goes) else {

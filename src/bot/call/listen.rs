@@ -5,9 +5,10 @@
 use std::collections::BTreeSet;
 use std::fs;
 
-use super::{Kept, NOT_QUIET, Of};
+use super::{CUE_LONGEST, Kept, NOT_QUIET, Of, Saying, output_near};
 use crate::Result;
-use crate::bot::{Bot, Keyword, To};
+use crate::bot::poll::{GONE_AFTER, GONE_POLLS};
+use crate::bot::{Bot, Keyword, To, due};
 use crate::commands::edits;
 use crate::helper::{Command, Event};
 use crate::state::{Chat, Listen};
@@ -16,14 +17,28 @@ use crate::voice::{Heard, Pause, Runs};
 /// What keyword mode keeps of the window of a call: the agents that got a
 /// prompt of the window, whose answer the call did not say whole yet; true
 /// from the wake until the helper wrote the utterance it started; the job
-/// of that utterance, until whisper heard it; and the pane of the agent
-/// whose keyword the helper has, none for no agent.
+/// of that utterance, until whisper heard it; the pane of the agent whose
+/// keyword the helper has, none for no agent; and while that agent is
+/// missing from the listing, how many looks and since when.
 #[derive(Default)]
 pub(super) struct Window {
     pub(super) asked: BTreeSet<String>,
     pub(super) woke: bool,
     pub(super) wake: Option<u64>,
     pub(super) agent: Option<String>,
+    pub(super) missing: Option<(u32, f64)>,
+}
+
+impl Window {
+    /// The answers of `dropped` will not be said whole: they open no
+    /// window.
+    pub(super) fn unsaid(&mut self, dropped: &[Saying]) {
+        for saying in dropped {
+            if let Of::Answer(pane) = &saying.of {
+                self.asked.remove(pane);
+            }
+        }
+    }
 }
 
 /// The agent of a call, by name, and its keyword.
@@ -108,54 +123,6 @@ fn strip(heard: &mut Heard, keyword: &str, loose: bool) -> bool {
     true
 }
 
-/// `sentence` without the keywords of `named`, each with the display name
-/// of its agent: each word of a keyword near the word of `sentence` in its
-/// place, as [`strip`] takes the keyword off, with punctuation between
-/// them. The display name, without the words of the greeting, takes the
-/// place of the keyword, or nothing when it has no other words. A name
-/// alone stays.
-fn unkeyed(sentence: &str, named: &[(String, String)]) -> String {
-    let mut tokens: Vec<String> = sentence.split_whitespace().map(str::to_owned).collect();
-    for (keyword, display) in named {
-        let said: Vec<String> = keyword.split_whitespace().map(bare).collect();
-        let Some((_, greeting)) = said.split_last() else {
-            continue;
-        };
-        let instead: Vec<&str> = display
-            .split_whitespace()
-            .filter(|w| !greeting.iter().any(|g| near(&bare(w), g)))
-            .collect();
-        let mut kept: Vec<String> = Vec::new();
-        let mut i = 0;
-        while i < tokens.len() {
-            let phrase = tokens.get(i..i + said.len()).filter(|phrase| {
-                phrase
-                    .iter()
-                    .zip(&said)
-                    .all(|(token, word)| near(&bare(token), word))
-            });
-            let Some(phrase) = phrase else {
-                kept.push(tokens[i].clone());
-                i += 1;
-                continue;
-            };
-            let lead: String = phrase[0]
-                .chars()
-                .take_while(|c| !c.is_alphanumeric())
-                .collect();
-            let trail = phrase[phrase.len() - 1]
-                .trim_start_matches(|c: char| !c.is_alphanumeric())
-                .trim_start_matches(char::is_alphanumeric);
-            if !instead.is_empty() {
-                kept.push(format!("{lead}{}{trail}", instead.join(" ")));
-            }
-            i += said.len();
-        }
-        tokens = kept;
-    }
-    tokens.join(" ")
-}
-
 /// Takes `keyword` off the start of what whisper `heard`, as [`strip`]
 /// does, `woke` right after the wake; true when it did.
 pub(super) fn strip_heard(
@@ -231,7 +198,7 @@ impl Bot {
         Some(match agent.as_ref().map(|a| &a.keyword) {
             Some(Some(keyword)) => (
                 format!("Keyword mode: I hear you only after \"{}\".", keyword.text),
-                "Say the keyword first.".to_owned(),
+                format!("Say {} first.", keyword.text),
             ),
             Some(None) => (
                 deaf(agent.as_ref()),
@@ -264,24 +231,6 @@ impl Bot {
         strip_heard(heard, keyword.as_deref(), woke)
     }
 
-    /// `sentence`, which a call is to say, without a keyword in keyword
-    /// mode, as [`unkeyed`] takes it off: the bot's own voice can neither
-    /// wake the spotter nor be heard with the keyword.
-    pub(super) fn unkeyed(&self, sentence: &str) -> String {
-        if self.call_mode() == Listen::Open {
-            return sentence.to_owned();
-        }
-        let named: Vec<(String, String)> = self
-            .listed
-            .iter()
-            .filter_map(|a| {
-                let keyword = self.agent_settings(a)?.keyword.as_ref()?;
-                Some((keyword.text.clone(), a.name.clone()))
-            })
-            .collect();
-        unkeyed(sentence, &named)
-    }
-
     /// In keyword mode, the keyword of the agent of a call in the own chat
     /// of the agent in `pane`, or in the main chat; none without one.
     pub(super) fn call_keyword(&self, pane: Option<&str>) -> Option<String> {
@@ -293,15 +242,22 @@ impl Bot {
 
     /// Acts on `event`, a line of the helper of the call in `room`, `at`,
     /// on its window: the journal says `call woke`, `call slept` and why,
-    /// or `call spotter failed` and the error.
+    /// or `call spotter failed` and the error. The sleep plays its tone
+    /// from now. The wake plays its tone too, but in the utterance that
+    /// the owner's keyword starts: it opens no span, as the spotter does
+    /// not hear while the call plays.
     pub(super) fn window_line(&mut self, room: &str, at: &str, event: &Event) {
         if let Event::SpotterFailed { message } = event {
             self.log(&format!("{at} call spotter failed: {message}"));
             self.spotter_failed(room);
             return;
         }
+        let now = self.now();
         if let Some(joined) = self.rtc.joined.get_mut(room) {
             joined.window.woke = matches!(event, Event::Woke { .. });
+            if !joined.window.woke {
+                joined.plays(now, now + CUE_LONGEST.as_secs_f64());
+            }
         }
         let line = match event {
             Event::Slept { why } => {
@@ -318,15 +274,20 @@ impl Bot {
 
     /// In keyword mode, `kept`, what a call in the own chat of the agent in
     /// `pane`, or in the main chat, kept, asks to open the microphone, and
-    /// started while the bot played, or without the keyword: the bot
-    /// refuses, as the bot's own voice, or a voice that did not say the
-    /// keyword, may not open it. True then.
-    pub(super) fn open_refused(&mut self, pane: Option<&str>, kept: &Kept) -> bool {
+    /// a span of `outputs`, what the bot played in the call, is near it, or
+    /// it has no keyword: the bot refuses, as the bot's own voice, or a
+    /// voice that did not say the keyword, may not open it. True then.
+    pub(super) fn open_refused(
+        &mut self,
+        pane: Option<&str>,
+        kept: &Kept,
+        outputs: &[(f64, f64)],
+    ) -> bool {
         if self.call_mode() == Listen::Open || self.typed(&kept.heard.text).0 != "!listen open" {
             return false;
         }
         let chat = self.call_chat(pane);
-        if kept.over_bot {
+        if output_near(outputs, kept.spoke) {
             if let Err(err) = self.say(NOT_QUIET, To::chat(chat.as_ref()).quiet()) {
                 self.log(&format!("error: notice: {err}"));
             }
@@ -343,7 +304,7 @@ impl Bot {
         if let Err(err) = self.say(&said, To::chat(chat.as_ref()).quiet()) {
             self.log(&format!("error: notice: {err}"));
         }
-        self.call_line(chat.as_ref(), "Say the keyword first.");
+        self.call_line(chat.as_ref(), &format!("Say {keyword} first."));
         true
     }
 
@@ -388,22 +349,35 @@ impl Bot {
     }
 
     /// In keyword mode, a call whose agent changed hears the keyword of
-    /// the new one: after an attach, a new agent, or one that ended.
+    /// the new one: after an attach, a new agent, or one that ended. An
+    /// agent missing from the listing ended once it is missing for a
+    /// while, as an own chat ends: it is missing for a moment while it
+    /// restarts or herdr restores its session.
     pub(in crate::bot) fn keyword_follows_the_agent(&mut self) {
         if self.call_mode() == Listen::Open {
             return;
         }
+        let now = self.now();
         let rooms: Vec<String> = self.rtc.joined.keys().cloned().collect();
         for room in rooms {
             let agent = self.call_agent(&room);
-            if self
-                .rtc
-                .joined
-                .get(&room)
-                .is_some_and(|j| j.window.agent != agent)
-            {
-                self.listen_call(&room);
+            let listed = |pane: &String| self.listed.iter().any(|a| &a.pane_id == pane);
+            let Some(window) = self.rtc.joined.get_mut(&room).map(|j| &mut j.window) else {
+                continue;
+            };
+            if window.agent == agent {
+                window.missing = None;
+                continue;
             }
+            if window.agent.as_ref().is_some_and(|pane| !listed(pane)) {
+                let (polls, since) = window.missing.get_or_insert((0, now));
+                *polls += 1;
+                if *polls < GONE_POLLS || !due(now, *since, GONE_AFTER) {
+                    continue;
+                }
+            }
+            window.missing = None;
+            self.listen_call(&room);
         }
     }
 
@@ -516,7 +490,7 @@ impl Bot {
             Listen::Keyword => (
                 KEYWORD_ON,
                 match self.call_agent_of(pane.as_deref()).and_then(|a| a.keyword) {
-                    Some(_) => "Keyword mode. Say the keyword first.".to_owned(),
+                    Some(keyword) => format!("Keyword mode. Say {} first.", keyword.text),
                     None => "Keyword mode.".to_owned(),
                 },
             ),
@@ -607,33 +581,6 @@ mod tests {
             let mut h = heard(other);
             assert!(!strip(&mut h, "Hey Nora", false), "{other}");
             assert_eq!(h.text, other);
-        }
-    }
-
-    #[test]
-    fn keyword_is_taken_out_of_what_the_call_says() {
-        let named = |display: &str| vec![("Hey Nora".to_owned(), display.to_owned())];
-        for (display, said, left) in [
-            (
-                "repo-a",
-                "Hey Nora, open micro-phone.",
-                "repo-a, open micro-phone.",
-            ),
-            (
-                "repo-a",
-                "Then say \"Hey Norah\" again.",
-                "Then say \"repo-a\" again.",
-            ),
-            ("repo-a", "Say Hey Nora first.", "Say repo-a first."),
-            ("repo-a", "hey, Norah!", "repo-a!"),
-            ("repo-a", "I asked Nora to wait.", "I asked Nora to wait."),
-            ("repo-a", "Nora: done.", "Nora: done."),
-            ("Nora", "Hey Nora, open it.", "Nora, open it."),
-            ("Hey Nora", "Hey Nora, open it.", "Nora, open it."),
-            ("Hey", "Hey Nora, open it.", "open it."),
-            ("repo-a", "Hey Laura, open it.", "Hey Laura, open it."),
-        ] {
-            assert_eq!(unkeyed(said, &named(display)), left, "{display}: {said}");
         }
     }
 

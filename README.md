@@ -217,7 +217,7 @@ Calls are experimental. The bot joins a call that you start in Element X, hears 
    programs.herdr.matrix.agents.nora.call.keyword = "Hey Nora";
    ```
 
-   The call then hears you only after "Hey Nora". Two rising notes play when it starts to hear you, and one soft low note when it stops, after 8 s of quiet. After an answer, one soft note says that you can reply without the keyword. "Hey Nora, open microphone" goes back to hearing all. See [Keyword mode](docs/REFERENCE.md#keyword-mode).
+   The call then hears you only after "Hey Nora". Two rising notes play when it starts to hear you, and one soft low note when it stops, after 8 s of quiet. After an answer, one soft note says that you can reply without the keyword. While the call speaks, it does not hear the keyword: talk over it to stop it, then say the keyword. "Hey Nora, open microphone" in a quiet call goes back to hearing all. See [Keyword mode](docs/REFERENCE.md#keyword-mode).
 
 [Calls](docs/REFERENCE.md#calls) gives the rules, and [SECURITY.md](docs/SECURITY.md#calls) the trust model.
 
