@@ -398,7 +398,91 @@ let
     ++ lib.optional (transcribes && cfg.matrix.transcribe.vad != null) cfg.matrix.transcribe.vad
     ++ lib.optionals speaks [ cfg.matrix.speak.voice cfg.matrix.speak.model ]
   );
-  speakSocket = "herdr-matrix/speak.sock";
+  # A server of the bot, confined: no network, the file system read-only,
+  # no home but the `models` files and `%t/herdr-matrix/<dir>`, where it
+  # makes its socket, no device but the GPU with `gpu`. A user unit gets
+  # these from its own user namespace. Each server has a directory of its
+  # own: it cannot touch another's socket, or the sockets of `allow.ports`.
+  serverUnit = { description, dir, script, models, gpu, families ? "AF_UNIX", environment ? [ ], pre ? null }: {
+    Unit = {
+      Description = description;
+      Wants = [ "herdr-matrix-models.service" ];
+      After = [ "herdr-matrix-models.service" ];
+    };
+    Service = {
+      ExecStart = "${script}";
+      Restart = "always";
+      RestartSec = 10;
+      RestartSteps = 5;
+      RestartMaxDelaySec = "5min";
+      # A missing model: each restart would start the failed download again
+      RestartPreventExitStatus = 3;
+      # Made outside the namespace, which binds it
+      ExecStartPre = if pre != null then pre else "+${lib.getExe' pkgs.coreutils "mkdir"} -p -m 0700 %t/herdr-matrix %t/herdr-matrix/${dir}";
+      PrivateUsers = true;
+      PrivateNetwork = true;
+      RestrictAddressFamilies = families;
+      NoNewPrivileges = true;
+      ProtectSystem = "strict";
+      ProtectHome = "tmpfs";
+      PrivateTmp = true;
+      PrivateDevices = true;
+      BindPaths = [ "%t/herdr-matrix/${dir}" ] ++ lib.optional gpu "-/dev/dri";
+      # A missing file is left to the script, which exits 3
+      BindReadOnlyPaths = map (file: "-${modelPath file}") models;
+    } // lib.optionalAttrs (environment != [ ]) {
+      Environment = environment;
+    } // lib.optionalAttrs gpu {
+      # Vulkan; a user manager may not enforce it
+      DeviceAllow = "char-drm rw";
+    };
+    Install.WantedBy = [ "default.target" ];
+  };
+  keepsLoaded = transcribes && cfg.matrix.transcribe.keepLoaded;
+  hearDir = "herdr-matrix/hear";
+  hearSocket = "${hearDir}/hear.sock";
+  # Outside the unit's namespaces: its directories, and the inode of the
+  # host's network namespace in its directory, $1
+  hearPre = pkgs.writeShellScript "herdr-matrix-hear-pre" ''
+    set -eu
+    ${lib.getExe' pkgs.coreutils "mkdir"} -p -m 0700 "''${1%/*}" "$1"
+    ${lib.getExe' pkgs.coreutils "stat"} -Lc %i /proc/self/ns/net > "$1/host-net"
+  '';
+  # whisper-server listens on TCP only: in the unit's own network
+  # namespace, nothing else reaches its port, and socat carries the socket
+  hearPort = "8080";
+  hearServer = pkgs.writeShellScript "herdr-matrix-hear" ''
+    set -u
+    model=${lib.escapeShellArg (modelPath cfg.matrix.transcribe.model)}
+    if [ ! -e "$model" ]; then
+      echo "$model is missing; herdr-matrix-models did not download it"
+      exit 3
+    fi
+    # systemd starts the unit in the host's network when it cannot make
+    # one of its own; then the port would be on the host's loopback. The
+    # pre-start wrote the host's network namespace
+    if ! host=$(< "$XDG_RUNTIME_DIR/${hearDir}/host-net") || [ -z "$host" ] \
+      || ! own=$(${lib.getExe' pkgs.coreutils "stat"} -Lc %i /proc/self/ns/net); then
+      echo "the network of the host is not known, so whisper-server does not start"
+      exit 3
+    fi
+    if [ "$host" = "$own" ]; then
+      echo "the unit shares the network of the host: systemd could not give it one of its own, so whisper-server does not start"
+      exit 3
+    fi
+    ${lib.getExe pkgs.socat} UNIX-LISTEN:"$XDG_RUNTIME_DIR/${hearSocket}",fork,unlink-early,mode=600 TCP:127.0.0.1:${hearPort} &
+    # No CPU after a GPU that fails: the bot gives the server all of a
+    # recording's time, as whisper-cli on the GPU would need. whisper-cli
+    # hears while the unit starts again
+    ${lib.getExe' cfg.matrix.transcribe.package "whisper-server"} -m "$model" -t "$(${lib.getExe' pkgs.coreutils "nproc"})" --host 127.0.0.1 --port ${hearPort} ${lib.escapeShellArgs (
+      lib.optionals (cfg.matrix.transcribe.vad != null) [ "-vm" (modelPath cfg.matrix.transcribe.vad) ]
+      ++ lib.optionals (cfg.matrix.transcribe.gpuDevice != null) [ "-dev" (toString cfg.matrix.transcribe.gpuDevice) ]
+    )} &
+    # The end of either ends the unit. whisper-server's own 3, as for a GPU
+    # it cannot load the model on, must not stop the restarts
+    wait -n || exit 1
+  '';
+  speakSocket = "herdr-matrix/speak/speak.sock";
   speakConfig = pkgs.writeText "herdr-matrix-speak.json" (builtins.toJSON {
     inherit (cfg.matrix.speak) threads;
     # The model loads as the server starts, so a backend that cannot run it fails there
@@ -451,6 +535,7 @@ let
   fetchModels = pkgs.callPackage ./models.nix {
     dir = models;
     speak = speaks;
+    hear = keepsLoaded;
     files = map (file: { inherit (file) path url; sha256 = sha256 file.hash; }) modelFiles;
   };
 in
@@ -598,6 +683,16 @@ in
           The GPU that whisper.cpp uses, by its number as `whisper-cli -dev` takes it; the first one is 0. Set, it selects the Vulkan build of {option}`programs.herdr.matrix.transcribe.package`.
           A voice message or an utterance of a call that the GPU cannot hear is heard on the CPU.
           With `null`, the bot leaves the choice to `whisper-cli`, and the default build runs on the CPU.
+        '';
+      };
+      transcribe.keepLoaded = lib.mkOption {
+        type = lib.types.bool;
+        default = cfg.matrix.call.enable;
+        defaultText = lib.literalExpression "config.programs.herdr.matrix.call.enable";
+        description = ''
+          Keep the whisper.cpp model loaded in the user service `herdr-matrix-hear`, so that each utterance of a call and each voice message is heard without loading the model and the GPU first.
+          The server holds the memory of the model all the time, on the GPU with {option}`programs.herdr.matrix.transcribe.gpuDevice`. The bot reaches it on the socket `$XDG_RUNTIME_DIR/herdr-matrix/hear/hear.sock`.
+          While the server does not run or fails, `whisper-cli` hears, as without this option.
         '';
       };
       speak.enable = lib.mkOption {
@@ -926,7 +1021,7 @@ in
           (_: ids: lib.optional (lib.length ids > 1)
             "${agentOption (lib.head ids)}.cwd = ${show cfg.matrix.agents.${lib.head ids}.cwd}: the agents ${sentence ids} work in the same folder, and the bot applies the settings of one agent per folder. Give each agent its own cwd.")
           (lib.groupBy (id: lib.removeSuffix "/" cfg.matrix.agents.${id}.cwd) (lib.attrNames cfg.matrix.agents)))
-      ++ lib.optional (!transcribes && lib.any (name: options.programs.herdr.matrix.transcribe.${name}.highestPrio < (lib.mkOptionDefault { }).priority) [ "model" "vad" "vocabularyFile" "language" "gpuDevice" ])
+      ++ lib.optional (!transcribes && lib.any (name: options.programs.herdr.matrix.transcribe.${name}.highestPrio < (lib.mkOptionDefault { }).priority) [ "model" "vad" "vocabularyFile" "language" "gpuDevice" "keepLoaded" ])
         "programs.herdr.matrix.transcribe.* is set but transcribe.enable is false: transcription is off. Set programs.herdr.matrix.transcribe.enable = true."
       ++ lib.optional (cfg.matrix.call.enable && !speaks)
         "programs.herdr.matrix.speak.enable = false: the bot cannot say the answers in a call; they come as text only. Set programs.herdr.matrix.speak.enable = true."
@@ -955,7 +1050,9 @@ in
         Service = {
           ExecStart = lib.getExe cfg.matrix.package;
           # `%t` is systemd's, the runtime directory
-          Environment = lib.optional speaks "\"HERDR_MATRIX_SPEAK_SOCKET=%t/${speakSocket}\"" ++ lib.mapAttrsToList env ({
+          Environment = lib.optional speaks "\"HERDR_MATRIX_SPEAK_SOCKET=%t/${speakSocket}\""
+            ++ lib.optional keepsLoaded "\"HERDR_MATRIX_WHISPER_SOCKET=%t/${hearSocket}\""
+            ++ lib.mapAttrsToList env ({
             PATH = lib.makeBinPath ([ cfg.package pkgs.sqlite ]
               ++ lib.optional (transcribes || speaks) pkgs.ffmpeg-headless
               ++ lib.optional transcribes cfg.matrix.transcribe.package);
@@ -1015,44 +1112,26 @@ in
         };
         Install.WantedBy = [ "default.target" ];
       };
-      systemd.user.services.herdr-matrix-speak = lib.mkIf speaks {
-        Unit = {
-          Description = "herdr Matrix bot voice";
-          Wants = [ "herdr-matrix-models.service" ];
-          After = [ "herdr-matrix-models.service" ];
-        };
-        Service = {
-          ExecStart = "${speakServer}";
-          # The integer dot product of ggml's Vulkan backend failed in audio.cpp on an RDNA2 GPU
-          Environment = [ "GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1" ];
-          Restart = "always";
-          RestartSec = 10;
-          RestartSteps = 5;
-          RestartMaxDelaySec = "5min";
-          # A missing model: each restart would start the failed download again
-          RestartPreventExitStatus = 3;
-          # The server takes the agents' text: no network, the file system
-          # read-only, no home but the model files and the socket's
-          # directory, no device but the GPU. A user unit gets these from
-          # its own user namespace.
-          # Made outside the namespace, which binds it
-          ExecStartPre = "+${lib.getExe' pkgs.coreutils "mkdir"} -p -m 0700 %t/herdr-matrix";
-          PrivateUsers = true;
-          PrivateNetwork = true;
-          RestrictAddressFamilies = "AF_UNIX";
-          NoNewPrivileges = true;
-          ProtectSystem = "strict";
-          ProtectHome = "tmpfs";
-          PrivateTmp = true;
-          PrivateDevices = true;
-          # Vulkan; a user manager may not enforce it
-          DeviceAllow = "char-drm rw";
-          BindPaths = [ "%t/herdr-matrix" "-/dev/dri" ];
-          # A missing file is left to the script, which exits 3
-          BindReadOnlyPaths = map (file: "-${modelPath file}") [ cfg.matrix.speak.voice cfg.matrix.speak.model ];
-        };
-        Install.WantedBy = [ "default.target" ];
-      };
+      # The server takes the agents' text
+      systemd.user.services.herdr-matrix-speak = lib.mkIf speaks (serverUnit {
+        description = "herdr Matrix bot voice";
+        dir = "speak";
+        script = speakServer;
+        models = [ cfg.matrix.speak.voice cfg.matrix.speak.model ];
+        gpu = true;
+        # The integer dot product of ggml's Vulkan backend failed in audio.cpp on an RDNA2 GPU
+        environment = [ "GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1" ];
+      });
+      # The server takes what the owner says
+      systemd.user.services.herdr-matrix-hear = lib.mkIf keepsLoaded (serverUnit {
+        description = "herdr Matrix bot hearing";
+        dir = "hear";
+        pre = "+${hearPre} %t/${hearDir}";
+        script = hearServer;
+        models = [ cfg.matrix.transcribe.model ] ++ lib.optional (cfg.matrix.transcribe.vad != null) cfg.matrix.transcribe.vad;
+        gpu = cfg.matrix.transcribe.gpuDevice != null;
+        families = "AF_UNIX AF_INET";
+      });
       # Not ordered before the bot, which starts without the models it lacks
       systemd.user.services.herdr-matrix-models = lib.mkIf (modelFiles != [ ]) {
         Unit.Description = "herdr Matrix bot models";

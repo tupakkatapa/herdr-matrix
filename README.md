@@ -201,7 +201,7 @@ Calls are experimental. The bot joins a call that you start in Element X, hears 
    };
    ```
 
-3. **Switch.** The flake builds the call helper and the voice server on your machine. The first build takes a while. Then `herdr-matrix-models` downloads the models: watch it with `journalctl --user -u herdr-matrix-models -f`. `herdr-matrix-speak` starts when its model and voice are there.
+3. **Switch.** The flake builds the call helper and the voice server on your machine. The first build takes a while. Then `herdr-matrix-models` downloads the models: watch it with `journalctl --user -u herdr-matrix-models -f`. `herdr-matrix-speak` starts when its model and voice are there. `herdr-matrix-hear` keeps the whisper model loaded, so each utterance is heard sooner (`transcribe.keepLoaded`).
 
 4. **Call the bot.** Start a call in the main chat, or in an agent's own chat. The bot does not answer a ring: it joins when your client joins the call. When it works:
    - The chat shows `Joined the call: I hear you and say each answer.`

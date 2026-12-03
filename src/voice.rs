@@ -3,7 +3,8 @@
 use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -34,6 +35,9 @@ pub struct Hearing {
     /// The private directory that ffmpeg and whisper-cli read and write
     /// in
     pub work: PathBuf,
+    /// The whisper server that keeps the model loaded; None runs
+    /// whisper-cli for each run
+    pub warm: Option<Arc<Warm>>,
 }
 
 impl Default for Hearing {
@@ -46,8 +50,221 @@ impl Default for Hearing {
             vad: None,
             mark_unsure: false,
             work: std::env::temp_dir().join("herdr-matrix-hear"),
+            warm: None,
         }
     }
+}
+
+/// A server that timed out within less than this is not left alone: so
+/// short a time says nothing of the server
+const REST_BUDGET: Duration = Duration::from_secs(10);
+
+/// whisper-server on a unix socket, which keeps the model loaded, shared by
+/// the threads that hear. It hears one run at a time. One that timed out is
+/// left alone for a while, as the voice server is. Its failure goes to the
+/// journal once, until it answers again.
+pub struct Warm {
+    socket: PathBuf,
+    busy: Mutex<()>,
+    rest: Mutex<Rest>,
+    /// How long requests go without VAD after one with VAD failed
+    vad_rest: Mutex<Rest>,
+    failing: AtomicBool,
+}
+
+impl Warm {
+    #[must_use]
+    pub fn new(socket: PathBuf) -> Self {
+        Self {
+            socket,
+            busy: Mutex::default(),
+            rest: Mutex::default(),
+            vad_rest: Mutex::default(),
+            failing: AtomicBool::default(),
+        }
+    }
+
+    /// The rest, also after a thread panicked while it held it.
+    fn rest(&self) -> std::sync::MutexGuard<'_, Rest> {
+        self.rest
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The rest from VAD, also after a thread panicked while it held it.
+    fn vad_rest(&self) -> std::sync::MutexGuard<'_, Rest> {
+        self.vad_rest
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// What the server hears in the wav `input` with the form `fields`, by
+    /// `deadline`. None when `input` is no wav, or the server is busy with
+    /// another run, is left alone, or fails before it times out:
+    /// whisper-cli hears the run then. The run goes to `runs`, a failure to
+    /// `log`.
+    ///
+    /// # Errors
+    /// When the server times out: whisper-cli, with the same model, would
+    /// not hear it sooner.
+    fn hear(
+        &self,
+        input: &Path,
+        fields: &[(&str, &str)],
+        deadline: Instant,
+        runs: &RefCell<Runs>,
+        log: &dyn Fn(&str),
+    ) -> Result<Option<Printed>> {
+        // whisper-server opens what is no wav as the name of a file
+        let audio = fs::read(input)?;
+        if !is_wav(&audio) {
+            return Ok(None);
+        }
+        let _busy = match self.busy.try_lock() {
+            Ok(busy) => busy,
+            Err(TryLockError::Poisoned(busy)) => busy.into_inner(),
+            Err(TryLockError::WouldBlock) => return Ok(None),
+        };
+        let started = Instant::now();
+        if self.rest().left(started).is_some() {
+            return Ok(None);
+        }
+        let heard = self.heard(&audio, fields, deadline, runs, log);
+        let timed_out =
+            matches!(&heard, Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::TimedOut);
+        let budget = deadline.saturating_duration_since(started);
+        let mut rest = self.rest();
+        *rest = rest.after(Instant::now(), timed_out && budget >= REST_BUDGET);
+        drop(rest);
+        match heard {
+            Ok(printed) => {
+                if self.failing.swap(false, Ordering::Relaxed) {
+                    log("whisper server answers again");
+                }
+                Ok(Some(printed))
+            }
+            Err(err) => {
+                if !self.failing.swap(true, Ordering::Relaxed) {
+                    log(&format!(
+                        "error: whisper server: {err}; whisper-cli hears until it answers"
+                    ));
+                }
+                if timed_out { Err(err) } else { Ok(None) }
+            }
+        }
+    }
+
+    /// What the server hears in the wav `audio` with the form `fields`, by
+    /// `deadline`. A request with VAD that fails with 500, as with a
+    /// corrupt VAD model, goes again without VAD. The requests after it go
+    /// without VAD while the server is left alone with VAD, as with a time-out;
+    /// `log` says so once. Each request goes to `runs`.
+    fn heard(
+        &self,
+        audio: &[u8],
+        fields: &[(&str, &str)],
+        deadline: Instant,
+        runs: &RefCell<Runs>,
+        log: &dyn Fn(&str),
+    ) -> Result<Printed> {
+        let without: Vec<(&str, &str)> = fields
+            .iter()
+            .map(|&(name, value)| (name, if name == "vad" { "false" } else { value }))
+            .collect();
+        let mut started = Instant::now();
+        let vad_rest = *self.vad_rest();
+        let vad = fields.contains(&("vad", "true")) && vad_rest.left(started).is_none();
+        let mut asked = self.ask(audio, if vad { fields } else { &without }, deadline);
+        let vad_failed = match &asked {
+            Ok((500, body)) if vad => Some(message(body)),
+            _ => None,
+        };
+        if vad {
+            let mut rest = self.vad_rest();
+            *rest = rest.after(Instant::now(), vad_failed.is_some());
+        }
+        if let Some(why) = vad_failed {
+            runs.borrow_mut().whisper.push((ms_since(started), true));
+            if vad_rest.0.is_none() {
+                log(&format!(
+                    "error: {WHISPER_SERVER} answered 500: {why}; heard again without VAD"
+                ));
+            }
+            started = Instant::now();
+            asked = self.ask(audio, &without, deadline);
+        }
+        let heard = asked.and_then(|(status, body)| {
+            if (200..300).contains(&status) {
+                verbose(&body)
+            } else {
+                Err(Error::Tool(format!(
+                    "{WHISPER_SERVER} answered {status}: {}",
+                    message(&body)
+                )))
+            }
+        });
+        runs.borrow_mut()
+            .whisper
+            .push((ms_since(started), heard.is_err()));
+        heard
+    }
+
+    /// The status and body of the answer to `POST /inference` for the wav
+    /// `audio` and the form `fields`, by `deadline`.
+    fn ask(
+        &self,
+        audio: &[u8],
+        fields: &[(&str, &str)],
+        deadline: Instant,
+    ) -> Result<(u16, Vec<u8>)> {
+        let body = form(fields, audio)
+            .ok_or_else(|| Error::Tool("the recording holds the boundary of the form".into()))?;
+        let stream = std::os::unix::net::UnixStream::connect(&self.socket)?;
+        let mut request = format!(
+            "POST /inference HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Type: multipart/form-data; boundary={BOUNDARY}\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        request.extend(body);
+        exchange(stream, &request, deadline, WHISPER_SERVER)
+    }
+}
+
+const WHISPER_SERVER: &str = "the whisper server";
+const VOICE_SERVER: &str = "the voice server";
+
+/// The boundary of the parts of a form
+const BOUNDARY: &str = "herdr-matrix-form-1f6b2d94c7e3a580";
+
+/// A multipart form of `fields` and the wav `audio` as its `file`; none
+/// when [`BOUNDARY`] is in one of them.
+fn form(fields: &[(&str, &str)], audio: &[u8]) -> Option<Vec<u8>> {
+    if fields.iter().any(|(_, value)| value.contains(BOUNDARY))
+        || find(audio, BOUNDARY.as_bytes()).is_some()
+    {
+        return None;
+    }
+    let mut body = Vec::with_capacity(audio.len() + 1024);
+    for (name, value) in fields {
+        body.extend(
+            format!(
+                "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+            )
+            .bytes(),
+        );
+    }
+    body.extend(
+        format!(
+            "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; \
+             filename=\"audio.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
+        )
+        .bytes(),
+    );
+    body.extend_from_slice(audio);
+    body.extend(format!("\r\n--{BOUNDARY}--\r\n").bytes());
+    Some(body)
 }
 
 /// How the voice server's speech becomes a voice message: ffmpeg, by name
@@ -105,7 +322,12 @@ fn load_time(stderr: &str) -> Option<u64> {
         .trim()
         .parse()
         .ok()?;
-    let took = Duration::try_from_secs_f64(ms / 1000.0).ok()?;
+    rounded_ms(ms / 1000.0)
+}
+
+/// `seconds` in whole ms; none when negative.
+fn rounded_ms(seconds: f64) -> Option<u64> {
+    let took = Duration::try_from_secs_f64(seconds).ok()?;
     u64::try_from((took.as_micros() + 500) / 1000).ok()
 }
 
@@ -202,13 +424,12 @@ impl Transcriber {
     }
 }
 
-/// How long the bot leaves a voice server alone after it timed out; each
-/// next time-out in a row doubles it
+/// How long the bot leaves a server alone after it timed out; each next
+/// time-out in a row doubles it
 const REST_FIRST: Duration = Duration::from_mins(1);
 const REST_MAX: Duration = Duration::from_mins(30);
 
-/// Until when the voice server is left alone after it timed out, and for
-/// how long.
+/// Until when a server is left alone after it timed out, and for how long.
 #[derive(Clone, Copy, Debug, Default)]
 struct Rest(Option<(Instant, Duration)>);
 
@@ -608,9 +829,14 @@ fn seconds(ms: u64) -> String {
 /// `hearing.mark_unsure`, a word that whisper is unsure of shows as
 /// `[word?]`.
 ///
-/// A run of whisper-cli with the VAD model that fails runs again without
-/// it. With a GPU set, a run that fails then runs again on the CPU. Each
-/// such failure goes to `log`. The text comes with its runs.
+/// With `hearing.warm`, the whisper server hears each run first, with the
+/// same settings and all of the time left. When it is busy or fails before
+/// that time is out, whisper-cli runs it; when it times out, the recording
+/// fails. A run of whisper-cli
+/// with the VAD model that fails runs again without it. With a GPU set, a
+/// run that fails then runs again on the CPU. Each such failure goes to
+/// `log`, one of the server once until it answers again. The text comes
+/// with its runs.
 ///
 /// `audio` may be in a directory that another program writes, such as the
 /// call helper's: ffmpeg and whisper-cli work on a copy in `hearing.work`.
@@ -802,9 +1028,7 @@ fn transcribe(
     // whisper-cli's own 100 ms of silence and 30 ms of pad cut words apart
     // in phone recordings
     let (pause, pad) = ((PAUSE * 1000).to_string(), PAD.to_string());
-    let mut heard = Heard::default();
-    let mut before: Option<u64> = None;
-    for &(input, (start, end)) in inputs {
+    let cli = |input: &Path| {
         let input = input.to_string_lossy();
         // The JSON goes to stdout in place of the text. `-nt` would also
         // stop whisper from decoding timestamps, and leave the times of the
@@ -840,7 +1064,24 @@ fn transcribe(
                 }
             },
         };
-        let said = transcript(&ran.stdout, hearing.mark_unsure)?;
+        cli_json(&ran.stdout)
+    };
+    let vad_on = if vad.is_some() { "true" } else { "false" };
+    let fields = server_fields(language, hint, vad_on, &pause, &pad);
+    let mut heard = Heard::default();
+    let mut before: Option<u64> = None;
+    for &(input, (start, end)) in inputs {
+        let warm = match &hearing.warm {
+            Some(warm) => warm.hear(input, &fields, deadline, &runs, log)?,
+            None => None,
+        };
+        let said = transcript(
+            &match warm {
+                Some(printed) => printed,
+                None => cli(input)?,
+            },
+            hearing.mark_unsure,
+        );
         // The stretches keep `PAD` of the silence at each cut. A stretch
         // without words is part of the pause around it
         let pause = before.map(|before| (start + 2 * PAD).saturating_sub(before));
@@ -852,14 +1093,67 @@ fn transcribe(
     Ok((heard, runs.into_inner()))
 }
 
-/// What one run of whisper-cli heard, by the JSON it printed, with times
-/// from the start of its input; an unsure word as `[word?]` when
-/// `mark_unsure`. A pause shows only between two segments, whose times are
-/// those of the input: whisper times the tokens in the time it heard, which
-/// VAD shortens.
-fn transcript(json: &str, mark_unsure: bool) -> Result<Heard> {
+/// The form fields with which whisper-server hears as whisper-cli does in
+/// `language`, with the words of `hint`, with VAD when `vad` is `"true"`
+/// and its silence and pad in ms. whisper-server keeps the fields of a
+/// request that failed for the next one, so these are all that it reads.
+fn server_fields<'a>(
+    language: &'a str,
+    hint: &'a str,
+    vad: &'a str,
+    silence: &'a str,
+    pad: &'a str,
+) -> [(&'static str, &'a str); 33] {
+    [
+        ("response_format", "verbose_json"),
+        ("language", language),
+        ("detect_language", "false"),
+        ("translate", "false"),
+        ("prompt", hint),
+        ("offset_t", "0"),
+        ("offset_n", "0"),
+        ("duration", "0"),
+        ("max_context", "-1"),
+        // whisper-server wraps segments at 60 characters unless set
+        ("max_len", "1000000"),
+        ("split_on_word", "false"),
+        // whisper-server decodes greedily with 2 candidates; whisper-cli
+        // searches 5 beams of 5
+        ("best_of", "5"),
+        ("beam_size", "5"),
+        ("audio_ctx", "0"),
+        ("word_thold", "0.01"),
+        ("entropy_thold", "2.4"),
+        ("logprob_thold", "-1"),
+        ("temperature", "0"),
+        ("temperature_inc", "0.2"),
+        ("no_timestamps", "false"),
+        ("debug_mode", "false"),
+        ("diarize", "false"),
+        ("tinydiarize", "false"),
+        ("suppress_non_speech", "false"),
+        ("suppress_nst", "false"),
+        // Else its verbose JSON detects the language again
+        ("no_language_probabilities", "true"),
+        ("vad", vad),
+        ("vad_threshold", "0.5"),
+        ("vad_min_speech_duration_ms", "250"),
+        ("vad_min_silence_duration_ms", silence),
+        // `FLT_MAX`: no limit
+        ("vad_max_speech_duration_s", "3.40282346e38"),
+        ("vad_speech_pad_ms", pad),
+        ("vad_samples_overlap", "0.1"),
+    ]
+}
+
+/// What one run of whisper heard, by what it `printed`, with times from
+/// the start of its input; an unsure word as `[word?]` when `mark_unsure`.
+/// A pause shows only between two segments, whose times are those of the
+/// input: whisper times the tokens in the time it heard, which VAD
+/// shortens.
+fn transcript(printed: &Printed, mark_unsure: bool) -> Heard {
     let mut heard = Heard::default();
-    for s in spoken(json)? {
+    for s in spoken(printed) {
         if let Some(ms) = s.pause {
             heard.pause(ms, "");
         }
@@ -877,13 +1171,82 @@ fn transcript(json: &str, mark_unsure: bool) -> Result<Heard> {
             end: s.span.map(|(_, end)| end),
         });
     }
-    Ok(heard)
+    heard
 }
 
 /// What whisper-cli prints with `-ojf -of -`.
 #[derive(Deserialize)]
 struct Printed {
     transcription: Vec<Segment>,
+}
+
+/// The JSON that whisper-cli printed, a control character in it a space.
+fn cli_json(json: &str) -> Result<Printed> {
+    // whisper-cli escapes only `"` and `\` in its strings
+    let json = json.replace(char::is_control, " ");
+    serde_json::from_str(&json).map_err(|err| Error::Tool(format!("whisper-cli: {err}")))
+}
+
+/// What whisper-server answers with `response_format=verbose_json`
+#[derive(Deserialize)]
+struct Verbose {
+    segments: Vec<VerboseSegment>,
+}
+
+/// Its start and end in seconds
+#[derive(Deserialize)]
+struct VerboseSegment {
+    text: String,
+    #[serde(default)]
+    start: Option<f64>,
+    #[serde(default)]
+    end: Option<f64>,
+    #[serde(default)]
+    words: Vec<VerboseWord>,
+}
+
+/// A token, with its start and end in seconds, -0.01 when whisper gives
+/// none
+#[derive(Deserialize)]
+struct VerboseWord {
+    word: String,
+    #[serde(default)]
+    start: Option<f64>,
+    #[serde(default)]
+    end: Option<f64>,
+    probability: f64,
+}
+
+/// The verbose JSON of whisper-server as whisper-cli prints it, a control
+/// character in its text a space.
+fn verbose(body: &[u8]) -> Result<Printed> {
+    let read: Verbose = serde_json::from_slice(body)
+        .map_err(|err| Error::Tool(format!("{WHISPER_SERVER}: {err}")))?;
+    let clean = |text: &str| text.replace(char::is_control, " ");
+    let offsets = |start: Option<f64>, end: Option<f64>| {
+        Some(Offsets {
+            from: rounded_ms(start?)?,
+            to: rounded_ms(end?)?,
+        })
+    };
+    let transcription = read
+        .segments
+        .into_iter()
+        .map(|segment| Segment {
+            offsets: offsets(segment.start, segment.end),
+            text: clean(&segment.text),
+            tokens: segment
+                .words
+                .into_iter()
+                .map(|word| Token {
+                    text: clean(&word.word),
+                    p: word.probability,
+                    offsets: offsets(word.start, word.end),
+                })
+                .collect(),
+        })
+        .collect();
+    Ok(Printed { transcription })
 }
 
 #[derive(Deserialize)]
@@ -924,14 +1287,10 @@ struct Spoken {
     segment: Option<(u64, u64)>,
 }
 
-/// The words of the JSON that whisper-cli printed, a control character in
-/// it a space. Its square brackets become round ones, so that no word can
-/// pass for a mark of the bot; a word that is only `[BLANK_AUDIO]` goes.
-fn spoken(json: &str) -> Result<Vec<Spoken>> {
-    // whisper-cli escapes only `"` and `\` in its strings
-    let json = json.replace(char::is_control, " ");
-    let printed: Printed =
-        serde_json::from_str(&json).map_err(|err| Error::Tool(format!("whisper-cli: {err}")))?;
+/// The words that whisper `printed`. Their square brackets become round
+/// ones, so that no word can pass for a mark of the bot; a word that is
+/// only `[BLANK_AUDIO]` goes.
+fn spoken(printed: &Printed) -> Vec<Spoken> {
     let mut said = Vec::new();
     let mut before: Option<u64> = None;
     for segment in &printed.transcription {
@@ -987,7 +1346,7 @@ fn spoken(json: &str) -> Result<Vec<Spoken>> {
             before = bounds.map(|(_, end)| end);
         }
     }
-    Ok(said)
+    said
 }
 
 /// Each word of `tokens`: the probability of its least probable token
@@ -1115,7 +1474,14 @@ pub fn ready(socket: &Path) -> bool {
     let request = "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
     std::os::unix::net::UnixStream::connect(socket)
         .map_err(Error::from)
-        .and_then(|stream| exchange(stream, request, Instant::now() + READY_TIMEOUT))
+        .and_then(|stream| {
+            exchange(
+                stream,
+                request.as_bytes(),
+                Instant::now() + READY_TIMEOUT,
+                VOICE_SERVER,
+            )
+        })
         .is_ok_and(|(status, _)| (200..300).contains(&status))
 }
 
@@ -1141,36 +1507,52 @@ fn synthesize(socket: &Path, text: &str, deadline: Instant) -> Result<Vec<u8>> {
          Connection: close\r\n\r\n{body}",
         body.len()
     );
-    let (status, body) = exchange(stream, &request, deadline)?;
+    let (status, body) = exchange(stream, request.as_bytes(), deadline, VOICE_SERVER)?;
     if !(200..300).contains(&status) {
         return Err(Error::Tool(format!(
-            "the voice server answered {status}: {}",
+            "{VOICE_SERVER} answered {status}: {}",
             message(&body)
         )));
     }
-    if !(body.starts_with(b"RIFF") && body.get(8..12) == Some(b"WAVE")) {
+    if !is_wav(&body) {
         return Err(Error::Tool(format!(
-            "the voice server sent no wav: {}",
+            "{VOICE_SERVER} sent no wav: {}",
             message(&body)
         )));
     }
     Ok(body)
 }
 
-/// The status and body of the reply of the voice server on `stream` to
-/// `request`, by `deadline`.
+/// True when `data` starts as a wav.
+fn is_wav(data: &[u8]) -> bool {
+    data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WAVE")
+}
+
+/// The status and body of the reply of `server` on `stream` to `request`,
+/// by `deadline`.
 fn exchange(
     mut stream: std::os::unix::net::UnixStream,
-    request: &str,
+    request: &[u8],
     deadline: Instant,
+    server: &str,
 ) -> Result<(u16, Vec<u8>)> {
     use std::io::{ErrorKind, Read as _, Write as _};
 
-    let timed_out = || Error::Tool("the voice server timed out".into());
+    let timed_out = || {
+        Error::Io(std::io::Error::new(
+            ErrorKind::TimedOut,
+            format!("{server} timed out"),
+        ))
+    };
     let left =
         || Some(deadline.saturating_duration_since(Instant::now())).filter(|left| !left.is_zero());
     stream.set_write_timeout(Some(left().ok_or_else(timed_out)?))?;
-    stream.write_all(request.as_bytes())?;
+    match stream.write_all(request) {
+        Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+            return Err(timed_out());
+        }
+        written => written?,
+    }
     let mut data = Vec::new();
     let mut chunk = vec![0; 64 * 1024];
     loop {
@@ -1182,13 +1564,14 @@ fn exchange(
             n => n?,
         };
         data.extend_from_slice(&chunk[..n]);
-        if let Some(reply) = reply(&data, n == 0)? {
+        let reply = reply(&data, n == 0).map_err(|err| Error::Tool(format!("{server}: {err}")));
+        if let Some(reply) = reply? {
             return Ok(reply);
         }
     }
 }
 
-/// Bytes of a reply of the voice server at most: some 20 minutes of speech
+/// Bytes of a reply of a server at most: some 20 minutes of speech
 const REPLY_MAX: usize = 64 * 1024 * 1024;
 
 /// The position of `needle` in `data`.
@@ -1199,7 +1582,7 @@ fn find(data: &[u8], needle: &[u8]) -> Option<usize> {
 /// The status and body of the HTTP reply in `data`, once it is whole; the
 /// server closed the connection after it when `closed`.
 fn reply(data: &[u8], closed: bool) -> Result<Option<(u16, Vec<u8>)>> {
-    let bad = |why: &str| Error::Tool(format!("the voice server: {why}"));
+    let bad = |why: &str| Error::Tool(why.into());
     if data.len() > REPLY_MAX {
         return Err(bad("the reply is too long"));
     }
@@ -1251,7 +1634,7 @@ fn reply(data: &[u8], closed: bool) -> Result<Option<(u16, Vec<u8>)>> {
 /// # Errors
 /// When `data` is no chunked body.
 fn dechunk(data: &[u8]) -> Result<Option<Vec<u8>>> {
-    let bad = || Error::Tool("the voice server: bad chunk".into());
+    let bad = || Error::Tool("bad chunk".into());
     let mut chunks = Vec::new();
     let mut at = 0;
     loop {
@@ -1454,7 +1837,12 @@ whisper_print_timings:    total time =  1104.95 ms
     /// The text of `json`, as whisper-cli prints it, with unsure words
     /// marked.
     fn said(json: &str) -> String {
-        transcript(json, true).expect("read").text
+        heard(json).text
+    }
+
+    /// What whisper-cli heard by `json`, with unsure words marked.
+    fn heard(json: &str) -> Heard {
+        transcript(&cli_json(json).expect("read"), true)
     }
 
     /// A segment of whisper-cli, its start and end in ms, and its words,
@@ -1517,7 +1905,7 @@ whisper_print_timings:    total time =  1104.95 ms
     #[test]
     fn segment_without_words_is_part_of_the_pause() {
         let json = include_str!("../tests/fixtures/whisper/segments.json");
-        let heard = transcript(json, true).expect("read");
+        let heard = heard(json);
         assert_eq!(heard.text, "Read this. [\u{2026} 12 s] Now [go?].");
         assert_eq!(
             heard.pauses,
@@ -1559,7 +1947,7 @@ whisper_print_timings:    total time =  1104.95 ms
             {"offsets": {"from": 5000, "to": 5300}, "text": " d", "tokens": [
                 {"text": " d", "p": 0.9, "offsets": {"from": 5000, "to": 5300}}]}
         ]}"#;
-        let heard = transcript(json, true).expect("read");
+        let heard = heard(json);
         assert_eq!(heard.text, "a b c [\u{2026} 4 s] d");
         let pauses = [Pause { after: 0, ms: 100 }, Pause { after: 2, ms: 4300 }];
         assert_eq!(heard.pauses, pauses);
@@ -1577,7 +1965,7 @@ whisper_print_timings:    total time =  1104.95 ms
             {"text": " Now", "p": 0.9, "offsets": {"from": 12400, "to": 12700}}
         ]}]}"#;
         assert_eq!(said(json), "Read this. Now");
-        let words = spoken(json).expect("read");
+        let words = spoken(&cli_json(json).expect("read"));
         assert_eq!(words[1].span, None);
         assert_eq!(words[2].span, Some((12_400, 12_700)));
     }
@@ -1591,8 +1979,7 @@ whisper_print_timings:    total time =  1104.95 ms
             ((9000, 9600), &[("c", 1000, 1200), ("d", 1200, 1600)]),
         ]);
         assert_eq!(said(&json), "a b [\u{2026} 8 s] c d");
-        let spans: Vec<_> = spoken(&json)
-            .expect("read")
+        let spans: Vec<_> = spoken(&cli_json(&json).expect("read"))
             .into_iter()
             .map(|s| s.span)
             .collect();
@@ -1605,6 +1992,28 @@ whisper_print_timings:    total time =  1104.95 ms
                 Some((9200, 9600))
             ]
         );
+    }
+
+    #[test]
+    fn verbose_json_of_the_server_reads_as_the_json_of_whisper_cli() {
+        let server = br#"{"segments": [{"id": 0, "text": " run\u0001the tests", "start": 0.0,
+            "end": 1.2000000000000002, "words": [
+            {"word": " run", "start": 0.0, "end": 0.30000000000000004, "probability": 0.9},
+            {"word": "\u0001the", "start": -0.01, "end": -0.01, "probability": 0.2},
+            {"word": " tests", "start": 0.6, "end": 1.2000000000000002, "probability": 0.9}
+        ]}, {"id": 1, "text": " [BLANK_AUDIO]", "start": 1.2, "end": 9.0}]}"#;
+        let cli = "{\"transcription\": [{\"offsets\": {\"from\": 0, \"to\": 1200},
+            \"text\": \" run\u{1}the tests\", \"tokens\": [
+            {\"text\": \" run\", \"p\": 0.9, \"offsets\": {\"from\": 0, \"to\": 300}},
+            {\"text\": \"\u{1}the\", \"p\": 0.2},
+            {\"text\": \" tests\", \"p\": 0.9, \"offsets\": {\"from\": 600, \"to\": 1200}}
+        ]}, {\"offsets\": {\"from\": 1200, \"to\": 9000}, \"text\": \" [BLANK_AUDIO]\"}]}";
+        let words = spoken(&verbose(server).expect("read"));
+        assert_eq!(words, spoken(&cli_json(cli).expect("read")));
+        assert_eq!(words[1].span, None);
+        assert!(words[1].unsure);
+        assert_eq!(words[2].span, Some((600, 1200)));
+        assert!(verbose(b"{\"error\": \"busy\"}").is_err());
     }
 
     #[test]
@@ -1726,7 +2135,7 @@ whisper_print_timings:    total time =  1104.95 ms
             ),
         ] {
             let err = reply(data, false).expect_err("bad");
-            assert_eq!(err.to_string(), format!("the voice server: {why}"));
+            assert_eq!(err.to_string(), why);
         }
     }
 

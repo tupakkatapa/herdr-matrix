@@ -6,6 +6,9 @@ All notable changes to this project are in this file. The format follows [Keep a
 
 ### Changed
 
+- `transcribe.keepLoaded` keeps the whisper model loaded in the confined user service `herdr-matrix-hear`, so a call utterance or a voice message is heard without loading the model and the GPU first. It is on by default with `call.enable`. When the server is down, busy with another recording or answers with an error, `whisper-cli` hears, as before. When it times out, the recording fails. The `call turn` line shows no `load` for a run of the server.
+- The voice server's socket is `$XDG_RUNTIME_DIR/herdr-matrix/speak/speak.sock`, in a directory of its own. The voice server no longer sees the sockets of `allow.ports`. The module sets the new path for the bot.
+
 - **Breaking:** the prefix of a prompt, `[Matrix]` and its marks, or `[call]` for a prompt from the machine, is the whole first line. Your text starts on the next line, so it cannot add a mark of the bot. Migration: where your own agent instructions or scripts read the text after `[Matrix] `, read the lines after the first.
 - After your words over the call dropped an answer of an agent, your next prompt to that agent tells it where: `[cut: heard up to "<sentence>"; <n> sentences not heard]`, or `[cut: heard nothing]`. The guide tells the agent to answer from the part that you heard.
 - `call.echoCoupling` (−15 dB by default) sets how loud the call helper takes the echo of the bot to be. Tune it from the `call hushed` journal line.

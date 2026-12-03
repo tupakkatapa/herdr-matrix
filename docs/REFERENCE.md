@@ -225,6 +225,15 @@ programs.herdr.matrix.transcribe = {
 - To hear on a GPU, set `gpuDevice` to the number of the GPU, as `whisper-cli -dev` takes it. The first GPU is 0. Then the default of `package` is the Vulkan build of whisper.cpp. A `package` that you set is used as it is.
 - When a run of `whisper-cli` on the GPU fails, the bot runs it again on the CPU and logs `error: whisper-cli: <why>; the CPU hears it`. A voice message is not lost when the GPU is absent or full.
 - Without `gpuDevice`, the bot leaves the choice to `whisper-cli`, and the default build runs on the CPU.
+- `keepLoaded` keeps the model loaded in the user service `herdr-matrix-hear`, which runs `whisper-server`. Then a run does not load the model and the GPU first: the `load` of the [`call turn` line](#times-of-a-call-turn) shows that time. The default is `call.enable`. The server holds the memory of the model all the time, on the GPU with `gpuDevice`.
+- The bot reaches the server on the socket `$XDG_RUNTIME_DIR/herdr-matrix/hear/hear.sock`. The server hears each run with the same settings as `whisper-cli`.
+- When the server cannot be reached, answers with an error or sends what the bot cannot read, `whisper-cli` hears that run. The bot logs `error: whisper server: <why>; whisper-cli hears until it answers` once, and `whisper server answers again` when it does.
+- When the server answers 500 to a run with the VAD model, the bot asks it again without the model and logs `error: the whisper server answered 500: <why>; heard again without VAD`. The runs after it go without the model for 1 minute, then for twice as long after each next 500 with it, 30 minutes at most. A run with the model that the server hears ends this.
+- The server hears one run at a time. When it hears a voice message during a call, `whisper-cli` hears the other run at once.
+- The server gets all of the time that is left. When it times out, the recording fails: `whisper-cli` runs the same model and would not be sooner. When it had 10 s or more, the bot then leaves it alone for 1 minute, then for twice as long after each next time-out, 30 minutes at most.
+- With `gpuDevice`, when `whisper-server` cannot start on the GPU, `herdr-matrix-hear` fails and starts again as after any stop. It never runs the server on the CPU: the bot gives the server all of a recording's time, and on the CPU a long voice message would time out where `whisper-cli` on the GPU hears it. Meanwhile `whisper-cli` hears, on the GPU, then on the CPU.
+- When systemd cannot give `herdr-matrix-hear` a network of its own, the service logs `the unit shares the network of the host: systemd could not give it one of its own, so whisper-server does not start`, fails, and does not start again by itself. `whisper-cli` hears.
+- `herdr-matrix-hear` starts once `herdr-matrix-models` is done. When the model is missing, it fails and does not start again by itself. A later download starts it again. When the server stops, the service starts it again: after 10 s, and after up to 5 min when it stops again and again.
 
 ### Spoken answers
 
@@ -234,7 +243,7 @@ The bot can say the last message of a turn as a voice message. Gradium Phonon ma
 programs.herdr.matrix.speak.enable = true;
 ```
 
-- The user service `herdr-matrix-speak` runs the audio.cpp server. The bot reaches it on the socket `$XDG_RUNTIME_DIR/herdr-matrix/speak.sock`. The server is ready when it answers `GET /health` with a success within 300 ms.
+- The user service `herdr-matrix-speak` runs the audio.cpp server. The bot reaches it on the socket `$XDG_RUNTIME_DIR/herdr-matrix/speak/speak.sock`. The server is ready when it answers `GET /health` with a success within 300 ms.
 - The service is confined: it has no network and only unix sockets, the file system is read-only, and the home holds only the model, the voice and the directory of the socket. Of the devices, it has `/dev/dri`, the GPU. See [SECURITY.md](SECURITY.md#calls).
 - `herdr-matrix-models` downloads the model (`speak.model`) and the voice (`speak.voice`) to `~/.config/herdr/models`. Each start of `herdr-matrix-speak` waits for that download.
 - When the model or the voice is still missing after the download, `herdr-matrix-speak` fails and does not start again by itself. A later download that succeeds starts it.
@@ -556,8 +565,8 @@ The journal line of a turn is:
 | `detect` | From the end of your speech to the `heard` line of the helper: 0.7 s of silence and the write of the wav |
 | `pickup` | From the `heard` line to the bot's read of it |
 | `convert`, `cut` | The runs of ffmpeg: 0 in a call |
-| `whisper` | Each run of whisper-cli, joined by `+`. `!` marks a run that failed and ran again: with a VAD model that failed, or on a GPU that failed |
-| `load` | The load time that each run of whisper-cli that worked printed, joined by `+`: the model, and the GPU |
+| `whisper` | Each run of whisper, by the whisper server or whisper-cli, joined by `+`. `!` marks a run that failed and ran again: on the whisper server, with a VAD model that failed, or on a GPU that failed |
+| `load` | The load time that each run of whisper-cli that worked printed, joined by `+`: the model, and the GPU. A run of the whisper server has none: `-` when the server heard all runs |
 | `hear` | All of whisper's time |
 | `wait` | From the end of your speech to the prompt to herdr |
 | `deliver` | From the prompt to herdr to the cue |
@@ -670,6 +679,7 @@ These options of `programs.herdr.matrix` set voice messages, spoken answers, cal
 | [`transcribe.markUnsure`](#voice-messages) | `true` | Marks an unsure word as `[word?]` |
 | [`transcribe.package`](#voice-model) | `pkgs.whisper-cpp`, the Vulkan build with `transcribe.gpuDevice` | The whisper.cpp build |
 | [`transcribe.gpuDevice`](#voice-model) | `null`: `whisper-cli` chooses | The GPU that whisper uses, by its number. Selects the Vulkan build |
+| [`transcribe.keepLoaded`](#voice-model) | `call.enable` | Keeps the model loaded in `herdr-matrix-hear` |
 | [`speak.enable`](#spoken-answers) | `false` | Spoken answers, and answers said in a call |
 | [`speak.model`](#spoken-answers) | `phonon-31m-en-q8_0.gguf` | The Phonon model, a GGUF file |
 | [`speak.voice`](#spoken-answers) | Harper | The voice, a file of Phonon's voices |
@@ -904,9 +914,9 @@ Files:
 - The homeserver keeps its own copy of each file. The files on this machine are readable by your user. See [Files](#files).
 - The bot works on one thread. These run on threads of their own: the syncs with the homeserver, one for the bot and one for each own chat; the read of the call helper's lines; the voice of a call, which makes one sentence at a time; and whisper in a call, which hears one utterance at a time. The bot answers no chat while it does one of these:
   - It moves a file: up to 1 minute.
-  - It hears a voice message: up to 1 minute to fetch the recording, and up to 2 minutes for all runs of `ffmpeg` and `whisper-cli` together. `whisper-cli` runs once for each stretch of speech.
+  - It hears a voice message: up to 1 minute to fetch the recording, and up to 2 minutes for all runs of `ffmpeg` and whisper together. whisper runs once for each stretch of speech.
   - It makes a voice message: up to 1 minute for the voice server and `ffmpeg` together.
-- A voice message during a call is heard and spoken beside the call: two runs of `whisper-cli`, or two requests to the voice server, can run at the same time and share the GPU. When the voice server timed out for one, the other leaves it alone too.
+- A voice message during a call is heard and spoken beside the call: two runs of `whisper-cli`, or two requests to the voice server, can run at the same time and share the GPU. When the voice server timed out for one, the other leaves it alone too. The whisper server hears one run at a time: the other run waits.
 - Pictures from the agent post without a thumbnail. The homeserver makes one.
 - The last message of a turn comes 0.5 s to 1 s after herdr reports the agent idle. herdr's own idle detection and the homeserver add to it.
 - While a turn is under way, the bot polls herdr every 0.5 s. Otherwise it polls every 3 s, which is also the delay of an away notice and of a prompt from the machine.

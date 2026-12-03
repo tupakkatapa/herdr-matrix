@@ -11,14 +11,14 @@ use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::rc::Rc;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use herdr_matrix::Error;
 use herdr_matrix::herdr::{Herdr as _, RunHerdr};
 use herdr_matrix::voice::{
-    self, Audio, HEAR_TIMEOUT, Hearing, Speaker, Speaking, Transcriber, speak,
+    self, Audio, HEAR_TIMEOUT, Hearing, Speaker, Speaking, Transcriber, Warm, speak,
 };
 
 #[path = "../src/testutil.rs"]
@@ -48,6 +48,7 @@ fn hearing(dir: &Path) -> Hearing {
         vad: None,
         mark_unsure: false,
         work: dir.join("work"),
+        warm: None,
     }
 }
 
@@ -160,6 +161,363 @@ fn whisper_load_time_comes_from_its_timings() {
     .expect("whisper");
     assert_eq!(heard.text, "Hello.");
     assert_eq!(runs.load, [413]);
+}
+
+/// The start of a wav, as whisper-server reads it, and some data
+const WAV: &str = "RIFF\0\0\0\0WAVE and the rest";
+
+const SEGMENTS: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/whisper/segments.json"
+);
+
+/// A whisper server's reply of `status` with the JSON `body`.
+fn json_reply(status: &str, body: &[u8]) -> Vec<u8> {
+    let headers = format!(
+        "Content-Type: application/json\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    http(status, &headers, body)
+}
+
+/// What whisper hears in the utterance of a call `audio` as `hearing`
+/// sets, its journal in `lines`.
+fn hear_whole(
+    hearing: &Hearing,
+    audio: &Path,
+    lines: &RefCell<Vec<String>>,
+) -> (voice::Heard, voice::Runs) {
+    voice::whisper(
+        hearing,
+        audio,
+        "model",
+        "fi",
+        "Vladow, Kate",
+        true,
+        &|line| {
+            lines.borrow_mut().push(line.to_owned());
+        },
+    )
+    .expect("whisper")
+}
+
+#[test]
+fn whisper_server_hears_as_whisper_cli_does() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    script(dir.path(), "whisper-cli", &format!("cat {SEGMENTS}"));
+    let utterance = dir.path().join("1.wav");
+    fs::write(&utterance, WAV).expect("write");
+    let vad = dir.path().join("silero.bin");
+    fs::write(&vad, "").expect("write");
+    let lines = RefCell::new(Vec::new());
+    let hearing = |warm| Hearing {
+        vad: Some(vad.clone()),
+        mark_unsure: true,
+        warm,
+        ..hearing(dir.path())
+    };
+    let (cli, _) = hear_whole(&hearing(None), &utterance, &lines);
+    assert_eq!(cli.text, "Read this. [\u{2026} 12 s] Now [go?].");
+    script(dir.path(), "whisper-cli", "exit 1");
+    let socket = dir.path().join("hear.sock");
+    let verbose = include_bytes!("fixtures/whisper/verbose.json");
+    let server = voice_server(&socket, json_reply("200 OK", verbose));
+    let warm = Arc::new(Warm::new(socket));
+    let (warm, runs) = hear_whole(&hearing(Some(warm)), &utterance, &lines);
+    assert_eq!(warm, cli);
+    assert_eq!(runs.whisper.len(), 1);
+    assert!(!runs.whisper[0].1);
+    assert_eq!(runs.load, Vec::<u64>::new());
+    assert_eq!(lines.into_inner(), Vec::<String>::new());
+    let request = server.join().expect("server");
+    let (head, body) = request.split_once("\r\n\r\n").expect("a head");
+    assert!(head.starts_with("POST /inference HTTP/1.1\r\n"), "{head}");
+    let boundary = head
+        .lines()
+        .find_map(|line| line.strip_prefix("Content-Type: multipart/form-data; boundary="))
+        .expect("a form");
+    // Each field that whisper-server reads, so none stays from a request
+    // that failed
+    let fields: Vec<(&str, &str)> = body
+        .split(&format!("--{boundary}\r\n"))
+        .filter_map(|part| {
+            let (name, value) = part
+                .strip_prefix("Content-Disposition: form-data; name=\"")?
+                .split_once("\"\r\n\r\n")?;
+            Some((name, value.strip_suffix("\r\n")?))
+        })
+        .collect();
+    assert_eq!(
+        fields,
+        [
+            ("response_format", "verbose_json"),
+            ("language", "fi"),
+            ("detect_language", "false"),
+            ("translate", "false"),
+            ("prompt", "Vladow, Kate"),
+            ("offset_t", "0"),
+            ("offset_n", "0"),
+            ("duration", "0"),
+            ("max_context", "-1"),
+            ("max_len", "1000000"),
+            ("split_on_word", "false"),
+            ("best_of", "5"),
+            ("beam_size", "5"),
+            ("audio_ctx", "0"),
+            ("word_thold", "0.01"),
+            ("entropy_thold", "2.4"),
+            ("logprob_thold", "-1"),
+            ("temperature", "0"),
+            ("temperature_inc", "0.2"),
+            ("no_timestamps", "false"),
+            ("debug_mode", "false"),
+            ("diarize", "false"),
+            ("tinydiarize", "false"),
+            ("suppress_non_speech", "false"),
+            ("suppress_nst", "false"),
+            ("no_language_probabilities", "true"),
+            ("vad", "true"),
+            ("vad_threshold", "0.5"),
+            ("vad_min_speech_duration_ms", "250"),
+            ("vad_min_silence_duration_ms", "1000"),
+            ("vad_max_speech_duration_s", "3.40282346e38"),
+            ("vad_speech_pad_ms", "200"),
+            ("vad_samples_overlap", "0.1"),
+        ]
+    );
+    assert!(body.ends_with(&format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\n\
+         Content-Type: audio/wav\r\n\r\n{WAV}\r\n--{boundary}--\r\n"
+    )));
+    assert_eq!(leftovers(dir.path()), [utterance]);
+}
+
+#[test]
+fn whisper_cli_hears_when_the_whisper_server_fails_and_the_journal_says_so_once() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    whisper_cli(dir.path(), r#"echo " Hello.""#);
+    let utterance = dir.path().join("1.wav");
+    fs::write(&utterance, WAV).expect("write");
+    let socket = dir.path().join("hear.sock");
+    let hearing = Hearing {
+        warm: Some(Arc::new(Warm::new(socket.clone()))),
+        ..hearing(dir.path())
+    };
+    let lines = RefCell::new(Vec::new());
+    let failed = |runs: &voice::Runs| runs.whisper.iter().map(|(_, f)| *f).collect::<Vec<_>>();
+    for _ in 0..2 {
+        let (heard, runs) = hear_whole(&hearing, &utterance, &lines);
+        assert_eq!(heard.text, "Hello.");
+        assert_eq!(failed(&runs), [true, false]);
+    }
+    assert_eq!(lines.borrow().len(), 1);
+    assert!(
+        lines.borrow()[0].starts_with("error: whisper server: ")
+            && lines.borrow()[0].ends_with("; whisper-cli hears until it answers"),
+        "{lines:?}"
+    );
+    let verbose = include_bytes!("fixtures/whisper/verbose.json");
+    let server = voice_server(&socket, json_reply("200 OK", verbose));
+    let (heard, runs) = hear_whole(&hearing, &utterance, &lines);
+    server.join().expect("server");
+    assert_eq!(heard.text, "Read this. [\u{2026} 12 s] Now go.");
+    assert_eq!(failed(&runs), [false]);
+    fs::remove_file(&socket).expect("remove");
+    let reply = json_reply(
+        "500 Internal Server Error",
+        br#"{"error":"failed to process audio"}"#,
+    );
+    let server = voice_server(&socket, reply);
+    let (heard, runs) = hear_whole(&hearing, &utterance, &lines);
+    server.join().expect("server");
+    assert_eq!(heard.text, "Hello.");
+    assert_eq!(failed(&runs), [true, false]);
+    assert_eq!(
+        lines.borrow()[1..],
+        [
+            "whisper server answers again",
+            "error: whisper server: the whisper server answered 500: failed to process audio; whisper-cli hears until it answers"
+        ]
+    );
+}
+
+#[test]
+fn whisper_server_that_fails_with_vad_hears_without_it_for_a_while() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    script(dir.path(), "whisper-cli", "exit 1");
+    let utterance = dir.path().join("1.wav");
+    fs::write(&utterance, WAV).expect("write");
+    let vad = dir.path().join("silero.bin");
+    fs::write(&vad, "").expect("write");
+    let socket = dir.path().join("hear.sock");
+    let failed = json_reply(
+        "500 Internal Server Error",
+        br#"{"error":"failed to process audio"}"#,
+    );
+    let verbose = || json_reply("200 OK", include_bytes!("fixtures/whisper/verbose.json"));
+    let server = server_each(&socket, vec![failed, verbose(), verbose()]);
+    let hearing = Hearing {
+        vad: Some(vad),
+        warm: Some(Arc::new(Warm::new(socket))),
+        ..hearing(dir.path())
+    };
+    let lines = RefCell::new(Vec::new());
+    let (heard, runs) = hear_whole(&hearing, &utterance, &lines);
+    assert_eq!(heard.text, "Read this. [\u{2026} 12 s] Now go.");
+    let failed: Vec<bool> = runs.whisper.iter().map(|(_, f)| *f).collect();
+    assert_eq!(failed, [true, false]);
+    let (heard, runs) = hear_whole(&hearing, &utterance, &lines);
+    assert_eq!(heard.text, "Read this. [\u{2026} 12 s] Now go.");
+    assert_eq!(runs.whisper.len(), 1, "{runs:?}");
+    assert_eq!(
+        lines.into_inner(),
+        [
+            "error: the whisper server answered 500: failed to process audio; heard again without VAD"
+        ]
+    );
+    let requests = server.join().expect("server");
+    let vad = |request: &str| {
+        let on = "name=\"vad\"\r\n\r\ntrue\r\n";
+        let off = "name=\"vad\"\r\n\r\nfalse\r\n";
+        (request.contains(on), request.contains(off))
+    };
+    assert_eq!(
+        requests.iter().map(|r| vad(r)).collect::<Vec<_>>(),
+        [(true, false), (false, true), (false, true)]
+    );
+}
+
+#[test]
+fn recording_that_is_no_wav_does_not_go_to_the_whisper_server() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    whisper_cli(dir.path(), r#"echo " Hello.""#);
+    let utterance = dir.path().join("1.wav");
+    fs::write(&utterance, "RIFF\0\0\0\0AVI and the rest").expect("write");
+    let socket = dir.path().join("hear.sock");
+    // Asked, it would hold the run until it times out
+    let _listener = UnixListener::bind(&socket).expect("bind");
+    let hearing = Hearing {
+        timeout: Duration::from_secs(1),
+        warm: Some(Arc::new(Warm::new(socket))),
+        ..hearing(dir.path())
+    };
+    let lines = RefCell::new(Vec::new());
+    let (heard, runs) = hear_whole(&hearing, &utterance, &lines);
+    assert_eq!(heard.text, "Hello.");
+    assert_eq!(runs.whisper.len(), 1, "{runs:?}");
+    assert_eq!(lines.into_inner(), Vec::<String>::new());
+}
+
+#[test]
+fn whisper_server_that_answers_late_has_the_whole_time() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    script(dir.path(), "whisper-cli", "exit 1");
+    let utterance = dir.path().join("1.wav");
+    fs::write(&utterance, WAV).expect("write");
+    let socket = dir.path().join("hear.sock");
+    let verbose = include_bytes!("fixtures/whisper/verbose.json");
+    let server = server_with(&socket, json_reply("200 OK", verbose), || {
+        thread::sleep(Duration::from_millis(1200));
+    });
+    let hearing = Hearing {
+        timeout: Duration::from_secs(2),
+        warm: Some(Arc::new(Warm::new(socket))),
+        ..hearing(dir.path())
+    };
+    let lines = RefCell::new(Vec::new());
+    let (heard, runs) = hear_whole(&hearing, &utterance, &lines);
+    server.join().expect("server");
+    assert_eq!(heard.text, "Read this. [\u{2026} 12 s] Now go.");
+    assert_eq!(runs.whisper.len(), 1, "{runs:?}");
+    assert!(!runs.whisper[0].1);
+    assert_eq!(lines.into_inner(), Vec::<String>::new());
+}
+
+#[test]
+fn whisper_server_that_times_out_fails_the_run_and_a_short_one_is_not_left_alone() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    whisper_cli(dir.path(), r#"echo " Hello.""#);
+    let utterance = dir.path().join("1.wav");
+    fs::write(&utterance, WAV).expect("write");
+    let socket = dir.path().join("hear.sock");
+    let listener = UnixListener::bind(&socket).expect("bind");
+    let hearing = Hearing {
+        timeout: Duration::from_secs(1),
+        warm: Some(Arc::new(Warm::new(socket.clone()))),
+        ..hearing(dir.path())
+    };
+    let lines = RefCell::new(Vec::new());
+    let started = Instant::now();
+    let err = voice::whisper(&hearing, &utterance, "model", "fi", "", true, &|line| {
+        lines.borrow_mut().push(line.to_owned());
+    })
+    .expect_err("times out");
+    assert_eq!(err.to_string(), "the whisper server timed out");
+    assert!(started.elapsed() >= Duration::from_secs(1));
+    assert_eq!(
+        lines.borrow()[..],
+        ["error: whisper server: the whisper server timed out; whisper-cli hears until it answers"]
+    );
+    drop(listener);
+    fs::remove_file(&socket).expect("remove");
+    let verbose = include_bytes!("fixtures/whisper/verbose.json");
+    let server = voice_server(&socket, json_reply("200 OK", verbose));
+    let (heard, runs) = hear_whole(&hearing, &utterance, &lines);
+    assert_eq!(heard.text, "Read this. [\u{2026} 12 s] Now go.");
+    assert_eq!(runs.whisper.len(), 1);
+    server.join().expect("server");
+}
+
+#[test]
+fn whisper_server_that_hears_another_run_sends_this_one_to_whisper_cli_at_once() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    whisper_cli(dir.path(), r#"echo " Hello.""#);
+    let utterances = ["1.wav", "2.wav"].map(|name| dir.path().join(name));
+    for utterance in &utterances {
+        fs::write(utterance, WAV).expect("write");
+    }
+    let socket = dir.path().join("hear.sock");
+    let warm = Arc::new(Warm::new(socket.clone()));
+    let hearing = || Hearing {
+        warm: Some(Arc::clone(&warm)),
+        ..hearing(dir.path())
+    };
+    let (asked, got) = std::sync::mpsc::channel();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let verbose = include_bytes!("fixtures/whisper/verbose.json");
+    // Held until the second run is heard, 3 s at most
+    let server = server_with(&socket, json_reply("200 OK", verbose), move || {
+        asked.send(()).expect("asked");
+        wait.recv_timeout(Duration::from_secs(3)).ok();
+    });
+    thread::scope(|scope| {
+        let first = scope.spawn(|| {
+            let lines = RefCell::new(Vec::new());
+            let heard = hear_whole(&hearing(), &utterances[0], &lines);
+            (heard, lines.into_inner())
+        });
+        got.recv().expect("the first run asked");
+        let lines = RefCell::new(Vec::new());
+        let started = Instant::now();
+        let (heard, runs) = hear_whole(&hearing(), &utterances[1], &lines);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(heard.text, "Hello.");
+        assert_eq!(runs.whisper.len(), 1, "{runs:?}");
+        assert!(!runs.whisper[0].1);
+        assert_eq!(lines.into_inner(), Vec::<String>::new());
+        go.send(()).ok();
+        let ((heard, _), lines) = first.join().expect("first");
+        assert_eq!(heard.text, "Read this. [\u{2026} 12 s] Now go.");
+        assert_eq!(lines, Vec::<String>::new());
+    });
+    server.join().expect("server");
 }
 
 #[test]
@@ -1051,28 +1409,62 @@ fn speech_wav(ms: u32) -> Vec<u8> {
 /// A voice server on `socket` that answers one request with `reply`; the
 /// request it got.
 fn voice_server(socket: &Path, reply: Vec<u8>) -> thread::JoinHandle<String> {
+    server_with(socket, reply, || {})
+}
+
+/// A server on `socket` that runs `before` once it has the whole request,
+/// then answers it with `reply`; the request it got.
+fn server_with(
+    socket: &Path,
+    reply: Vec<u8>,
+    before: impl FnOnce() + Send + 'static,
+) -> thread::JoinHandle<String> {
     let listener = UnixListener::bind(socket).expect("bind");
     thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("accept");
-        let mut request = Vec::new();
-        let mut buf = [0; 4096];
-        loop {
-            let n = stream.read(&mut buf).expect("read");
-            request.extend_from_slice(&buf[..n]);
-            let text = String::from_utf8_lossy(&request);
-            let whole = text.split_once("\r\n\r\n").is_some_and(|(head, body)| {
-                head.lines()
-                    .find_map(|l| l.strip_prefix("Content-Length: "))
-                    .and_then(|n| n.parse::<usize>().ok())
-                    .is_none_or(|n| n == body.len())
-            });
-            if n == 0 || whole {
-                break;
-            }
-        }
+        let request = request_of(&mut stream);
+        before();
         stream.write_all(&reply).expect("write");
-        String::from_utf8(request).expect("utf-8")
+        request
     })
+}
+
+/// A server on `socket` that answers a request with each of `replies` in
+/// turn; the requests it got.
+fn server_each(socket: &Path, replies: Vec<Vec<u8>>) -> thread::JoinHandle<Vec<String>> {
+    let listener = UnixListener::bind(socket).expect("bind");
+    thread::spawn(move || {
+        replies
+            .iter()
+            .map(|reply| {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let request = request_of(&mut stream);
+                stream.write_all(reply).expect("write");
+                request
+            })
+            .collect()
+    })
+}
+
+/// The whole request on `stream`.
+fn request_of(stream: &mut std::os::unix::net::UnixStream) -> String {
+    let mut request = Vec::new();
+    let mut buf = [0; 4096];
+    loop {
+        let n = stream.read(&mut buf).expect("read");
+        request.extend_from_slice(&buf[..n]);
+        let text = String::from_utf8_lossy(&request);
+        let whole = text.split_once("\r\n\r\n").is_some_and(|(head, body)| {
+            head.lines()
+                .find_map(|l| l.strip_prefix("Content-Length: "))
+                .and_then(|n| n.parse::<usize>().ok())
+                .is_none_or(|n| n == body.len())
+        });
+        if n == 0 || whole {
+            break;
+        }
+    }
+    String::from_utf8(request).expect("utf-8")
 }
 
 fn http(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {

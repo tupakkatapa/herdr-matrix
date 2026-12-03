@@ -134,16 +134,16 @@ in
     assert (service speaks).Unit.Wants == [ "herdr-matrix-models.service" ];
     assert lib.hasInfix "ffmpeg" (path speaks) && !(lib.hasInfix "whisper" (path speaks));
     assert !(lib.hasInfix "audiocpp" (path speaks));
-    assert lib.elem "\"HERDR_MATRIX_SPEAK_SOCKET=%t/herdr-matrix/speak.sock\"" (service speaks).Service.Environment;
+    assert lib.elem "\"HERDR_MATRIX_SPEAK_SOCKET=%t/herdr-matrix/speak/speak.sock\"" (service speaks).Service.Environment;
     assert unit.Unit.After == [ "herdr-matrix-models.service" ] && unit.Unit.Wants == unit.Unit.After;
     assert unit.Service.Restart == "always" && unit.Service.RestartSec == 10;
     assert unit.Service.RestartSteps == 5 && unit.Service.RestartMaxDelaySec == "5min";
     assert unit.Service.RestartPreventExitStatus == 3 && unit.Install.WantedBy == [ "default.target" ];
     assert unit.Service.Environment == [ "GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1" ];
     # Confined: no network, the file system read-only, no home but the
-    # model files and the socket's directory, no device but the GPU
+    # model files and the socket's own directory, no device but the GPU
     assert removeAttrs unit.Service [ "ExecStart" "Environment" "Restart" "RestartSec" "RestartSteps" "RestartMaxDelaySec" "RestartPreventExitStatus" ] == {
-      ExecStartPre = "+${pkgs.coreutils}/bin/mkdir -p -m 0700 %t/herdr-matrix";
+      ExecStartPre = "+${pkgs.coreutils}/bin/mkdir -p -m 0700 %t/herdr-matrix %t/herdr-matrix/speak";
       PrivateUsers = true;
       PrivateNetwork = true;
       RestrictAddressFamilies = "AF_UNIX";
@@ -153,7 +153,7 @@ in
       PrivateTmp = true;
       PrivateDevices = true;
       DeviceAllow = "char-drm rw";
-      BindPaths = [ "%t/herdr-matrix" "-/dev/dri" ];
+      BindPaths = [ "%t/herdr-matrix/speak" "-/dev/dri" ];
       BindReadOnlyPaths = [ "-${voice}" "-${model}" ];
     };
     assert lib.getName default.package == "audio-cpp" && default.threads == 8;
@@ -169,7 +169,7 @@ in
       XDG_RUNTIME_DIR=$PWD/run ${unit.Service.ExecStart} > said || status=$?
       test "$status" = 3
       test "$(cat said)" = ${lib.escapeShellArg "${voice} is missing; herdr-matrix-models did not download it"}
-      test -d run/herdr-matrix
+      test "$(stat -c %a run/herdr-matrix/speak)" = 700
       mkdir -p c/herdr/models
       touch c/herdr/models/${voiceName}
       status=0
@@ -178,7 +178,7 @@ in
       test "$(cat said)" = ${lib.escapeShellArg "c/herdr/models/${modelName} is missing; herdr-matrix-models did not download it"}
       touch c/herdr/models/${modelName}
       XDG_RUNTIME_DIR=$PWD/run ${local.Service.ExecStart} > argv
-      test "$(sed 2d argv)" = "$(printf '%s\n' --config --host "unix:$PWD/run/herdr-matrix/speak.sock" --no-ui --backend vulkan)"
+      test "$(sed 2d argv)" = "$(printf '%s\n' --config --host "unix:$PWD/run/herdr-matrix/speak/speak.sock" --no-ui --backend vulkan)"
       jq -e '. == {"threads": 8, "lazy_load": false, "models": [{"id": "phonon", "family": "gradium_phonon",
         "path": "c/herdr/models/${modelName}", "task": "tts", "mode": "offline",
         "default_request_options": {"voice_embedding_file": "c/herdr/models/${voiceName}"}}]}' \
@@ -232,6 +232,154 @@ in
       speak ok
       test "$status" = 0
       test "$(cat backends)" = vulkan
+      touch $out
+    '';
+  # The warm whisper: by default only with calls. On, the socket for the
+  # bot, and the server once the model is there, with the VAD model and the
+  # GPU when set. Confined as the voice server, with the loopback of its own
+  # network for socat; the GPU only with `gpuDevice`. A download starts it
+  # again. An end of the server's own is no missing model, also on a GPU
+  # that fails. It starts nothing in the host's network. The socket is only
+  # the user's
+  module-hear =
+    let
+      empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+      hash = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+      model = "c/herdr/models/${empty}-ggml.bin";
+      vad = "c/herdr/models/${empty}-silero.bin";
+      # Prints its arguments, one per line, and ends with `$GPU` on a GPU,
+      # else with `$STATUS`
+      whisper = pkgs.writeShellScriptBin "whisper-server" ''
+        printf '%s\n' "$@"
+        case " $* " in *" -dev "*) exit "''${GPU:-0}" ;; esac
+        exit "''${STATUS:-0}"
+      '';
+      helper = pkgs.writeShellScriptBin "herdr-matrix-call" "";
+      call = { enable = true; package = helper; livekitServiceUrl = "https://rtc.example.org/livekit/jwt"; };
+      withHearing = transcribe: settings: eval {
+        xdg.configHome = "c";
+        programs.herdr = {
+          enable = true;
+          matrix = matrix // settings // {
+            transcribe = {
+              enable = true;
+              package = whisper;
+              model = { url = "https://e.org/ggml.bin"; inherit hash; };
+              vad = { url = "https://e.org/silero.bin"; inherit hash; };
+            } // transcribe;
+          };
+        };
+      };
+      calls = withHearing { } { inherit call; };
+      cold = withHearing { keepLoaded = false; } { inherit call; };
+      messages = withHearing { } { };
+      gpu = withHearing { keepLoaded = true; gpuDevice = 1; vad = null; } { };
+      unit = config: config.systemd.user.services.herdr-matrix-hear;
+      socket = "\"HERDR_MATRIX_WHISPER_SOCKET=%t/herdr-matrix/hear/hear.sock\"";
+      hears = config: config.systemd.user.services ? herdr-matrix-hear;
+      fetch = config: config.systemd.user.services.herdr-matrix-models.Service.ExecStart;
+      # Outside the unit's namespaces, with the directory as its argument
+      pre = config: builtins.match "[+](/nix/store/[^ ]*-herdr-matrix-hear-pre) %t/herdr-matrix/hear" (unit config).Service.ExecStartPre;
+      confined = {
+        PrivateUsers = true;
+        PrivateNetwork = true;
+        RestrictAddressFamilies = "AF_UNIX AF_INET";
+        NoNewPrivileges = true;
+        ProtectSystem = "strict";
+        ProtectHome = "tmpfs";
+        PrivateTmp = true;
+        PrivateDevices = true;
+      };
+      policy = [ "ExecStart" "Restart" "RestartSec" "RestartSteps" "RestartMaxDelaySec" "RestartPreventExitStatus" "ExecStartPre" ];
+      unused = "programs.herdr.matrix.transcribe.* is set but transcribe.enable is false: transcription is off. Set programs.herdr.matrix.transcribe.enable = true.";
+    in
+    assert holds
+      {
+        calls-default = calls.programs.herdr.matrix.transcribe.keepLoaded;
+        messages-default = !messages.programs.herdr.matrix.transcribe.keepLoaded;
+        calls-unit = hears calls;
+        calls-socket = lib.elem socket (service calls).Service.Environment;
+        cold-no-unit = !(hears cold) && !(lib.elem socket (service cold).Service.Environment);
+        messages-no-unit = !(hears messages) && !(lib.elem socket (service messages).Service.Environment);
+        gpu-unit = hears gpu && lib.elem socket (service gpu).Service.Environment;
+        unit-after-models = (unit calls).Unit.After == [ "herdr-matrix-models.service" ] && (unit calls).Unit.Wants == (unit calls).Unit.After;
+        unit-pre = pre calls != null && pre gpu != null;
+        unit-restarts = lib.getAttrs [ "Restart" "RestartSec" "RestartSteps" "RestartMaxDelaySec" "RestartPreventExitStatus" ] (unit calls).Service == {
+          Restart = "always";
+          RestartSec = 10;
+          RestartSteps = 5;
+          RestartMaxDelaySec = "5min";
+          RestartPreventExitStatus = 3;
+        };
+        unit-installed = (unit calls).Install.WantedBy == [ "default.target" ];
+        unit-confined = removeAttrs (unit calls).Service policy == confined // {
+          BindPaths = [ "%t/herdr-matrix/hear" ];
+          BindReadOnlyPaths = [ "-${model}" "-${vad}" ];
+        };
+        gpu-confined = removeAttrs (unit gpu).Service policy == confined // {
+          DeviceAllow = "char-drm rw";
+          BindPaths = [ "%t/herdr-matrix/hear" "-/dev/dri" ];
+          BindReadOnlyPaths = [ "-${model}" ];
+        };
+        off-warns = (eval { programs.herdr = { enable = true; matrix = matrix // { transcribe.keepLoaded = true; }; }; }).warnings == [ unused ];
+        calls-ok = ok calls && ok gpu;
+      };
+    pkgs.runCommand "herdr-matrix-module-hear" { } ''
+      grep -qF -- "restart --no-block herdr-matrix-hear.service" ${fetch calls}
+      if grep -qF herdr-matrix-hear ${fetch cold}; then exit 1; fi
+      # The pre-start makes the directories and writes the inode of the
+      # network namespace it runs in: the host's
+      ${lib.removePrefix "+" (lib.head (lib.splitString " " (unit calls).Service.ExecStartPre))} "$PWD/run/herdr-matrix/hear"
+      test "$(stat -c %a run/herdr-matrix run/herdr-matrix/hear)" = "$(printf '700\n700')"
+      here=$(stat -Lc %i /proc/self/ns/net)
+      test "$(cat run/herdr-matrix/hear/host-net)" = "$here"
+      # The socat of a run is left listening; the next one takes its socket
+      hear() {
+        status=0
+        XDG_RUNTIME_DIR=$PWD/run STATUS=$2 GPU=$3 "$1" > said || status=$?
+      }
+      calls=${(unit calls).Service.ExecStart}
+      gpu=${(unit gpu).Service.ExecStart}
+      argv() {
+        printf '%s\n' -m ${model} -t "$(nproc)" --host 127.0.0.1 --port 8080 "$@"
+      }
+      hear "$calls" 0 0
+      test "$status" = 3
+      test "$(cat said)" = ${lib.escapeShellArg "${model} is missing; herdr-matrix-models did not download it"}
+      mkdir -p c/herdr/models
+      touch ${model}
+      # This build's network is the one the pre-start saw: as a unit that
+      # systemd could not give one of its own
+      hear "$calls" 0 0
+      test "$status" = 3
+      test "$(cat said)" = "the unit shares the network of the host: systemd could not give it one of its own, so whisper-server does not start"
+      rm run/herdr-matrix/hear/host-net
+      hear "$calls" 0 0
+      test "$status" = 3
+      test "$(tail -n 1 said)" = "the network of the host is not known, so whisper-server does not start"
+      # Another namespace than the one the pre-start saw
+      echo 1 > run/herdr-matrix/hear/host-net
+      hear "$calls" 0 0
+      test "$status" = 0
+      test "$(cat said)" = "$(argv -vm ${vad})"
+      for _ in $(seq 50); do
+        [ -S run/herdr-matrix/hear/hear.sock ] && break
+        sleep 0.1
+      done
+      test "$(stat -c %a run/herdr-matrix/hear/hear.sock)" = 600
+      hear "$calls" 3 0
+      test "$status" = 1
+      hear "$gpu" 0 0
+      test "$status" = 0
+      test "$(cat said)" = "$(argv -dev 1)"
+      # A GPU start that fails restarts, never on the CPU: whisper-cli
+      # hears meanwhile
+      hear "$gpu" 0 3
+      test "$status" = 1
+      test "$(cat said)" = "$(argv -dev 1)"
+      hear "$gpu" 0 134
+      test "$status" = 1
+      test "$(cat said)" = "$(argv -dev 1)"
       touch $out
     '';
   # VAD and unsure marks: without the VAD model and with the marks, the

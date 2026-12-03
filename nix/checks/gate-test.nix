@@ -74,7 +74,7 @@ let
         ports=/run/user/1000/herdr-matrix/ports
         [ "$(find /run/user -maxdepth 4)" = "$(printf '%s\n' /run/user{,/1000{,/herdr-matrix{,/ports{,/bare}}}})" ] || fail "runtime: $(find /run/user)"
         [ "$(curl -sS --retry 5 --retry-connrefused --retry-delay 1 http://127.0.0.1:11434/answer)" = "from the model" ] || fail "no answer"
-        never curl -sS -m 2 http://127.0.0.1:8080/answer
+        never curl -sS -m 2 http://127.0.0.1:8081/answer
         never touch $ports/bare/made
         [ "$(cat "$state/models.json")" = '{"providers":{}}' ] || fail "models.json"
         never tee -a "$state/models.json" </dev/null
@@ -191,6 +191,33 @@ let
 
     HTTPServer(("127.0.0.1", 8008), Homeserver).serve_forever()
   '';
+  # A whisper-server of a few lines: on 127.0.0.1:8080 in the network of its
+  # unit, where nothing listens outside
+  whisperServer = pkgs.writeShellScriptBin "whisper-server" ''
+    exec ${pkgs.python3.interpreter} ${pkgs.writeText "whisper-server.py" ''
+      import json
+      from http.server import BaseHTTPRequestHandler, HTTPServer
+
+
+      class Whisper(BaseHTTPRequestHandler):
+          def do_POST(self):
+              body = self.rfile.read(int(self.headers["Content-Length"]))
+              heard = self.path == "/inference" and b'name="file"' in body
+              segment = {"text": " heard in the unit", "start": 0.0, "end": 1.0}
+              data = json.dumps({"segments": [segment]} if heard else {"error": "no file"}).encode()
+              self.send_response(200 if heard else 400)
+              self.send_header("Content-Type", "application/json")
+              self.send_header("Content-Length", str(len(data)))
+              self.end_headers()
+              self.wfile.write(data)
+
+
+      HTTPServer(("127.0.0.1", 8080), Whisper).serve_forever()
+    ''}
+  '';
+  # The name of a model of `hash` at `url`, as the module stores it
+  hash = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+  modelName = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855-ggml.bin";
 in
 pkgs.testers.runNixOSTest {
   name = "herdr-matrix-gate";
@@ -198,6 +225,7 @@ pkgs.testers.runNixOSTest {
     imports = [ module homeManager ];
     users.users.alice.isNormalUser = true;
     users.users.bob.isNormalUser = true;
+    home-manager.users.alice.xdg.configHome = "/home/alice/.config";
     home-manager.users.alice.programs.herdr = {
       enable = true;
       matrix = {
@@ -210,6 +238,13 @@ pkgs.testers.runNixOSTest {
           enable = true;
           tokenFile = "/run/gate-token";
         };
+        transcribe = {
+          enable = true;
+          keepLoaded = true;
+          package = whisperServer;
+          model = { url = "https://e.org/ggml.bin"; inherit hash; };
+          vad = null;
+        };
         agents = {
           bare = {
             cwd = "/home/alice/bare";
@@ -218,7 +253,7 @@ pkgs.testers.runNixOSTest {
               enable = true;
               program = [ "${probe}" ];
               files."models.json" = pkgs.writeText "models.json" (builtins.toJSON { providers = { }; });
-              allow = { network = false; sendFiles = false; react = false; ports."11434" = "127.0.0.1:8080"; };
+              allow = { network = false; sendFiles = false; react = false; ports."11434" = "127.0.0.1:8081"; };
             };
           };
           nora = {
@@ -251,18 +286,22 @@ pkgs.testers.runNixOSTest {
       };
     };
     # As Home Manager's NixOS module installs `home.packages`, and alice's
-    # user units of `allow.ports`, for a user manager that runs from boot
+    # user units of `allow.ports` and the whisper server, for a user manager
+    # that runs from boot. The whisper server starts by hand, once its
+    # model is there
     users.users.alice.packages = config.home-manager.users.alice.home.packages;
     users.users.alice.linger = true;
     systemd.user =
       let
         units = config.home-manager.users.alice.systemd.user;
         ports = lib.filterAttrs (name: _: lib.hasPrefix "herdr-matrix-port-" name);
+        services = lib.filterAttrs (name: _: lib.hasPrefix "herdr-matrix-port-" name || name == "herdr-matrix-hear");
       in
       {
         sockets = lib.mapAttrs (_: u: { unitConfig = u.Unit; socketConfig = u.Socket; wantedBy = u.Install.WantedBy; }) (ports units.sockets);
-        services = lib.mapAttrs (_: u: { unitConfig = u.Unit; serviceConfig = u.Service; }) (ports units.services);
+        services = lib.mapAttrs (_: u: { unitConfig = u.Unit; serviceConfig = u.Service; }) (services units.services);
       };
+    environment.systemPackages = [ pkgs.curl ];
     home-manager.users.bob = { };
     systemd.services.homeserver = {
       wantedBy = [ "multi-user.target" ];
@@ -271,7 +310,7 @@ pkgs.testers.runNixOSTest {
     # The model of the agent `bare`, reached only through its port
     systemd.services.model = {
       wantedBy = [ "multi-user.target" ];
-      serviceConfig.ExecStart = "${pkgs.python3.interpreter} -m http.server 8080 --bind 127.0.0.1 --directory ${pkgs.writeTextDir "answer" "from the model"}";
+      serviceConfig.ExecStart = "${pkgs.python3.interpreter} -m http.server 8081 --bind 127.0.0.1 --directory ${pkgs.writeTextDir "answer" "from the model"}";
     };
   };
   testScript = ''
@@ -310,7 +349,7 @@ pkgs.testers.runNixOSTest {
     machine.succeed(
         "sudo -u alice sh -c 'umask 077 && mkdir -p ~/bare ~/nora ~/mia ~/olga ~/.config/herdr ~/.cache/herdr-matrix/prompts && echo s > ~/secret'"
     )
-    machine.wait_for_open_port(8080)
+    machine.wait_for_open_port(8081)
     machine.wait_for_unit("herdr-matrix-port-bare-11434.socket", "alice")
     launcher = "/etc/profiles/per-user/alice/bin/herdr-matrix-agent-bare bare 2>&1"
     unset = machine.fail(f"sudo -u alice {launcher}")
@@ -350,5 +389,27 @@ pkgs.testers.runNixOSTest {
     assert linked.strip().endswith("probed linked"), linked
     machine.succeed("systemctl cat herdr-matrix-gate-alice.nora.socket herdr-matrix-gate-alice.mia.socket")
     machine.fail("systemctl cat herdr-matrix-gate-alice.bare.socket")
+
+    # The whisper server in its confined unit, in a network namespace of its
+    # own, reached only through its socket
+    machine.succeed("sudo -u alice sh -c 'mkdir -p ~/.config/herdr/models && touch ~/.config/herdr/models/${modelName}'")
+    status, out = machine.systemctl("start herdr-matrix-hear", "alice")
+    assert status == 0, out
+    sock = "/run/user/1000/herdr-matrix/hear/hear.sock"
+    machine.wait_until_succeeds(f"test -S {sock}")
+    machine.succeed("printf 'RIFF\\0\\0\\0\\0WAVE' > /tmp/hear.wav && chmod 0644 /tmp/hear.wav")
+    post = f"curl -sf --unix-socket {sock} -F file=@/tmp/hear.wav http://localhost/inference"
+    heard = machine.wait_until_succeeds(f"sudo -u alice {post}")
+    assert json.loads(heard)["segments"][0]["text"] == " heard in the unit", heard
+    pid = machine.succeed("pgrep -u alice -f whisper-server.py").strip()
+    unit_net = machine.succeed(f"readlink /proc/{pid}/ns/net").strip()
+    host_net = machine.succeed("readlink /proc/1/ns/net").strip()
+    assert unit_net != host_net, (unit_net, host_net)
+    # 7: curl could not connect
+    status, out = machine.execute("curl -sS -F file=@/tmp/hear.wav http://127.0.0.1:8080/inference")
+    assert status == 7, (status, out)
+    machine.fail(f"sudo -u bob {post}")
+    modes = machine.succeed(f"stat -c %a /run/user/1000/herdr-matrix/hear {sock}")
+    assert modes.split() == ["700", "600"], modes
   '';
 }

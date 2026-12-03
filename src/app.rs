@@ -5,6 +5,7 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -15,7 +16,7 @@ use crate::helper::{self, Calls};
 use crate::inbox::{self, Prompt, Reaction, Upload};
 use crate::matrix::{Api as _, As, Http, SyncThreads, post_json};
 use crate::state::Store;
-use crate::voice::{self, Hearing, Speaker, Speaking, Transcriber};
+use crate::voice::{self, Hearing, Speaker, Speaking, Transcriber, Warm};
 use crate::worker::Worker;
 use crate::{Error, Result};
 
@@ -44,6 +45,8 @@ pub struct Settings {
     pub vad: Option<PathBuf>,
     /// Mark the words that whisper.cpp is unsure of
     pub mark_unsure: bool,
+    /// The unix socket of whisper-server, which keeps the model loaded
+    pub whisper_socket: Option<PathBuf>,
     /// The unix socket of the audio.cpp server that speaks
     pub speak_socket: Option<PathBuf>,
     pub agents: Vec<AgentSettings>,
@@ -81,6 +84,7 @@ impl fmt::Debug for Settings {
             .field("gpu", &self.gpu)
             .field("vad", &self.vad)
             .field("mark_unsure", &self.mark_unsure)
+            .field("whisper_socket", &self.whisper_socket)
             .field("speak_socket", &self.speak_socket)
             .field("agents", &self.agents)
             .field("workspace", &self.workspace)
@@ -253,6 +257,9 @@ pub fn settings(env: &dyn Fn(&str) -> Option<String>) -> Result<Settings> {
             .filter(|path| !path.is_empty())
             .map(PathBuf::from),
         mark_unsure: flag("HERDR_MATRIX_WHISPER_MARK_UNSURE")?,
+        whisper_socket: env("HERDR_MATRIX_WHISPER_SOCKET")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from),
         speak_socket: env("HERDR_MATRIX_SPEAK_SOCKET")
             .filter(|path| !path.is_empty())
             .map(PathBuf::from),
@@ -394,11 +401,15 @@ pub fn from_env(env: &dyn Fn(&str) -> Option<String>, wake: &Sender<()>) -> Resu
     if let Some((model, language)) = s.whisper {
         let work = deps.files.join("hear");
         let (gpu, vad, mark_unsure) = (s.gpu, s.vad, s.mark_unsure);
+        // One for the call's thread and the bot's: the server hears one run
+        // at a time
+        let warm = s.whisper_socket.map(|socket| Arc::new(Warm::new(socket)));
         let hearing = move || Hearing {
             gpu,
             vad: vad.clone(),
             mark_unsure,
             work: work.clone(),
+            warm: warm.clone(),
             ..Hearing::default()
         };
         let log = Rc::clone(&log);
@@ -993,27 +1004,33 @@ mod tests {
     }
 
     #[test]
-    fn vocabulary_and_vad_are_paths_unless_empty() {
+    fn vocabulary_vad_and_whisper_socket_are_paths_unless_empty() {
         let dir = TempDir::new();
         let env = env(
             dir.path(),
             &[
                 ("HERDR_MATRIX_WHISPER_VOCABULARY", "/run/words".into()),
                 ("HERDR_MATRIX_WHISPER_VAD", "/m/silero.bin".into()),
+                ("HERDR_MATRIX_WHISPER_SOCKET", "/run/hear.sock".into()),
             ],
         );
         let s = settings(&|k| env.get(k).cloned()).expect("settings");
         assert_eq!(s.vocabulary.as_deref(), Some(Path::new("/run/words")));
         assert_eq!(s.vad.as_deref(), Some(Path::new("/m/silero.bin")));
+        assert_eq!(
+            s.whisper_socket.as_deref(),
+            Some(Path::new("/run/hear.sock"))
+        );
         let env = self::env(
             dir.path(),
             &[
                 ("HERDR_MATRIX_WHISPER_VOCABULARY", String::new()),
                 ("HERDR_MATRIX_WHISPER_VAD", String::new()),
+                ("HERDR_MATRIX_WHISPER_SOCKET", String::new()),
             ],
         );
         let s = settings(&|k| env.get(k).cloned()).expect("settings");
-        assert_eq!((s.vocabulary, s.vad), (None, None));
+        assert_eq!((s.vocabulary, s.vad, s.whisper_socket), (None, None, None));
     }
 
     #[test]
