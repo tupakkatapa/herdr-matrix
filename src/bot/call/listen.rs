@@ -385,8 +385,9 @@ impl Bot {
     /// the new one: after an attach, a new agent, or one that ended. An
     /// agent missing from the listing ended once it is missing for a
     /// while, as an own chat ends: it is missing for a moment while it
-    /// restarts or herdr restores its session.
-    pub(in crate::bot) fn keyword_follows_the_agent(&mut self) {
+    /// restarts or herdr restores its session. An `attach` of the owner
+    /// changes it at once.
+    pub(in crate::bot) fn keyword_follows_the_agent(&mut self, attach: bool) {
         if self.call_mode() == Listen::Open {
             return;
         }
@@ -402,7 +403,7 @@ impl Bot {
                 window.missing = None;
                 continue;
             }
-            if window.agent.as_ref().is_some_and(|pane| !listed(pane)) {
+            if !attach && window.agent.as_ref().is_some_and(|pane| !listed(pane)) {
                 let (polls, since) = window.missing.get_or_insert((0, now));
                 *polls += 1;
                 if *polls < GONE_POLLS || !due(now, *since, GONE_AFTER) {

@@ -1953,7 +1953,7 @@ impl Bot {
                 Some(why) => self.leave_call(&room, why),
                 None => {
                     self.music_follows_the_call();
-                    self.keyword_follows_the_agent();
+                    self.keyword_follows_the_agent(false);
                     self.speech_lost(&room, now);
                     self.say_held(&room);
                     self.deliver_kept(&room, now);

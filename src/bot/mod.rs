@@ -796,7 +796,7 @@ impl Bot {
         self.attached_name = Some((a.pane_id.clone(), a.name.clone()));
         self.save()?;
         self.music_follows_the_call();
-        self.keyword_follows_the_agent();
+        self.keyword_follows_the_agent(true);
         self.nick();
         Ok(())
     }

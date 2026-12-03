@@ -446,6 +446,23 @@ fn agent_missing_from_a_listing_keeps_its_keyword_until_it_is_gone() {
 }
 
 #[test]
+fn attach_while_the_agent_is_missing_sends_the_keyword_of_the_new_one_at_once() {
+    let (mut t, rtc) = in_keyword_call();
+    t.set("wB:p1", "idle");
+    t.herdr.remove("wA:p1");
+    t.poll();
+    t.sync();
+    let sent = listens(&rtc.borrow().sent).len();
+    t.tell("!attach repo-wB");
+    let listens = listens(&rtc.borrow().sent);
+    assert_eq!(listens.len(), sent + 1, "{listens:?}");
+    assert_eq!(
+        listens.last(),
+        Some(&json!({"listen": "keyword", "keyword": null}))
+    );
+}
+
+#[test]
 fn spotter_that_cannot_load_is_told_once_a_call() {
     let (mut t, rtc) = in_keyword_call();
     let said = voice(&mut t);
