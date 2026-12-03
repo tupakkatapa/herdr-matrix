@@ -887,3 +887,44 @@ fn answer_the_voice_failed_on_after_its_turn_opens_no_window_later() {
         rtc.borrow().sent
     );
 }
+
+/// In a call in keyword mode in the main chat, the owner calls in the own
+/// chat of its agent too: the helper of that call is the second one.
+fn in_two_keyword_calls() -> (T, Rc<RefCell<Rtc>>, herdr_matrix::state::Chat) {
+    let (mut t, rtc) = in_keyword_call();
+    let chat = t.spawn("wA:p1", "repo-wA");
+    t.event_in(Some(&chat), member("PHONE", &element()));
+    t.sync();
+    (t, rtc, chat)
+}
+
+/// The helper of the `n`th call heard the owner say `transcript` in the
+/// wav `<wav>.wav` of the last call's directory.
+fn heard_by(t: &mut T, rtc: &Rc<RefCell<Rtc>>, n: usize, wav: u32, transcript: &str) {
+    let path = super::dir(rtc).join(format!("{wav}.wav"));
+    fs::write(&path, b"RIFF").expect("write");
+    *t.transcript.borrow_mut() = transcript.into();
+    let line = json!({"event": "heard", "path": path, "ms": 1200});
+    rtc.borrow_mut().aside.push((n, line.to_string()));
+    t.sync();
+    t.advance(3.0);
+    t.sync();
+}
+
+#[test]
+fn open_said_in_one_call_is_refused_while_another_plays() {
+    // The call in the main chat played the sleep, or nothing
+    for played in [true, false] {
+        let (mut t, rtc, chat) = in_two_keyword_calls();
+        if played {
+            rtc.borrow_mut().aside.push((1, fixture("slept")));
+        }
+        t.sync();
+        t.advance(1.0);
+        heard_by(&mut t, &rtc, 2, 1, "Hey Nora, open microphone.");
+        let open = t.bot.state().listen == Listen::Open;
+        assert_eq!(open, !played, "{played}");
+        let refused = t.in_chat(&chat).iter().any(|m| m == NOT_QUIET);
+        assert_eq!(refused, played, "{played}: {:?}", t.in_chat(&chat));
+    }
+}

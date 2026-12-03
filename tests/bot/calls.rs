@@ -50,6 +50,9 @@ struct Rtc {
     posts: Vec<(String, Value)>,
     started: Vec<Value>,
     lines: Vec<String>,
+    /// Lines that only one helper writes, by the number of its start,
+    /// from 1
+    aside: Vec<(usize, String)>,
     sent: Vec<Value>,
     running: bool,
     stopped: usize,
@@ -130,12 +133,17 @@ enum Joins {
 /// A helper as the real one goes: it writes `joined` once it is in the
 /// room, else an error and exits; it says a file after it played it,
 /// unless a Hush came first; it writes `left` when it stops.
-struct FakeHelper(Rc<RefCell<Rtc>>);
+struct FakeHelper(Rc<RefCell<Rtc>>, usize);
 
 impl Helper for FakeHelper {
     fn lines(&mut self) -> Vec<String> {
         let mut rtc = self.0.borrow_mut();
         let mut lines = std::mem::take(&mut rtc.lines);
+        let (mine, aside): (Vec<_>, Vec<_>) = std::mem::take(&mut rtc.aside)
+            .into_iter()
+            .partition(|(n, _)| *n == self.1);
+        rtc.aside = aside;
+        lines.extend(mine.into_iter().map(|(_, line)| line));
         let played = std::mem::take(&mut rtc.playing);
         lines.extend(played.into_iter().map(|path| line(&Event::Said { path })));
         lines
@@ -192,15 +200,16 @@ fn calls_on(t: &mut T, service: &str) -> Rc<RefCell<Rtc>> {
             rtc.lines.clear();
             rtc.playing.clear();
             rtc.running = true;
+            let n = rtc.started.len();
             match rtc.joins.clone() {
-                Joins::Yes => rtc.lines.push(fixture("joined")),
+                Joins::Yes => rtc.aside.push((n, fixture("joined"))),
                 Joins::Fails(message) => {
                     rtc.lines.push(line(&Event::Error { message }));
                     rtc.running = false;
                 }
                 Joins::Never => {}
             }
-            Ok(Box::new(FakeHelper(starts.clone())) as Box<dyn Helper>)
+            Ok(Box::new(FakeHelper(starts.clone(), n)) as Box<dyn Helper>)
         }),
         keep: Box::new(move |id, user| {
             let keeper = Rc::new(RefCell::new(Keeper {

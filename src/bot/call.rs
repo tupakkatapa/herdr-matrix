@@ -1675,6 +1675,23 @@ impl Bot {
         self.save_calls();
     }
 
+    /// Each span in which the bot played in a call, as [`Joined::outputs`]
+    /// says, of all calls and of those that ended while whisper hears
+    /// them: the mode is for all calls, and one call may hear another.
+    pub(super) fn outputs(&self) -> Vec<(f64, f64)> {
+        let ended = self
+            .rtc
+            .orphans
+            .iter()
+            .flat_map(|o| o.outputs.iter().copied());
+        self.rtc
+            .joined
+            .values()
+            .flat_map(Joined::outputs)
+            .chain(ended)
+            .collect()
+    }
+
     /// Removes the directory `dir` of the call at `at`; a failure is logged.
     fn remove_call_dir(&self, at: &str, dir: &Path) {
         if let Err(err) = files::remove_dir(dir) {
@@ -1708,8 +1725,12 @@ impl Bot {
         if self.music_refuses(&kept, orphan.music_of.as_deref(), agent.as_deref()) {
             self.log(&format!("{} call heard over the music", place(pane, room)));
             self.post_unheard(room, pane, text, music::OVER_MUSIC);
-        } else if !self.open_refused(pane, &kept, &orphan.outputs) {
-            self.deliver_heard(&kept.heard, pane);
+        } else {
+            let mut outputs = self.outputs();
+            outputs.extend(&orphan.outputs);
+            if !self.open_refused(pane, &kept, &outputs) {
+                self.deliver_heard(&kept.heard, pane);
+            }
         }
     }
 
@@ -2827,12 +2848,7 @@ impl Bot {
             ));
             return;
         }
-        let outputs = self
-            .rtc
-            .joined
-            .get(room)
-            .map(Joined::outputs)
-            .unwrap_or_default();
+        let outputs = self.outputs();
         if self.open_refused(pane.as_deref(), &kept, &outputs) || self.music_word(room, text) {
             return;
         }

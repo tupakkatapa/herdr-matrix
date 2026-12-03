@@ -274,7 +274,7 @@ impl Bot {
 
     /// In keyword mode, `kept`, what a call in the own chat of the agent in
     /// `pane`, or in the main chat, kept, asks to open the microphone, and
-    /// a span of `outputs`, what the bot played in the call, is near it, or
+    /// a span of `outputs`, what the bot played in the calls, is near it, or
     /// it has no keyword: the bot refuses, as the bot's own voice, or a
     /// voice that did not say the keyword, may not open it. True then.
     pub(super) fn open_refused(
