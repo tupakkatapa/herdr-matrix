@@ -23,10 +23,11 @@ use serde_json::{Value, json};
 use crate::herdr::{self, Agent, Herdr, RunHerdr, Status};
 use crate::kind::Turn;
 use crate::kind::{self, Kind, Unread};
-use crate::matrix::{Api as _, As, Matrix};
+use crate::matrix::{Api as _, As, Matrix, SYNC_WAIT, Syncs};
 use crate::render::{EVENT_MAX, chunks, cut, escape, md, plain, screen_size, size};
 use crate::state::{self, Away, Chat, State, Store, Thread};
 use crate::voice::{Audio, Heard, Runs};
+use crate::worker::Jobs;
 use crate::{Error, Result, files};
 
 pub use call::{DEVICE, LEAVE_DELAY, RESTART_EVERY, state_key};
@@ -57,8 +58,13 @@ const REPLY_HINT: &str = "Reply to this message to answer it, or !attach";
 /// Transaction ids kept for messages not yet out whole
 const TXNS_KEPT: usize = 100;
 pub const POLL_EVERY: Duration = Duration::from_secs(3);
-/// The long poll while a turn is under way, when herdr is polled each tick
-const SYNC_TURN: Duration = Duration::from_millis(500);
+/// The shortest time between two ticks
+pub const MIN_TICK: Duration = Duration::from_millis(500);
+/// The longest time between two steps in a call
+pub const CALL_STEP: Duration = Duration::from_millis(100);
+/// The shortest wait for a step, so that what is due at once does not spin
+/// the loop
+const STEP_MIN: Duration = Duration::from_millis(10);
 /// A stage of a tick that takes longer has the journal log the stages
 const SLOW_STAGE: Duration = Duration::from_millis(500);
 /// The journal logs a slow tick once in this time at most
@@ -87,6 +93,12 @@ const FOLLOW_UP: Duration = Duration::from_mins(2);
 pub type Transcribe = Box<dyn Fn(&Path, bool) -> Result<(Heard, Runs)>>;
 /// A text spoken, as `Audio` asks, and its length in ms
 pub type Speak = Box<dyn Fn(&str, Audio) -> Result<(Vec<u8>, u64)>>;
+/// A sentence of a call spoken as a wav, its length in ms, and the seconds
+/// the voice took
+pub type Spoken = (Result<(Vec<u8>, u64)>, f64);
+/// What whisper heard in an utterance of a call, its runs, and the seconds
+/// it took
+pub type Transcript = (Result<(Heard, Runs)>, f64);
 /// What an agent did since the last prompt, read from its own record
 pub type Answer = Box<dyn FnMut(&kind::Ask) -> kind::Read>;
 
@@ -136,10 +148,16 @@ pub struct Deps {
     pub sleep: Box<dyn Fn(Duration)>,
     pub answer: Answer,
     pub transcribe: Option<Transcribe>,
+    /// Hears the utterances of a call on a thread of its own, the wav at
+    /// each path; none hears them in the step, with `transcribe`
+    pub hear: Option<Box<dyn Jobs<PathBuf, Transcript>>>,
     /// True while the transcriber can hear: its model is there
     pub hear_ready: Box<dyn Fn() -> bool>,
     /// Speaks the last message of a turn that a voice message started
     pub speak: Option<Speak>,
+    /// Makes the sentences of a call on a thread of its own; none makes
+    /// them in the step, with `speak`
+    pub voice: Option<Box<dyn Jobs<String, Spoken>>>,
     /// True while the voice can speak
     pub speak_ready: Box<dyn Fn() -> bool>,
     /// A line of the journal
@@ -185,8 +203,10 @@ impl Default for Deps {
                 Box::new(move |ask| records.read(ask))
             },
             transcribe: None,
+            hear: None,
             hear_ready: Box::new(|| true),
             speak: None,
+            voice: None,
             speak_ready: Box::new(|| true),
             log: Box::new(|line| eprintln!("{line}")),
             files: std::env::temp_dir().join("herdr-matrix"),
@@ -203,6 +223,16 @@ impl Default for Deps {
             record: None,
         }
     }
+}
+
+/// How long the service loop waits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pace {
+    /// From the start of the last tick to the next
+    pub tick: Duration,
+    /// From now to the next step at most; a wake brings it sooner. None
+    /// for a step only at a wake
+    pub step: Option<Duration>,
 }
 
 /// Where a message goes: a screen after it and a line under that, the
@@ -309,9 +339,9 @@ struct Turns {
     read: HashMap<String, kind::Read>,
     /// True during a tick
     ticking: bool,
-    /// The stages of the tick: each name, its time and the part of it that
-    /// is not slow, in seconds; and when the last one ended
-    stages: Vec<(&'static str, f64, f64)>,
+    /// The stages of the tick: each name and its time, in seconds; and
+    /// when the last one ended
+    stages: Vec<(&'static str, f64)>,
     lap: f64,
     /// When the journal last logged a slow tick, and the slow ticks since
     /// that it left out
@@ -419,6 +449,8 @@ impl<'a> Post<'a> {
 
 pub struct Bot {
     matrix: Box<dyn Matrix>,
+    /// The syncs, on threads of their own
+    syncs: Box<dyn Syncs>,
     deps: Deps,
     store: Store,
     state: State,
@@ -543,9 +575,16 @@ pub struct Bot {
 
 impl Bot {
     #[must_use]
-    pub fn new(matrix: Box<dyn Matrix>, store: Store, state: State, deps: Deps) -> Self {
+    pub fn new(
+        matrix: Box<dyn Matrix>,
+        syncs: Box<dyn Syncs>,
+        store: Store,
+        state: State,
+        deps: Deps,
+    ) -> Self {
         Self {
             matrix,
+            syncs,
             deps,
             store,
             statuses: None,
@@ -624,6 +663,11 @@ impl Bot {
     #[doc(hidden)]
     pub fn deps_mut(&mut self) -> &mut Deps {
         &mut self.deps
+    }
+
+    #[doc(hidden)]
+    pub fn set_syncs(&mut self, syncs: Box<dyn Syncs>) {
+        self.syncs = syncs;
     }
 
     /// Writes the state, whole or not at all.
@@ -813,14 +857,47 @@ impl Bot {
         ticked
     }
 
-    /// Ends the stage `name` of a tick, whose first `free` is not slow.
-    fn lap(&mut self, name: &'static str, free: Duration) {
+    /// The work between two ticks: of the calls, what their helpers wrote,
+    /// what was heard and made, and what is due; and when only syncs that
+    /// name no room came, those, so the next starts at once. A sync that
+    /// came empty sooner than `MIN_TICK` waits for the tick, so a server
+    /// that answers at once is not asked in a loop.
+    pub fn call_step(&mut self) {
+        let empty = self.syncs.came(Some(MIN_TICK)) && !self.syncs.came(None);
+        if !empty {
+            self.begin();
+            self.keep_calls();
+        } else if let Err(err) = self.sync() {
+            self.log(&format!("error: {err}"));
+        }
+    }
+
+    /// When the next tick and step come: a tick `MIN_TICK` after the last
+    /// while a sync came that failed or names a room, a turn is under way
+    /// or the bot is in a call, else `SYNC_WAIT` after it; a step
+    /// `CALL_STEP` apart in a call, and when what the owner said in it is
+    /// due, `STEP_MIN` from now at the soonest.
+    pub fn pace(&mut self) -> Pace {
+        let busy = self.syncs.came(None) || !self.state.pending.is_empty() || self.in_call();
+        let step = self.in_call().then_some(CALL_STEP);
+        Pace {
+            tick: if busy { MIN_TICK } else { SYNC_WAIT },
+            step: step
+                .into_iter()
+                .chain(self.heard_due())
+                .min()
+                .map(|step| step.max(STEP_MIN)),
+        }
+    }
+
+    /// Ends the stage `name` of a tick.
+    fn lap(&mut self, name: &'static str) {
         if !self.turns.ticking {
             return;
         }
         let now = self.now();
         let took = now - self.turns.lap;
-        self.turns.stages.push((name, took, free.as_secs_f64()));
+        self.turns.stages.push((name, took));
         self.turns.lap = now;
     }
 
@@ -828,12 +905,7 @@ impl Bot {
     /// `SLOW_EVERY` at most, with the count of slow ticks left out.
     fn log_slow_tick(&mut self) {
         let slow = SLOW_STAGE.as_secs_f64();
-        if !self
-            .turns
-            .stages
-            .iter()
-            .any(|(_, took, free)| took - free > slow)
-        {
+        if !self.turns.stages.iter().any(|(_, took)| *took > slow) {
             return;
         }
         let now = self.now();
@@ -856,7 +928,7 @@ impl Bot {
             .turns
             .stages
             .iter()
-            .map(|(name, took, _)| format!("{name}={:.0}", took * 1000.0))
+            .map(|(name, took)| format!("{name}={:.0}", took * 1000.0))
             .collect();
         self.log(&format!("slow tick: {}{skipped}", stages.join(" ")));
     }
@@ -864,22 +936,22 @@ impl Bot {
     /// The steps of `tick`.
     fn tick_steps(&mut self) -> Result<()> {
         self.start_calls();
-        self.lap("calls", Duration::ZERO);
+        self.lap("calls");
         if !self.profiled {
             self.profiled = self.retry("profile", RETRY_MAX, Self::profile);
         }
         self.onboard()?;
-        self.lap("onboard", Duration::ZERO);
+        self.lap("onboard");
         let synced = self.sync();
         self.hand_over_files();
-        self.lap("files", Duration::ZERO);
+        self.lap("files");
         synced?;
         if !self.retries.contains_key("poll")
             && let Err(err) = self.local()
         {
             self.log(&format!("error: prompts: {err}"));
         }
-        self.lap("local", Duration::ZERO);
+        self.lap("local");
         let now = self.now();
         let turn = !self.state.pending.is_empty() || !self.outside.is_empty();
         if self
@@ -897,13 +969,13 @@ impl Bot {
                 self.poll_listed(&agents)?;
             }
         }
-        self.lap("poll", Duration::ZERO);
+        self.lap("poll");
         if self.purged.is_none_or(|at| due(now, at, PURGE_EVERY)) {
             self.purged = Some(now);
             self.purge_files(now);
             self.prune_record(now);
         }
-        self.lap("purge", Duration::ZERO);
+        self.lap("purge");
         Ok(())
     }
 

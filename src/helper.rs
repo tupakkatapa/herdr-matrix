@@ -259,11 +259,12 @@ pub struct Process {
 }
 
 /// Starts `program` with `first` on its stdin. It gets no variable of the
-/// bot's environment but `KEPT`, so no Matrix token.
+/// bot's environment but `KEPT`, so no Matrix token. Each line it writes
+/// sends `wake`.
 ///
 /// # Errors
 /// When the program cannot be started or takes no input.
-pub fn spawn(program: &Path, first: &Join) -> Result<Box<dyn Helper>> {
+pub fn spawn(program: &Path, first: &Join, wake: Sender<()>) -> Result<Box<dyn Helper>> {
     let first = serde_json::to_string(first)?;
     let mut command = std::process::Command::new(program);
     command.env_clear();
@@ -301,6 +302,7 @@ pub fn spawn(program: &Path, first: &Join) -> Result<Box<dyn Helper>> {
                 if tx.send(line).is_err() {
                     break;
                 }
+                let _ = wake.send(());
             }
         });
     }
@@ -364,8 +366,9 @@ mod tests {
     }
 
     #[test]
-    fn helper_gets_its_first_line_then_quit() {
-        let mut helper = spawn(Path::new("cat"), &join()).expect("start");
+    fn helper_gets_its_first_line_then_quit_and_each_line_back_wakes_the_loop() {
+        let (wake, woken) = mpsc::channel();
+        let mut helper = spawn(Path::new("cat"), &join(), wake).expect("start");
         assert!(helper.running());
         helper
             .send(&Command::Say("/d/say-1.wav".into()))
@@ -392,6 +395,11 @@ mod tests {
             "quit",
         ];
         assert_eq!(got, lines.map(fixture));
+        for line in lines {
+            woken
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|_| panic!("no wake for {line}"));
+        }
     }
 
     #[test]
@@ -521,7 +529,7 @@ mod tests {
     /// open for writing until its exec, and Linux refuses to run it then.
     fn start(program: &Path, first: &Join) -> Box<dyn Helper> {
         for _ in 0..100 {
-            match spawn(program, first) {
+            match spawn(program, first, mpsc::channel().0) {
                 Err(crate::Error::Io(err))
                     if err.kind() == std::io::ErrorKind::ExecutableFileBusy =>
                 {

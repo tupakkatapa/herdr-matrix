@@ -8,11 +8,13 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use crate::fakes::{
-    BOT, Call, FakeMatrix, OWNER, PERMISSION, T, answers, c, contents, fruit, last_msgtype, ready,
-    voices,
+    BOT, Call, FakeMatrix, OWNER, PERMISSION, T, WorkLog, answers, c, contents, fruit,
+    last_msgtype, ready, voices,
 };
 use herdr_matrix::Error;
-use herdr_matrix::bot::{DEVICE, LEAVE_DELAY, RESTART_EVERY, Record, state_key};
+use herdr_matrix::bot::{
+    CALL_STEP, DEVICE, LEAVE_DELAY, MIN_TICK, RESTART_EVERY, Record, state_key,
+};
 use herdr_matrix::helper::{
     Calls, Command, Event, Helper, Join, Keepalive, SILENCE, UNFINISHED_SILENCE,
 };
@@ -317,6 +319,27 @@ fn call_is_left_alone_while_calls_are_off() {
     assert_eq!(requests(&t, from), []);
     assert_eq!(t.new_msgs(), Vec::<String>::new());
     assert_eq!(t.log_lines(), Vec::<String>::new());
+}
+
+#[test]
+fn call_hears_and_speaks_only_by_its_threads() {
+    let mut t = T::new();
+    t.bot.deps_mut().hear = None;
+    calls_on(&mut t, SERVICE);
+    t.event_in(None, member("PHONE", &element()));
+    assert_eq!(
+        t.new_msgs(),
+        ["Joined the call, but I cannot hear you: set transcribe.enable."]
+    );
+    let mut t = T::new();
+    voice(&mut t);
+    t.bot.deps_mut().voice = None;
+    calls_on(&mut t, SERVICE);
+    t.event_in(None, member("PHONE", &element()));
+    assert_eq!(
+        t.new_msgs(),
+        ["Joined the call: I hear you; answers come as text only."]
+    );
 }
 
 #[test]
@@ -733,7 +756,7 @@ fn stranger_beside_the_owner_ends_the_call_whatever_the_count() {
 fn someone_else_in_the_call_stops_the_sentences_not_yet_sent() {
     let (mut t, rtc) = in_call();
     let lines = Rc::clone(&rtc);
-    t.bot.deps_mut().speak = Some(Box::new(move |_, _| {
+    t.speak_by(Box::new(move |_, _| {
         let crowded = json!({"event": "participants", "count": 2}).to_string();
         lines.borrow_mut().lines.push(crowded);
         Ok((b"wav".to_vec(), 1500))
@@ -1118,7 +1141,7 @@ fn delayed_leave_stays_put_off_while_whisper_takes_40_s() {
     let (matrix, clock, threads) = (t.matrix.clone(), t.clock.clone(), rtc.clone());
     let during = Rc::new(RefCell::new(Vec::new()));
     let kept = Rc::clone(&during);
-    t.bot.deps_mut().transcribe = Some(Box::new(move |_, _| {
+    t.hear_by(Box::new(move |_, _| {
         let before = restarts(&matrix);
         for _ in 0..4 {
             clock.set(clock.get() + RESTART_EVERY.as_secs_f64());
@@ -1430,9 +1453,11 @@ fn start_removes_the_files_of_earlier_calls() {
 
 // Hearing and speaking
 
-/// The directory of the first call's helper.
+/// The directory of the last helper's call.
 fn dir(rtc: &Rc<RefCell<Rtc>>) -> PathBuf {
-    PathBuf::from(rtc.borrow().started[0]["dir"].as_str().expect("a dir"))
+    let rtc = rtc.borrow();
+    let last = rtc.started.last().expect("a helper");
+    PathBuf::from(last["dir"].as_str().expect("a dir"))
 }
 
 /// The wav of the `n`th Say line the helper got, from 1.
@@ -1474,7 +1499,7 @@ fn heard(t: &mut T, rtc: &Rc<RefCell<Rtc>>, n: u32, transcript: &str) -> PathBuf
 fn voice(t: &mut T) -> Rc<RefCell<Vec<(String, Audio)>>> {
     let said = Rc::new(RefCell::new(Vec::new()));
     let kept = Rc::clone(&said);
-    t.bot.deps_mut().speak = Some(Box::new(move |text, audio| {
+    t.speak_by(Box::new(move |text, audio| {
         kept.borrow_mut().push((text.to_owned(), audio));
         Ok((b"wav".to_vec(), 1500))
     }));
@@ -1655,7 +1680,7 @@ fn key_alone_goes_at_once_while_a_choice_is_open() {
 fn what_was_heard_late_goes_in_the_same_look_once_due() {
     let (mut t, rtc) = in_call();
     let clock = t.clock.clone();
-    t.bot.deps_mut().transcribe = Some(Box::new(move |_, _| {
+    t.hear_by(Box::new(move |_, _| {
         clock.set(clock.get() + 2.0);
         Ok((
             Heard {
@@ -1748,12 +1773,490 @@ fn hang_up_gives_the_agent_what_was_heard_and_another_end_drops_it() {
     assert!(silent(&mut t, 5.0).is_empty());
 }
 
+/// The journal of `t` from now on, each line with the time of the clock.
+fn timed_log(t: &mut T) -> Rc<RefCell<Vec<(f64, String)>>> {
+    let lines = Rc::new(RefCell::new(Vec::new()));
+    let (kept, clock) = (Rc::clone(&lines), t.clock.clone());
+    t.bot.deps_mut().log = Box::new(move |line| kept.borrow_mut().push((clock.get(), line.into())));
+    lines
+}
+
+/// When the journal first had a line that holds `part`.
+fn logged_at(lines: &RefCell<Vec<(f64, String)>>, part: &str) -> Option<f64> {
+    let lines = lines.borrow();
+    lines
+        .iter()
+        .find(|(_, l)| l.contains(part))
+        .map(|(at, _)| *at)
+}
+
+/// The first tick of the run, which removes the files of the calls of an
+/// earlier run, as it comes before any call: the call's directory stays.
+fn first_tick(t: &mut T, rtc: &Rc<RefCell<Rtc>>) {
+    t.bot.tick().expect("tick");
+    fs::create_dir_all(dir(rtc)).expect("mkdir");
+}
+
+/// Runs the service loop on the test's clock until `until` seconds from
+/// now; `at` runs once the clock passed each of its times, in seconds from
+/// now. Each wait takes its whole time.
+fn serve(t: T, until: f64, at: &[(f64, &dyn Fn())]) -> T {
+    serve_waits(t, until, at).0
+}
+
+/// `serve`, and how many waits it had; it stops after 100 000.
+fn serve_waits(t: T, until: f64, at: &[(f64, &dyn Fn())]) -> (T, usize) {
+    let (clock, start) = (t.clock.clone(), t.now());
+    let t = RefCell::new(t);
+    let mut waits = 0;
+    herdr_matrix::app::serve(
+        &mut || t.borrow_mut().bot.tick(),
+        &mut || t.borrow_mut().bot.call_step(),
+        &mut || t.borrow_mut().bot.pace(),
+        &|_| {},
+        &mut |wait| {
+            waits += 1;
+            let before = clock.get() - start;
+            clock.set(clock.get() + wait.as_secs_f64());
+            let after = clock.get() - start;
+            for (_, run) in at.iter().filter(|(t, _)| (before..after).contains(t)) {
+                run();
+            }
+            after < until && waits < 100_000
+        },
+        &|| Duration::from_secs_f64(clock.get() - start),
+    );
+    (t.into_inner(), waits)
+}
+
+#[test]
+fn loop_does_not_spin_while_the_helper_is_down_and_what_was_heard_is_due() {
+    let (mut t, rtc) = in_call();
+    first_tick(&mut t, &rtc);
+    hear(&mut t, &rtc, 1, "Run the tests.");
+    t.advance(1.0);
+    assert_eq!(t.bot.heard_due(), Some(Duration::ZERO));
+    assert_eq!(t.bot.pace().step, Some(Duration::from_millis(10)));
+    t.advance(-1.0);
+    rtc.borrow_mut().running = false;
+    t.sync();
+    t.advance(1.0);
+    assert!(t.bot.pace().step >= Some(Duration::from_millis(10)));
+    let (_, waits) = serve_waits(t, 3.0, &[]);
+    assert!(waits <= 40, "{waits}");
+}
+
+#[test]
+fn helper_line_is_acted_on_while_a_sync_waits_long() {
+    let (mut t, rtc) = in_call();
+    let syncs = t.sync_threads(5.0);
+    let journal = timed_log(&mut t);
+    let start = t.now();
+    let hush = || rtc.borrow_mut().lines.push(fixture("hushed"));
+    serve(t, 6.0, &[(0.1, &hush)]);
+    let hushed = logged_at(&journal, "call hushed").expect("hushed");
+    assert!(hushed - start <= 0.2, "{}", hushed - start);
+    let taken = syncs.borrow().taken.first().map(|(_, at)| at - start);
+    assert!(taken.is_some_and(|at| at >= 5.0), "{taken:?}");
+}
+
+/// The bot makes the sentences of a call on a voice thread, `takes`
+/// seconds each, which fails on the sentence `fails`, by its count from 1;
+/// what the thread did.
+fn voice_thread_failing(t: &mut T, takes: f64, fails: Option<usize>) -> Rc<RefCell<WorkLog>> {
+    let count = Cell::new(0);
+    t.speak_by(Box::new(move |_, _| {
+        count.set(count.get() + 1);
+        if Some(count.get()) == fails {
+            return Err(Error::Tool("the voice server timed out".into()));
+        }
+        Ok((b"wav".to_vec(), 1500))
+    }));
+    t.voice_takes(takes)
+}
+
+/// `voice_thread_failing` that does not fail.
+fn voice_thread(t: &mut T, takes: f64) -> Rc<RefCell<WorkLog>> {
+    voice_thread_failing(t, takes, None)
+}
+
+/// The sentences the voice thread made.
+fn made(log: &RefCell<WorkLog>) -> Vec<String> {
+    log.borrow().jobs.iter().map(|j| j.0.clone()).collect()
+}
+
+/// The voice thread worked `secs` more, and the service loop stepped.
+fn step(t: &mut T, secs: f64) {
+    t.advance(secs);
+    t.bot.call_step();
+}
+
+#[test]
+fn answer_on_the_voice_thread_goes_a_sentence_at_a_time_as_each_is_made() {
+    let (mut t, rtc) = in_call();
+    let voiced = voice_thread(&mut t, 0.4);
+    heard(&mut t, &rtc, 1, "run the tests");
+    answers(&mut t, &[("u2", SENTENCES)]);
+    assert!(says(&rtc).is_empty());
+    let mut counts = Vec::new();
+    for _ in 0..3 {
+        t.clear_log();
+        step(&mut t, 0.4);
+        counts.push(says(&rtc).len());
+    }
+    assert_eq!(counts, [1, 2, 3]);
+    let wavs: Vec<Value> = (1..=3)
+        .map(|n| json!({"say": dir(&rtc).join(format!("say-{n}.wav"))}))
+        .collect();
+    assert_eq!(says(&rtc), wavs);
+    assert_eq!(made(&voiced).len(), 3);
+    let turn = t.log_lines().join("\n");
+    assert!(
+        turn.contains(" call turn: ") && turn.contains(" voice=400/1200 play=400 "),
+        "{turn}"
+    );
+}
+
+#[test]
+fn sentences_made_while_the_owner_speaks_wait_and_go_in_order_once_he_was_heard() {
+    let (mut t, rtc) = in_call();
+    voice_thread(&mut t, 0.4);
+    heard(&mut t, &rtc, 1, "run the tests");
+    answers(&mut t, &[("u2", SENTENCES)]);
+    step(&mut t, 0.4);
+    speaking(&mut t, &rtc);
+    step(&mut t, 0.8);
+    assert_eq!(says(&rtc).len(), 1);
+    hear(&mut t, &rtc, 2, "Okay.");
+    let wavs: Vec<Value> = (1..=3)
+        .map(|n| json!({"say": dir(&rtc).join(format!("say-{n}.wav"))}))
+        .collect();
+    assert_eq!(says(&rtc), wavs);
+}
+
+#[test]
+fn answer_hushed_while_the_voice_makes_it_goes_on_in_order_after_a_filler() {
+    let (mut t, rtc) = in_call();
+    voice_thread(&mut t, 0.4);
+    heard(&mut t, &rtc, 1, "run the tests");
+    answers(&mut t, &[("u2", SENTENCES)]);
+    step(&mut t, 0.4);
+    rtc.borrow_mut()
+        .lines
+        .extend([fixture("barge_in"), fixture("hushed")]);
+    t.sync();
+    hear(&mut t, &rtc, 2, "Mm-hm.");
+    let say = |n: u32| json!({"say": dir(&rtc).join(format!("say-{n}.wav"))});
+    assert_eq!(says(&rtc), [say(1), say(1)]);
+    step(&mut t, 0.4);
+    assert_eq!(says(&rtc), [say(1), say(1), say(2)]);
+    step(&mut t, 0.4);
+    assert_eq!(says(&rtc), [say(1), say(1), say(2), say(3)]);
+    assert!(t.new_msgs().is_empty());
+}
+
+#[test]
+fn words_over_the_answer_drop_the_sentences_the_voice_did_not_start() {
+    let (mut t, rtc) = in_call();
+    let voiced = voice_thread(&mut t, 0.4);
+    heard(&mut t, &rtc, 1, "run the tests");
+    answers(&mut t, &[("u2", SENTENCES)]);
+    step(&mut t, 0.4);
+    rtc.borrow_mut()
+        .lines
+        .extend([fixture("barge_in"), fixture("hushed")]);
+    t.sync();
+    hear(&mut t, &rtc, 2, "no, the other one");
+    assert_eq!(voiced.borrow().dropped.len(), 2);
+    step(&mut t, 2.0);
+    assert_eq!(made(&voiced).len(), 2);
+    assert_eq!(says(&rtc).len(), 1);
+    assert_eq!(t.new_msgs(), [SENTENCES]);
+    assert_eq!(last_msgtype(&t), "m.notice");
+    assert!(dir(&rtc).read_dir().expect("the dir").next().is_none());
+}
+
+#[test]
+fn speech_over_the_answer_that_whisper_cannot_hear_drops_it() {
+    let (mut t, rtc) = in_call();
+    voice(&mut t);
+    let wavs = answer_plays(&mut t, &rtc);
+    rtc.borrow_mut()
+        .lines
+        .extend([fixture("barge_in"), fixture("hushed")]);
+    t.sync();
+    t.hear_by(Box::new(|_, _| {
+        Err(Error::Tool("whisper-cli failed".into()))
+    }));
+    t.hearing_takes(0.5);
+    let wav = hear(&mut t, &rtc, 2, "");
+    assert!(wav.exists());
+    step(&mut t, 0.5);
+    assert!(!wav.exists());
+    assert!(wavs.iter().all(|wav| !wav.exists()));
+    assert_eq!(
+        t.new_msgs(),
+        [
+            SENTENCES,
+            "Could not hear what you said: whisper-cli failed"
+        ]
+    );
+    // The answer is not said again: only "I could not hear that." follows
+    let says = says(&rtc);
+    let answer: Vec<Value> = wavs.iter().map(|wav| json!({"say": wav})).collect();
+    assert_eq!((says.len(), &says[..3]), (4, &answer[..]));
+}
+
+#[test]
+fn hang_up_while_the_voice_makes_the_answer_drops_its_jobs_and_posts_it() {
+    let (mut t, rtc) = in_call();
+    let voiced = voice_thread(&mut t, 2.0);
+    heard(&mut t, &rtc, 1, "run the tests");
+    answers(&mut t, &[("u2", SENTENCES)]);
+    t.clear_log();
+    t.event_in(None, member("PHONE", &json!({})));
+    assert_eq!(voiced.borrow().dropped.len(), 3);
+    step(&mut t, 10.0);
+    assert!(made(&voiced).len() <= 1, "{:?}", made(&voiced));
+    assert!(says(&rtc).is_empty());
+    assert!(!t.log_lines().iter().any(|l| l.contains(" call turn: ")));
+    assert_eq!(t.new_msgs(), [SENTENCES]);
+    assert_eq!(last_msgtype(&t), "m.notice");
+}
+
+#[test]
+fn sentence_the_voice_thread_fails_drops_the_rest_and_the_chat_gets_the_answer() {
+    let (mut t, rtc) = in_call();
+    let voiced = voice_thread_failing(&mut t, 0.4, Some(2));
+    heard(&mut t, &rtc, 1, "run the tests");
+    answers(&mut t, &[("u2", SENTENCES)]);
+    step(&mut t, 0.8);
+    step(&mut t, 2.0);
+    assert_eq!(made(&voiced).len(), 3);
+    let sent = rtc.borrow().sent.clone();
+    assert_eq!(sent.len(), 3, "{sent:?}");
+    assert_eq!(sent[2], json!({"cue": "failed"}));
+    assert_eq!(
+        t.new_msgs(),
+        [
+            "Could not speak the answer: the voice server timed out",
+            SENTENCES
+        ]
+    );
+    assert_eq!(last_msgtype(&t), "m.text");
+    let error = format!("error: {} call say: the voice server timed out", t.room);
+    assert!(t.log_lines().contains(&error), "{:?}", t.log_lines());
+}
+
+/// The Say lines the helper got.
+fn says(rtc: &Rc<RefCell<Rtc>>) -> Vec<Value> {
+    let rtc = rtc.borrow();
+    rtc.sent
+        .iter()
+        .filter(|l| l["say"].is_string())
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn hush_is_acted_on_while_the_voice_makes_a_long_answer() {
+    let (mut t, rtc) = in_call();
+    first_tick(&mut t, &rtc);
+    let voiced = voice_thread(&mut t, 2.0);
+    heard(&mut t, &rtc, 1, "run the tests");
+    t.set("wA:p1", "working");
+    t.poll();
+    t.said("wA:p1", &[("u1", "old answer"), ("u2", SENTENCES)], None);
+    t.set("wA:p1", "idle");
+    let journal = timed_log(&mut t);
+    let start = t.now();
+    let hush = || {
+        rtc.borrow_mut()
+            .lines
+            .extend([fixture("barge_in"), fixture("hushed")]);
+    };
+    serve(t, 8.0, &[(1.2, &hush)]);
+    let hushed = logged_at(&journal, "call hushed").expect("hushed") - start;
+    assert!((1.2..=1.3).contains(&hushed), "{hushed}");
+    let jobs: Vec<(f64, f64)> = voiced
+        .borrow()
+        .jobs
+        .iter()
+        .map(|j| (j.1 - start, j.2 - start))
+        .collect();
+    let first = jobs.first().copied();
+    assert!(
+        first.is_some_and(|(began, done)| began < 1.2 && done > 1.3),
+        "{jobs:?}"
+    );
+    assert_eq!(jobs.len(), 3, "{jobs:?}");
+    assert!(says(&rtc).is_empty());
+}
+
+/// The bot hears the utterances of a call on a thread of its own, `takes`
+/// seconds each.
+fn hearing_thread(t: &mut T, takes: f64) {
+    t.hearing_takes(takes);
+}
+
+#[test]
+fn hush_is_acted_on_while_whisper_hears_an_utterance() {
+    let (mut t, rtc) = in_call();
+    first_tick(&mut t, &rtc);
+    hearing_thread(&mut t, 1.5);
+    *t.transcript.borrow_mut() = "Run the tests.".into();
+    let wav = dir(&rtc).join("1.wav");
+    fs::write(&wav, b"RIFF").expect("write");
+    let line = json!({"event": "heard", "path": wav, "ms": 1200});
+    rtc.borrow_mut().lines.push(line.to_string());
+    let journal = timed_log(&mut t);
+    let start = t.now();
+    let hush = || rtc.borrow_mut().lines.push(fixture("hushed"));
+    let t = serve(t, 5.0, &[(0.1, &hush)]);
+    let hushed = logged_at(&journal, "call hushed").expect("hushed") - start;
+    assert!(hushed <= 0.2, "{hushed}");
+    let heard = logged_at(&journal, "call heard 14").expect("heard") - start;
+    assert!(heard >= 1.5, "{heard}");
+    assert_eq!(t.prompts(), ["Run the tests."]);
+    assert!(!wav.exists());
+}
+
+#[test]
+fn kept_text_goes_once_whisper_heard_each_utterance_in_order() {
+    let (mut t, rtc) = in_call();
+    hearing_thread(&mut t, 2.0);
+    hear(&mut t, &rtc, 1, "Run the tests.");
+    hear(&mut t, &rtc, 2, " And the lints.");
+    t.advance(1.9);
+    t.bot.call_step();
+    assert!(t.prompts().is_empty());
+    assert_eq!(t.bot.heard_due(), None);
+    t.advance(0.1);
+    t.bot.call_step();
+    assert!(t.prompts().is_empty());
+    assert_eq!(t.bot.heard_due(), None);
+    t.advance(1.9);
+    t.bot.call_step();
+    assert!(t.prompts().is_empty());
+    t.advance(0.1);
+    t.bot.call_step();
+    assert_eq!(t.prompts(), ["Run the tests. And the lints."]);
+    // Both heard by the next look
+    let (mut t, rtc) = in_call();
+    hearing_thread(&mut t, 2.0);
+    hear(&mut t, &rtc, 1, "Run the tests.");
+    hear(&mut t, &rtc, 2, " And the lints.");
+    t.advance(4.0);
+    t.bot.call_step();
+    assert_eq!(t.prompts(), ["Run the tests. And the lints."]);
+}
+
+#[test]
+fn owner_who_hangs_up_while_whisper_hears_his_last_words_gives_them_to_the_agent() {
+    let (mut t, rtc) = in_call();
+    hearing_thread(&mut t, 2.0);
+    hear(&mut t, &rtc, 1, "run the tests");
+    t.event_in(None, member("PHONE", &json!({})));
+    assert!(t.prompts().is_empty());
+    t.advance(3.0);
+    t.bot.call_step();
+    assert_eq!(t.prompts(), ["run the tests"]);
+    // With what the bot kept before them, as one prompt
+    let (mut t, rtc) = in_call();
+    hearing_thread(&mut t, 0.5);
+    hear(&mut t, &rtc, 1, "Run the tests.");
+    t.advance(0.5);
+    t.bot.call_step();
+    hear(&mut t, &rtc, 2, " And the lints.");
+    t.event_in(None, member("PHONE", &json!({})));
+    assert!(t.prompts().is_empty());
+    t.advance(0.5);
+    t.bot.call_step();
+    assert_eq!(t.prompts(), ["Run the tests. And the lints."]);
+    assert!(!dir(&rtc).exists());
+}
+
+#[test]
+fn new_call_in_the_room_keeps_its_files_while_whisper_hears_the_last() {
+    let (mut t, rtc) = in_call();
+    hearing_thread(&mut t, 2.0);
+    let old = hear(&mut t, &rtc, 1, "run the tests");
+    let old_dir = dir(&rtc);
+    t.event_in(None, member("PHONE", &json!({})));
+    t.event_in(None, member("PHONE", &element()));
+    let new = dir(&rtc);
+    assert_ne!(new, old_dir);
+    let wav = new.join("1.wav");
+    fs::write(&wav, b"RIFF").expect("write");
+    t.advance(3.0);
+    t.bot.call_step();
+    assert_eq!(t.prompts(), ["run the tests"]);
+    assert!(wav.exists() && !old.exists() && !old_dir.exists());
+    t.advance(3.0);
+    t.bot.call_step();
+    assert_eq!(t.prompts(), ["run the tests"]);
+}
+
+#[test]
+fn call_that_ends_another_way_while_whisper_hears_posts_the_words_as_not_sent() {
+    let (mut t, rtc) = in_call();
+    hearing_thread(&mut t, 10.0);
+    hear(&mut t, &rtc, 1, "run the tests");
+    rtc.borrow_mut().running = false;
+    t.sync();
+    t.advance(3.0);
+    t.sync();
+    rtc.borrow_mut().running = false;
+    t.sync();
+    let left = format!("{} call left: the helper exited", t.room);
+    assert!(t.log_lines().contains(&left), "{:?}", t.log_lines());
+    t.start = t.matrix.sent().len();
+    t.advance(10.0);
+    t.bot.call_step();
+    assert_eq!(
+        t.new_msgs(),
+        [
+            "\u{1F5E3}\u{FE0F} run the tests",
+            "Not sent: the call ended."
+        ]
+    );
+    assert!(t.prompts().is_empty());
+}
+
+#[test]
+fn shutdown_waits_5_s_at_most_for_whisper_to_hear_the_last_words() {
+    let (mut t, rtc) = in_call();
+    hearing_thread(&mut t, 2.0);
+    hear(&mut t, &rtc, 1, "run the tests");
+    t.bot.shutdown();
+    assert_eq!(
+        t.new_msgs(),
+        [
+            "\u{1F5E3}\u{FE0F} run the tests",
+            "Not sent: the call ended."
+        ]
+    );
+    let (mut t, rtc) = in_call();
+    hearing_thread(&mut t, 30.0);
+    hear(&mut t, &rtc, 1, "run the tests");
+    let start = t.now();
+    t.bot.shutdown();
+    assert!(t.now() - start <= 5.1, "{}", t.now() - start);
+    assert_eq!(
+        t.new_msgs(),
+        ["I stopped before I heard the last words you said in the call."]
+    );
+    t.advance(30.0);
+    t.bot.call_step();
+    assert_eq!(t.new_msgs().len(), 1);
+}
+
 /// The owner said a prompt in the call: whisper takes 0.6 s and the voice
 /// 0.4 s a sentence.
 fn timed_call_turn() -> T {
     let (mut t, rtc) = in_call();
     let clock = t.clock.clone();
-    t.bot.deps_mut().transcribe = Some(Box::new(move |_, _| {
+    t.hear_by(Box::new(move |_, _| {
         clock.set(clock.get() + 0.6);
         let runs = Runs {
             convert: 30,
@@ -1770,7 +2273,7 @@ fn timed_call_turn() -> T {
         ))
     }));
     let clock = t.clock.clone();
-    t.bot.deps_mut().speak = Some(Box::new(move |_, _| {
+    t.speak_by(Box::new(move |_, _| {
         clock.set(clock.get() + 0.4);
         Ok((b"wav".to_vec(), 1500))
     }));
@@ -1876,15 +2379,21 @@ fn sync_wait(t: &T) -> String {
 }
 
 #[test]
-fn sync_in_a_call_is_short_and_ends_when_what_was_heard_is_due() {
+fn call_steps_each_100_ms_and_when_what_was_heard_is_due_and_the_sync_waits_long() {
     let (mut t, rtc) = in_call();
     t.sync();
-    assert_eq!(sync_wait(&t), "500");
+    assert_eq!(sync_wait(&t), "3000");
+    let pace = t.bot.pace();
+    assert_eq!((pace.tick, pace.step), (MIN_TICK, Some(CALL_STEP)));
     hear(&mut t, &rtc, 1, "Run the tests.");
     t.advance(0.6);
     t.sync();
-    assert_eq!(sync_wait(&t), "200");
+    assert_eq!(sync_wait(&t), "3000");
     assert_eq!(t.bot.heard_due(), Some(Duration::from_millis(200)));
+    t.advance(0.1);
+    assert_eq!(t.bot.pace().step, Some(CALL_STEP));
+    t.advance(0.05);
+    assert!(t.bot.pace().step < Some(CALL_STEP));
 }
 
 #[test]
@@ -1928,7 +2437,7 @@ fn prompt_and_first_sentence_go_before_the_chat_shows_them() {
     );
     let posted_at_speech = Rc::new(RefCell::new(Vec::new()));
     let (matrix, posted) = (t.matrix.clone(), Rc::clone(&posted_at_speech));
-    t.bot.deps_mut().speak = Some(Box::new(move |_, _| {
+    t.speak_by(Box::new(move |_, _| {
         posted
             .borrow_mut()
             .push(matrix.sent().iter().any(|m| m == "All tests pass."));
@@ -2112,7 +2621,7 @@ fn heard_noise_is_dropped() {
 #[test]
 fn call_without_a_transcriber_is_not_heard_and_says_so_once() {
     let (mut t, rtc) = in_call();
-    t.bot.deps_mut().transcribe = None;
+    t.no_hearing();
     let wavs = [1, 2].map(|n| heard(&mut t, &rtc, n, "run the tests"));
     assert!(wavs.iter().all(|w| !w.exists()));
     assert!(t.prompts().is_empty());
@@ -2635,7 +3144,7 @@ fn turn_started_elsewhere_by_an_agent_not_attached_says_nothing() {
 #[test]
 fn first_progress_the_voice_cannot_say_goes_to_the_chat() {
     let (mut t, rtc) = in_call();
-    t.bot.deps_mut().speak = Some(Box::new(|text, _| {
+    t.speak_by(Box::new(|text, _| {
         if text.starts_with("Let me") {
             return Err(Error::Tool("the voice server timed out".into()));
         }
@@ -2662,7 +3171,7 @@ fn barge_in_holds_the_sentences_not_yet_sent_until_the_helper_heard_it() {
         let (mut t, rtc) = in_call();
         let said = Rc::new(RefCell::new(0));
         let (count, lines) = (Rc::clone(&said), Rc::clone(&rtc));
-        t.bot.deps_mut().speak = Some(Box::new(move |_, _| {
+        t.speak_by(Box::new(move |_, _| {
             *count.borrow_mut() += 1;
             if *count.borrow() == at {
                 let line = r#"{"event":"barge_in"}"#.to_owned();
@@ -2776,7 +3285,7 @@ fn sentence_said_after_the_hush_is_not_said_again() {
 fn sentence_made_as_the_helper_hushes_waits() {
     let (mut t, rtc) = in_call();
     let lines = Rc::clone(&rtc);
-    t.bot.deps_mut().speak = Some(Box::new(move |_, _| {
+    t.speak_by(Box::new(move |_, _| {
         lines.borrow_mut().lines.push(fixture("hushed"));
         Ok((b"wav".to_vec(), 1500))
     }));
@@ -2820,7 +3329,7 @@ fn text_made_after_the_hush_was_written_is_kept() {
     let (mut t, rtc) = in_call();
     let made = Rc::new(RefCell::new(Vec::new()));
     let (kept, lines) = (Rc::clone(&made), Rc::clone(&rtc));
-    t.bot.deps_mut().speak = Some(Box::new(move |text, _| {
+    t.speak_by(Box::new(move |text, _| {
         kept.borrow_mut().push(text.to_owned());
         if text.starts_with("Pick") {
             let hush = [fixture("barge_in"), fixture("hushed")];
@@ -2873,7 +3382,7 @@ fn hush_that_nothing_decides_drops_the_answer() {
     let (mut t, rtc) = in_call();
     voice(&mut t);
     let wavs = answer_plays(&mut t, &rtc);
-    t.bot.deps_mut().transcribe = None;
+    t.no_hearing();
     let lines = [said_line(&wavs[0]), fixture("barge_in"), fixture("hushed")];
     rtc.borrow_mut().lines.extend(lines);
     t.sync();
@@ -3392,7 +3901,7 @@ fn hush_while_the_answer_is_made_stops_making_it() {
     let (mut t, rtc) = in_call();
     let made = Rc::new(RefCell::new(0));
     let (count, lines) = (Rc::clone(&made), Rc::clone(&rtc));
-    t.bot.deps_mut().speak = Some(Box::new(move |_, _| {
+    t.speak_by(Box::new(move |_, _| {
         *count.borrow_mut() += 1;
         // The helper said the first sentence, and hushed in the second
         if *count.borrow() == 3 {
@@ -3424,7 +3933,7 @@ fn hush_over_a_filler_makes_the_rest_it_did_not_make() {
     let (mut t, rtc) = in_call();
     let made = Rc::new(RefCell::new(Vec::new()));
     let (kept, lines) = (Rc::clone(&made), Rc::clone(&rtc));
-    t.bot.deps_mut().speak = Some(Box::new(move |text, _| {
+    t.speak_by(Box::new(move |text, _| {
         kept.borrow_mut().push(text.to_owned());
         if kept.borrow().len() == 1 {
             let mut rtc = lines.borrow_mut();
@@ -3586,7 +4095,7 @@ fn failed_sentence_drops_the_rest() {
     let (mut t, rtc) = in_call();
     let said = Rc::new(RefCell::new(0));
     let count = Rc::clone(&said);
-    t.bot.deps_mut().speak = Some(Box::new(move |_, _| {
+    t.speak_by(Box::new(move |_, _| {
         *count.borrow_mut() += 1;
         if *count.borrow() == 2 {
             return Err(Error::Tool("the voice server timed out".into()));
@@ -4231,7 +4740,7 @@ fn spoken_command_says_what_it_did() {
 fn whisper_that_fails_in_a_call_says_so_once_in_the_call_and_the_chat() {
     let (mut t, rtc) = in_call();
     let said = voice(&mut t);
-    t.bot.deps_mut().transcribe = Some(Box::new(|_, _| {
+    t.hear_by(Box::new(|_, _| {
         Err(Error::Tool("whisper-cli failed".into()))
     }));
     for n in 1..=2 {
@@ -4275,11 +4784,11 @@ fn line_the_voice_cannot_say_plays_the_failure_tone() {
     let (mut t, rtc) = in_call();
     heard(&mut t, &rtc, 1, "Away.");
     assert!(rtc.borrow().sent.is_empty());
-    t.bot.deps_mut().transcribe = Some(Box::new(|_, _| Err(Error::Tool("down".into()))));
+    t.hear_by(Box::new(|_, _| Err(Error::Tool("down".into()))));
     heard(&mut t, &rtc, 2, "Here.");
     assert_eq!(rtc.borrow().sent, [json!({"cue": "failed"})]);
     let (mut t, rtc) = in_call();
-    t.bot.deps_mut().speak = Some(Box::new(|_, _| Err(Error::Tool("down".into()))));
+    t.speak_by(Box::new(|_, _| Err(Error::Tool("down".into()))));
     heard(&mut t, &rtc, 1, "Away.");
     assert_eq!(
         rtc.borrow().sent,
@@ -4384,7 +4893,7 @@ fn join_says_what_works_in_the_call() {
         t.last_msg(),
         "Joined the call, but I cannot hear you yet: the model is still downloading."
     );
-    t.bot.deps_mut().transcribe = None;
+    t.no_hearing();
     t.event_in(None, member("PHONE", &json!({})));
     t.event_in(None, member("PHONE", &element()));
     assert_eq!(
@@ -4485,7 +4994,7 @@ fn answer_the_call_cannot_say_is_posted_and_notifies() {
     for voiced in [false, true] {
         let (mut t, rtc) = in_call();
         if voiced {
-            t.bot.deps_mut().speak = Some(Box::new(|_, _| {
+            t.speak_by(Box::new(|_, _| {
                 Err(Error::Tool("the voice server timed out".into()))
             }));
         }
@@ -4505,7 +5014,7 @@ fn answer_the_call_cannot_say_is_posted_and_notifies() {
 #[test]
 fn voice_that_fails_plays_the_failure_tone_and_says_so_once_a_call() {
     let (mut t, rtc) = in_call();
-    t.bot.deps_mut().speak = Some(Box::new(|_, _| {
+    t.speak_by(Box::new(|_, _| {
         Err(Error::Tool("the voice server timed out".into()))
     }));
     for (n, id) in [(1, "u2"), (2, "u3")] {
@@ -4683,7 +5192,7 @@ fn timed(text: &str, words: &[(&str, u64, u64)], pauses: &[(usize, u64)]) -> Hea
 /// A transcriber that hears each of `said` in turn.
 fn hears(t: &mut T, said: Vec<Heard>) {
     let said = RefCell::new(said.into_iter());
-    t.bot.deps_mut().transcribe = Some(Box::new(move |_, _| {
+    t.hear_by(Box::new(move |_, _| {
         let heard = said.borrow_mut().next().expect("something said");
         Ok((heard, Runs::default()))
     }));

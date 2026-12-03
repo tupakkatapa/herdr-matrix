@@ -349,6 +349,16 @@ impl Sync {
         })
     }
 
+    /// True when it names no room: nothing came before its wait ended.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.rooms.as_object().is_none_or(|kinds| {
+            kinds
+                .values()
+                .all(|rooms| rooms.as_object().is_none_or(serde_json::Map::is_empty))
+        })
+    }
+
     fn invites(&self) -> impl Iterator<Item = (&String, &Value)> {
         self.rooms
             .get("invite")

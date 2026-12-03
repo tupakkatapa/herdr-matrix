@@ -1,8 +1,9 @@
 //! Voice messages: whisper.cpp hears them, Phonon on audio.cpp speaks them.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -51,6 +52,7 @@ impl Default for Hearing {
 
 /// How the voice server's speech becomes a voice message: ffmpeg, by name
 /// on `PATH` unless set.
+#[derive(Clone)]
 pub struct Speaking {
     pub ffmpeg: PathBuf,
     /// How long the voice server and ffmpeg together may take
@@ -231,12 +233,14 @@ impl Rest {
 }
 
 /// Speaks by the voice server on a socket, by way of files at a path in a
-/// private directory.
+/// private directory. Its clones, on other threads too, leave a server
+/// that timed out alone together.
+#[derive(Clone)]
 pub struct Speaker {
     speaking: Speaking,
     socket: PathBuf,
     out: PathBuf,
-    rest: Cell<Rest>,
+    rest: Arc<Mutex<Rest>>,
 }
 
 impl Speaker {
@@ -246,8 +250,15 @@ impl Speaker {
             speaking,
             socket,
             out,
-            rest: Cell::new(Rest::default()),
+            rest: Arc::default(),
         }
+    }
+
+    /// The rest, also after a thread panicked while it held it.
+    fn rest(&self) -> std::sync::MutexGuard<'_, Rest> {
+        self.rest
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// `text` as [`speak`] says it. A voice server that timed out is left
@@ -257,7 +268,8 @@ impl Speaker {
     /// [`Error::Refused`] while the voice server is left alone; when the
     /// directory of the files cannot be made; else as [`speak`].
     pub fn speak(&self, text: &str, audio: Audio) -> Result<(Vec<u8>, u64)> {
-        if let Some(left) = self.rest.get().left(Instant::now()) {
+        let rest = *self.rest();
+        if let Some(left) = rest.left(Instant::now()) {
             return Err(Error::Refused(format!(
                 "the voice server did not answer in time; the bot tries it again in {} s",
                 left.as_secs_f64().ceil()
@@ -267,8 +279,8 @@ impl Speaker {
         let started = Instant::now();
         let spoken = speak(&self.speaking, &self.socket, text, &self.out, audio);
         let timed_out = spoken.is_err() && started.elapsed() >= self.speaking.timeout;
-        self.rest
-            .set(self.rest.get().after(Instant::now(), timed_out));
+        let mut rest = self.rest();
+        *rest = rest.after(Instant::now(), timed_out);
         spoken
     }
 }

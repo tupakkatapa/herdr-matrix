@@ -3,9 +3,9 @@
 use crate::fakes::{
     BOT, OWNER, T, c, contents, invite, last_msgtype, ms, msg, reply_to, workspaces_made,
 };
-use herdr_matrix::bot::{AgentSettings, To};
+use herdr_matrix::bot::{AgentSettings, MIN_TICK, Pace, To};
 use herdr_matrix::commands::command;
-use herdr_matrix::matrix::{TYPING_TIMEOUT, quote};
+use herdr_matrix::matrix::{SYNC_WAIT, TYPING_TIMEOUT, quote};
 use herdr_matrix::state::Away;
 use serde_json::json;
 use std::rc::Rc;
@@ -494,10 +494,16 @@ fn sync_waits(t: &T, from: usize) -> Vec<String> {
 }
 
 #[test]
-fn answer_posts_at_the_next_tick() {
+fn answer_posts_at_the_next_tick_which_comes_often_while_a_turn_is_under_way() {
     let mut t = T::new();
+    let idle = Pace {
+        tick: SYNC_WAIT,
+        step: None,
+    };
+    assert_eq!(t.bot.pace(), idle);
     t.prompted("Hello");
     let from = t.matrix.calls().len();
+    assert_eq!(t.bot.pace().tick, MIN_TICK);
     t.set("wA:p1", "working");
     t.bot.tick().expect("tick");
     t.said("wA:p1", &[("u1", "old answer"), ("u2", "Answer.")], None);
@@ -505,7 +511,8 @@ fn answer_posts_at_the_next_tick() {
     t.advance(0.5);
     t.bot.tick().expect("tick");
     assert_eq!(t.new_msgs(), ["Answer."]);
-    assert_eq!(sync_waits(&t, from), ["500", "500"]);
+    assert_eq!(sync_waits(&t, from), ["3000", "3000"]);
+    assert_eq!(t.bot.pace(), idle);
 }
 
 #[test]
@@ -528,27 +535,30 @@ fn tick_with_a_slow_stage_logs_each_stage() {
     );
 }
 
-/// Each sync of the bot takes its wait, and `more` seconds.
+/// What each sync of the bot brings takes the tick `more` seconds.
 fn sync_takes(t: &T, more: f64) {
     let clock = t.clock.clone();
-    t.matrix.0.borrow_mut().on_sync = Some(Rc::new(move |wait| {
-        clock.set(clock.get() + f64::from(u32::try_from(wait).expect("ms")) / 1000.0 + more);
+    t.matrix.0.borrow_mut().on_sync = Some(Rc::new(move |_| {
+        clock.set(clock.get() + more);
     }));
 }
 
 #[test]
-fn sync_that_takes_its_wait_is_not_slow() {
+fn sync_that_waits_on_its_thread_does_not_slow_the_tick() {
     let mut t = T::new();
     t.set("wA:p1", "idle");
-    sync_takes(&t, 0.0);
+    t.sync_threads(3.0);
     t.bot.tick().expect("tick");
+    t.advance(3.0);
     t.bot.tick().expect("tick");
     assert_eq!(t.log_lines(), Vec::<String>::new());
+    let mut t = T::new();
+    t.set("wA:p1", "idle");
     sync_takes(&t, 0.6);
     t.bot.tick().expect("tick");
     assert_eq!(
         t.log_lines(),
-        ["slow tick: calls=0 onboard=0 sync=3600 inbound=0 call=0 files=0 local=0 poll=0 purge=0"]
+        ["slow tick: calls=0 onboard=0 sync=600 inbound=0 call=0 files=0 local=0 poll=0 purge=0"]
     );
 }
 

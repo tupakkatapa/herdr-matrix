@@ -6,19 +6,19 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::bot::{AgentSettings, Bot, Deps, RESTART_EVERY, Record};
+use crate::bot::{AgentSettings, Bot, Deps, Pace, RESTART_EVERY, Record};
 use crate::commands::emoji;
 use crate::helper::{self, Calls};
 use crate::inbox::{self, Prompt, Reaction, Upload};
-use crate::matrix::{Api as _, As, Http, post_json};
+use crate::matrix::{Api as _, As, Http, SyncThreads, post_json};
 use crate::state::Store;
 use crate::voice::{self, Hearing, Speaker, Speaking, Transcriber};
+use crate::worker::Worker;
 use crate::{Error, Result};
 
-/// The shortest time between two ticks
-pub const MIN_TICK: Duration = Duration::from_millis(500);
 /// The longest wait after failures in a row
 const BACKOFF_MAX: Duration = Duration::from_mins(1);
 
@@ -362,11 +362,13 @@ fn echo_coupling(env: &dyn Fn(&str) -> Option<String>) -> Result<f64> {
 /// The bot as the service's environment sets it up. The
 /// `herdr-matrix-models` service fetches the whisper model, and until it is
 /// there, voice messages are refused; until the voice server listens, no
-/// answer is spoken.
+/// answer is spoken. The syncs, the lines of a call's helper, its voice
+/// and its whisper run on threads of their own, which send `wake` when
+/// they bring something.
 ///
 /// # Errors
 /// When a setting is missing or malformed, or the state cannot be read.
-pub fn from_env(env: &dyn Fn(&str) -> Option<String>) -> Result<Bot> {
+pub fn from_env(env: &dyn Fn(&str) -> Option<String>, wake: &Sender<()>) -> Result<Bot> {
     let s = settings(env)?;
     let mut deps = Deps {
         owner: s.owner,
@@ -390,11 +392,13 @@ pub fn from_env(env: &dyn Fn(&str) -> Option<String>) -> Result<Bot> {
         move |line| log(line)
     });
     if let Some((model, language)) = s.whisper {
-        let hearing = Hearing {
-            gpu: s.gpu,
-            vad: s.vad,
-            mark_unsure: s.mark_unsure,
-            work: deps.files.join("hear"),
+        let work = deps.files.join("hear");
+        let (gpu, vad, mark_unsure) = (s.gpu, s.vad, s.mark_unsure);
+        let hearing = move || Hearing {
+            gpu,
+            vad: vad.clone(),
+            mark_unsure,
+            work: work.clone(),
             ..Hearing::default()
         };
         let log = Rc::clone(&log);
@@ -403,26 +407,41 @@ pub fn from_env(env: &dyn Fn(&str) -> Option<String>) -> Result<Bot> {
             let model = model.clone();
             move || model.exists()
         });
-        let transcriber = Transcriber::new(hearing, model, language, s.vocabulary, move |line| {
+        let (calls, call_model, call_language) = (hearing.clone(), model.clone(), language.clone());
+        let vocabulary = s.vocabulary.clone();
+        deps.hear = Some(Box::new(Worker::spawn(
+            wake.clone(),
+            move || {
+                let transcriber = Transcriber::new(
+                    calls(),
+                    call_model.clone(),
+                    call_language.clone(),
+                    vocabulary.clone(),
+                    |line| eprintln!("{line}"),
+                );
+                move |path: PathBuf| {
+                    let started = Instant::now();
+                    let heard = transcriber.hear(&path, true);
+                    (heard, started.elapsed().as_secs_f64())
+                }
+            },
+            |why| (Err(Error::Tool(format!("whisper: {why}"))), 0.0),
+        )));
+        let transcriber = Transcriber::new(hearing(), model, language, s.vocabulary, move |line| {
             log(line);
         });
         deps.transcribe = Some(Box::new(move |path, whole| transcriber.hear(path, whole)));
     }
     if let Some(socket) = s.speak_socket {
-        let speaker = Speaker::new(
-            Speaking::default(),
-            socket.clone(),
-            deps.files.join("speech"),
-        );
-        deps.speak = Some(Box::new(move |text, audio| speaker.speak(text, audio)));
-        deps.speak_ready = Box::new(move || voice::ready(&socket));
+        speak_by(&mut deps, socket, wake);
     }
     if let (Some(program), Some(service)) = (s.call_helper, s.call_service) {
         let (homeserver, token) = (s.homeserver.clone(), s.token.clone());
+        let wake = wake.clone();
         deps.calls = Some(Calls {
             service,
             post: Box::new(post_json),
-            start: Box::new(move |first| helper::spawn(&program, first)),
+            start: Box::new(move |first| helper::spawn(&program, first, wake.clone())),
             keep: Box::new(move |id, user| {
                 let mut http = Http::new(&homeserver, &token);
                 let (id, user) = (id.to_owned(), user.map(str::to_owned));
@@ -439,10 +458,37 @@ pub fn from_env(env: &dyn Fn(&str) -> Option<String>) -> Result<Bot> {
     let state = store.load(&*deps.log)?;
     Ok(Bot::new(
         Box::new(Http::new(&s.homeserver, &s.token)),
+        Box::new(SyncThreads::http(&s.homeserver, &s.token, wake.clone())),
         store,
         state,
         deps,
     ))
+}
+
+/// Speaks by the voice server on `socket`: a voice message in the step,
+/// and the sentences of a call on a thread of its own, which sends `wake`
+/// after each.
+fn speak_by(deps: &mut Deps, socket: PathBuf, wake: &Sender<()>) {
+    let main = Speaker::new(
+        Speaking::default(),
+        socket.clone(),
+        deps.files.join("speech"),
+    );
+    let speaker = main.clone();
+    deps.voice = Some(Box::new(Worker::spawn(
+        wake.clone(),
+        move || {
+            let calls = speaker.clone();
+            move |sentence: String| {
+                let started = Instant::now();
+                let spoken = calls.speak(&sentence, voice::Audio::Wav);
+                (spoken, started.elapsed().as_secs_f64())
+            }
+        },
+        |why| (Err(Error::Tool(format!("voice: {why}"))), 0.0),
+    )));
+    deps.speak = Some(Box::new(move |text, audio| main.speak(text, audio)));
+    deps.speak_ready = Box::new(move || voice::ready(&socket));
 }
 
 /// The agent a prompt is for: the one a name or pane id names, or the
@@ -612,44 +658,70 @@ fn queue_owner(
 /// How often a nap looks whether to stop
 const NAP_STEP: Duration = Duration::from_millis(50);
 
-/// Sleeps for `wait`, or until `stop` is set; false once it is.
-pub fn nap(wait: Duration, stop: &AtomicBool) -> bool {
+/// Sleeps for `wait`, or until `woken` gets a wake or `stop` is set; false
+/// once it is.
+pub fn nap(wait: Duration, stop: &AtomicBool, woken: &Receiver<()>) -> bool {
     let until = Instant::now() + wait;
     while !stop.load(Ordering::SeqCst) {
         let left = until.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return true;
         }
-        std::thread::sleep(left.min(NAP_STEP));
+        match woken.recv_timeout(left.min(NAP_STEP)) {
+            Ok(()) => {
+                woken.try_iter().for_each(drop);
+                return !stop.load(Ordering::SeqCst);
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => std::thread::sleep(left.min(NAP_STEP)),
+        }
     }
     false
 }
 
-/// Ticks until `sleep` says stop, waiting longer after each failure in a
-/// row. A tick lasts `MIN_TICK` at least, or until the time `due` says.
+/// Ticks until `wait` says stop. Between two ticks it waits as `pace` says,
+/// and steps after each wait that the tick is not due at. After failures
+/// in a row the next tick waits longer; the steps go on. `clock` is the
+/// time since a fixed start.
 pub fn serve(
     tick: &mut dyn FnMut() -> Result<()>,
-    due: &dyn Fn() -> Option<Duration>,
+    step: &mut dyn FnMut(),
+    pace: &mut dyn FnMut() -> Pace,
     log: &dyn Fn(&str),
-    sleep: &mut dyn FnMut(Duration) -> bool,
+    wait: &mut dyn FnMut(Duration) -> bool,
+    clock: &dyn Fn() -> Duration,
 ) {
     let mut failures: u32 = 0;
     loop {
-        let started = Instant::now();
-        match tick() {
-            Ok(()) => failures = 0,
+        let started = clock();
+        let backoff = match tick() {
+            Ok(()) => {
+                failures = 0;
+                Duration::ZERO
+            }
             Err(err) => {
                 failures = failures.saturating_add(1);
                 log(&format!("error: {err}"));
-                let backoff = Duration::from_secs(1 << failures.min(6)).min(BACKOFF_MAX);
-                if !sleep(backoff) {
-                    return;
-                }
+                Duration::from_secs(1 << failures.min(6)).min(BACKOFF_MAX)
             }
-        }
-        let rest = MIN_TICK.saturating_sub(started.elapsed());
-        if !sleep(due().map_or(rest, |due| rest.min(due))) {
-            return;
+        };
+        let left = |pace: Pace| {
+            pace.tick
+                .max(backoff)
+                .saturating_sub(clock().saturating_sub(started))
+        };
+        loop {
+            let now = pace();
+            let until_tick = left(now);
+            if until_tick.is_zero() {
+                break;
+            }
+            if !wait(now.step.map_or(until_tick, |next| next.min(until_tick))) {
+                return;
+            }
+            if !left(pace()).is_zero() {
+                step();
+            }
         }
     }
 }
@@ -657,8 +729,9 @@ pub fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bot::MIN_TICK;
     use crate::testutil::TempDir;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
     use std::fs;
 
@@ -693,9 +766,10 @@ mod tests {
         );
         assert_eq!((s.whisper, s.own_chat_avatar, s.avatar), (None, None, None));
         assert_eq!((s.vad, s.mark_unsure), (None, true));
-        let bot = from_env(&|k| env.get(k).cloned()).expect("bot");
+        let bot = from_env(&|k| env.get(k).cloned(), &std::sync::mpsc::channel().0).expect("bot");
         assert!(bot.deps().transcribe.is_none() && bot.deps().own_chat_avatar.is_none());
         assert!(s.speak_socket.is_none() && bot.deps().speak.is_none());
+        assert!(bot.deps().voice.is_none() && bot.deps().hear.is_none());
         assert!(bot.deps().calls.is_none());
     }
 
@@ -709,7 +783,7 @@ mod tests {
                 ("HERDR_MATRIX_CALL_SERVICE", "https://rtc.e.org/jwt".into()),
             ],
         );
-        let bot = from_env(&|k| env.get(k).cloned()).expect("bot");
+        let bot = from_env(&|k| env.get(k).cloned(), &std::sync::mpsc::channel().0).expect("bot");
         let calls = bot.deps().calls.as_ref().expect("calls on");
         assert_eq!(calls.service, "https://rtc.e.org/jwt");
         let env = self::env(
@@ -726,7 +800,7 @@ mod tests {
             dir.path(),
             &[("HERDR_MATRIX_CALL_SERVICE", "https://rtc.e.org/jwt".into())],
         );
-        let bot = from_env(&|k| env.get(k).cloned()).expect("bot");
+        let bot = from_env(&|k| env.get(k).cloned(), &std::sync::mpsc::channel().0).expect("bot");
         assert!(bot.deps().calls.is_none());
         let env = self::env(
             dir.path(),
@@ -842,7 +916,7 @@ mod tests {
             Err("HERDR_MATRIX_RECORD_KEEP_DAYS needs HERDR_MATRIX_RECORD".into())
         );
         let env = env(dir.path(), &[("HERDR_MATRIX_RECORD", "/s/spoken".into())]);
-        let bot = from_env(&|k| env.get(k).cloned()).expect("bot");
+        let bot = from_env(&|k| env.get(k).cloned(), &std::sync::mpsc::channel().0).expect("bot");
         assert_eq!(bot.deps().record, kept(None).expect("kept"));
     }
 
@@ -864,7 +938,8 @@ mod tests {
             Some((model.display().to_string(), "en".to_owned()))
         );
         assert_eq!(s.own_chat_avatar.as_deref(), Some(Path::new("/pic.png")));
-        let bot = from_env(&|k| env.get(k).cloned()).expect("bot");
+        let bot = from_env(&|k| env.get(k).cloned(), &std::sync::mpsc::channel().0).expect("bot");
+        assert!(bot.deps().hear.is_some());
         let hear = bot.deps().transcribe.as_ref().expect("a transcriber");
         let err = hear(&dir.path().join("a.ogg"), false).expect_err("no model yet");
         assert!(err.to_string().contains("still downloading"), "{err}");
@@ -880,13 +955,14 @@ mod tests {
         );
         let s = settings(&|k| env.get(k).cloned()).expect("settings");
         assert_eq!(s.speak_socket.as_deref(), Some(socket.as_path()));
-        let bot = from_env(&|k| env.get(k).cloned()).expect("bot");
+        let bot = from_env(&|k| env.get(k).cloned(), &std::sync::mpsc::channel().0).expect("bot");
+        assert!(bot.deps().voice.is_some());
         let speak = bot.deps().speak.as_ref().expect("a speaker");
         let err = speak("Hello.", voice::Audio::Ogg).expect_err("no server yet");
         assert!(matches!(err, Error::Refused(_)), "{err}");
         assert!(err.to_string().contains("not ready"), "{err}");
         let env = self::env(dir.path(), &[("HERDR_MATRIX_SPEAK_SOCKET", String::new())]);
-        let bot = from_env(&|k| env.get(k).cloned()).expect("bot");
+        let bot = from_env(&|k| env.get(k).cloned(), &std::sync::mpsc::channel().0).expect("bot");
         assert!(bot.deps().speak.is_none());
     }
 
@@ -1016,7 +1092,7 @@ mod tests {
             dir.path(),
             &[("HERDR_MATRIX_OWN_CHAT_PREFIX", "false".into())],
         );
-        let bot = from_env(&|k| env.get(k).cloned()).expect("bot");
+        let bot = from_env(&|k| env.get(k).cloned(), &std::sync::mpsc::channel().0).expect("bot");
         assert!(!bot.deps().own_chat_prefix);
         assert_eq!(
             bot.deps().inbox.as_deref(),
@@ -1039,7 +1115,7 @@ mod tests {
             dir.path(),
             &[("HERDR_MATRIX_AGENTS", file.display().to_string())],
         );
-        let bot = from_env(&|k| env.get(k).cloned()).expect("bot");
+        let bot = from_env(&|k| env.get(k).cloned(), &std::sync::mpsc::channel().0).expect("bot");
         assert_eq!(
             bot.deps().agents,
             [
@@ -1131,7 +1207,7 @@ mod tests {
             dir.path(),
             &[("HERDR_MATRIX_AGENTS", file.display().to_string())],
         );
-        let bot = from_env(&|k| env.get(k).cloned()).expect("bot");
+        let bot = from_env(&|k| env.get(k).cloned(), &std::sync::mpsc::channel().0).expect("bot");
         let queues: Vec<Option<&Path>> = bot
             .deps()
             .agents
@@ -1282,10 +1358,10 @@ mod tests {
             dir.path(),
             &[("HERDR_MATRIX_WORKSPACE", "/srv/code".into())],
         );
-        let bot = from_env(&|k| env.get(k).cloned()).expect("bot");
+        let bot = from_env(&|k| env.get(k).cloned(), &std::sync::mpsc::channel().0).expect("bot");
         assert_eq!(bot.deps().workspace, Path::new("/srv/code"));
         let env = self::env(dir.path(), &[]);
-        let bot = from_env(&|k| env.get(k).cloned()).expect("bot");
+        let bot = from_env(&|k| env.get(k).cloned(), &std::sync::mpsc::channel().0).expect("bot");
         assert_eq!(bot.deps().workspace, dir.path().join("Workspace"));
     }
 
@@ -1344,7 +1420,7 @@ mod tests {
         let dir = TempDir::new();
         fs::create_dir(dir.path().join("matrix-state.json")).expect("mkdir");
         let env = env(dir.path(), &[]);
-        assert!(from_env(&|k| env.get(k).cloned()).is_err());
+        assert!(from_env(&|k| env.get(k).cloned(), &std::sync::mpsc::channel().0).is_err());
     }
 
     #[test]
@@ -1363,8 +1439,10 @@ mod tests {
             }
         };
         let lines = RefCell::new(Vec::new());
+        let clock = Cell::new(Duration::ZERO);
         let mut waits = Vec::new();
-        let mut sleep = |wait: Duration| {
+        let mut wait = |wait: Duration| {
+            clock.set(clock.get() + wait);
             if wait >= Duration::from_secs(1) {
                 waits.push(wait.as_secs());
             }
@@ -1372,47 +1450,95 @@ mod tests {
         };
         serve(
             &mut tick,
-            &|| None,
+            &mut || {},
+            &mut || Pace {
+                tick: MIN_TICK,
+                step: None,
+            },
             &|line| lines.borrow_mut().push(line.to_owned()),
-            &mut sleep,
+            &mut wait,
+            &|| clock.get(),
         );
         assert_eq!(waits, [2, 4, 2, 4, 8, 16, 32, 60, 60]);
         assert_eq!(lines.borrow()[0], "error: herdr: down");
     }
 
+    /// The ticks and steps of `serve` as `pace` and `woken` go, until
+    /// `until`, each at the time it came, in ms: a wait ends when its time
+    /// passed, or at the first time of `woken` within it.
+    fn run(failing: bool, pace: Pace, woken: &[u64], until: u64) -> (Vec<u64>, Vec<u64>) {
+        let clock = Cell::new(Duration::ZERO);
+        let ms = |d: Duration| u64::try_from(d.as_millis()).expect("ms");
+        let (ticks, steps) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
+        serve(
+            &mut || {
+                ticks.borrow_mut().push(ms(clock.get()));
+                if failing {
+                    Err(Error::Herdr("down".into()))
+                } else {
+                    Ok(())
+                }
+            },
+            &mut || steps.borrow_mut().push(ms(clock.get())),
+            &mut || pace,
+            &|_| {},
+            &mut |wait| {
+                let now = ms(clock.get());
+                let end = woken
+                    .iter()
+                    .copied()
+                    .find(|at| (now + 1..now + ms(wait)).contains(at))
+                    .unwrap_or(now + ms(wait));
+                clock.set(Duration::from_millis(end));
+                end < until
+            },
+            &|| clock.get(),
+        );
+        (ticks.into_inner(), steps.into_inner())
+    }
+
     #[test]
-    fn nap_ends_once_stop_is_set() {
+    fn tick_comes_as_the_pace_says_and_a_wake_steps_between() {
+        let idle = Pace {
+            tick: Duration::from_secs(3),
+            step: None,
+        };
+        let (ticks, steps) = run(false, idle, &[700, 1200], 6001);
+        assert_eq!(ticks, [0, 3000, 6000]);
+        assert_eq!(steps, [700, 1200]);
+    }
+
+    #[test]
+    fn steps_come_on_their_time_and_go_on_while_a_failed_tick_backs_off() {
+        let call = Pace {
+            tick: MIN_TICK,
+            step: Some(Duration::from_millis(100)),
+        };
+        let (ticks, steps) = run(false, call, &[], 1001);
+        assert_eq!(ticks, [0, 500, 1000]);
+        assert_eq!(steps, [100, 200, 300, 400, 600, 700, 800, 900]);
+        let (ticks, steps) = run(true, call, &[], 6001);
+        assert_eq!(ticks, [0, 2000, 6000]);
+        assert_eq!(steps.len(), 19 + 39, "{steps:?}");
+    }
+
+    #[test]
+    fn nap_ends_at_a_wake_or_once_stop_is_set() {
         let stop = AtomicBool::new(false);
+        let (wake, woken) = std::sync::mpsc::channel();
         let started = Instant::now();
-        assert!(nap(Duration::from_millis(60), &stop));
+        assert!(nap(Duration::from_millis(60), &stop, &woken));
         assert!(started.elapsed() >= Duration::from_millis(60));
+        for _ in 0..3 {
+            wake.send(()).expect("a wake");
+        }
+        let started = Instant::now();
+        assert!(nap(Duration::from_mins(1), &stop, &woken));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(woken.try_recv().is_err());
         stop.store(true, Ordering::SeqCst);
         let started = Instant::now();
-        assert!(!nap(Duration::from_mins(1), &stop));
+        assert!(!nap(Duration::from_mins(1), &stop, &woken));
         assert!(started.elapsed() < Duration::from_secs(1));
-    }
-
-    #[test]
-    fn good_tick_waits_out_the_shortest_tick() {
-        let mut waits = Vec::new();
-        let mut sleep = |wait: Duration| {
-            waits.push(wait);
-            waits.len() < 3
-        };
-        serve(&mut || Ok(()), &|| None, &|_| {}, &mut sleep);
-        assert_eq!(waits.len(), 3);
-        assert!(waits.iter().all(|w| *w > Duration::ZERO && *w <= MIN_TICK));
-    }
-
-    #[test]
-    fn tick_ends_when_something_is_due() {
-        let mut waits = Vec::new();
-        let mut sleep = |wait: Duration| {
-            waits.push(wait);
-            false
-        };
-        let due = || Some(Duration::from_millis(120));
-        serve(&mut || Ok(()), &due, &|_| {}, &mut sleep);
-        assert_eq!(waits, [Duration::from_millis(120)]);
     }
 }

@@ -5,10 +5,12 @@
 //!
 //! `cargo run --example latency -- [turns]`
 
+use std::cell::RefCell;
 use std::fs;
 use std::io::Write as _;
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -16,7 +18,7 @@ use herdr_matrix::Result;
 use herdr_matrix::bot::{Bot, Deps};
 use herdr_matrix::herdr::Herdr;
 use herdr_matrix::kind;
-use herdr_matrix::matrix::{Matrix, Source};
+use herdr_matrix::matrix::{Matrix, Source, SyncThreads};
 use herdr_matrix::state::{State, Store};
 use serde_json::{Value, json};
 
@@ -239,6 +241,11 @@ fn main() {
     .expect("write");
     let s = S::default();
     s.get().status = "idle".into();
+    let (wake, woken) = mpsc::channel();
+    let syncs = {
+        let s = s.clone();
+        SyncThreads::new(Arc::new(move || Box::new(FakeMatrix(s.clone()))), wake)
+    };
     let deps = Deps {
         owner: OWNER.into(),
         herdr: Box::new(FakeHerdr(s.clone())),
@@ -250,27 +257,25 @@ fn main() {
         files: dir.join("files"),
         ..Deps::default()
     };
-    let mut bot = Bot::new(
+    let bot = RefCell::new(Bot::new(
         Box::new(FakeMatrix(s.clone())),
+        Box::new(syncs),
         Store::new(dir.join("state.json")),
         State::default(),
         deps,
-    );
+    ));
     let driver = {
         let s = s.clone();
         thread::spawn(move || drive(&s, &session, turns))
     };
+    let (started, stop) = (Instant::now(), AtomicBool::new(false));
     herdr_matrix::app::serve(
-        &mut || bot.tick(),
-        &|| None,
+        &mut || bot.borrow_mut().tick(),
+        &mut || bot.borrow_mut().call_step(),
+        &mut || bot.borrow_mut().pace(),
         &|line| eprintln!("{line}"),
-        &mut |wait| {
-            if driver.is_finished() {
-                return false;
-            }
-            thread::sleep(wait);
-            true
-        },
+        &mut |wait| !driver.is_finished() && herdr_matrix::app::nap(wait, &stop, &woken),
+        &|| started.elapsed(),
     );
     driver.join().expect("the driver");
     let _ = fs::remove_dir_all(&dir);

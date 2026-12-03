@@ -1,7 +1,9 @@
 mod server;
 
 use herdr_matrix::Error;
-use herdr_matrix::matrix::{Api as _, As, Http, Matrix as _, post_json};
+use herdr_matrix::matrix::{
+    Api as _, As, Http, Matrix as _, SyncJob, SyncThreads, Syncs as _, post_json,
+};
 use serde_json::json;
 use server::Server;
 use std::io::Cursor;
@@ -319,6 +321,39 @@ fn call_service_that_redirects_is_not_followed() {
     let err = post_json(&format!("{}/sfu/get", server.url), &json!({})).expect_err("a redirect");
     assert!(target.requests.lock().expect("lock").is_empty());
     assert!(err.to_string().contains("302"), "{err}");
+}
+
+#[test]
+fn sync_thread_runs_one_sync_of_a_user_at_a_time_and_wakes_the_loop() {
+    let server = answering(200, "application/json", br#"{"next_batch": "n1"}"#);
+    let (wake, woken) = std::sync::mpsc::channel();
+    let mut syncs = SyncThreads::http(&server.url, "tok", wake);
+    let job = SyncJob {
+        user: Some("@c:e.org".into()),
+        since: Some("s0".into()),
+        wait: Duration::from_secs(3),
+    };
+    syncs.start(job.clone());
+    syncs.start(SyncJob {
+        since: Some("s1".into()),
+        ..job.clone()
+    });
+    woken.recv_timeout(T).expect("woken");
+    assert!(syncs.came(Some(Duration::ZERO)) && !syncs.came(None));
+    assert!(!syncs.came(Some(Duration::from_mins(1))));
+    assert!(syncs.take(None).is_none());
+    let (ran, synced) = syncs.take(Some("@c:e.org")).expect("it came");
+    assert_eq!(ran, job);
+    assert_eq!(synced.expect("a sync").next_batch, "n1");
+    assert!(!syncs.came(Some(Duration::ZERO)));
+    let requests = server.requests.lock().expect("lock");
+    let paths: Vec<&str> = requests.iter().map(|r| r.path.as_str()).collect();
+    assert_eq!(paths.len(), 1, "{paths:?}");
+    assert!(
+        paths[0].starts_with("/_matrix/client/v3/sync?timeout=3000&since=s0&")
+            && paths[0].ends_with("&user_id=%40c%3Ae.org"),
+        "{paths:?}"
+    );
 }
 
 fn answering(code: u16, kind: &str, body: &[u8]) -> Server {

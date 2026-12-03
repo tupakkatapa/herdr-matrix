@@ -1,18 +1,20 @@
 //! herdr and a homeserver in memory, and a bot wired to them.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
 use crate::testutil::TempDir;
-use herdr_matrix::bot::{Bot, Deps, MARK, To, VOICE};
+use herdr_matrix::bot::{Bot, Deps, MARK, Speak, Spoken, To, Transcribe, Transcript, VOICE};
 use herdr_matrix::herdr::Herdr;
 use herdr_matrix::kind::Turn;
-use herdr_matrix::matrix::{Matrix, Source, quote};
+use herdr_matrix::matrix::{Api as _, As, Matrix, Source, SyncJob, Synced, Syncs, eventful, quote};
 use herdr_matrix::state::{Away, Store};
-use herdr_matrix::voice::{Heard, Runs};
+use herdr_matrix::voice::{Audio, Heard, Runs};
+use herdr_matrix::worker::Jobs;
 use herdr_matrix::{Error, Result};
 use indexmap::IndexMap;
 use serde_json::{Value, json};
@@ -660,6 +662,251 @@ impl Matrix for FakeMatrix {
     }
 }
 
+/// The syncs of the bot on threads of their own, as the tests drive them:
+/// a sync answers as the homeserver does once `takes` seconds passed on
+/// the clock since it started.
+pub struct FakeSyncs {
+    pub matrix: FakeMatrix,
+    pub clock: Rc<Cell<f64>>,
+    pub takes: f64,
+    pub log: Rc<RefCell<SyncLog>>,
+    /// The syncs that ended and were not taken, by user, each with how
+    /// long it ran
+    pub came: HashMap<Option<String>, (Synced, f64)>,
+}
+
+/// What the fake sync threads did: the syncs that run, when each started,
+/// and the syncs that the bot took, each with when.
+#[derive(Default)]
+pub struct SyncLog {
+    pub running: HashMap<Option<String>, (SyncJob, f64)>,
+    pub taken: Vec<(SyncJob, f64)>,
+    /// The syncs that ended: each would wake the loop
+    pub ended: usize,
+}
+
+impl FakeSyncs {
+    /// Syncs with `matrix` that take `takes` seconds of `clock` each; what
+    /// they did.
+    pub fn new(
+        matrix: &FakeMatrix,
+        clock: &Rc<Cell<f64>>,
+        takes: f64,
+    ) -> (Self, Rc<RefCell<SyncLog>>) {
+        let log = Rc::new(RefCell::new(SyncLog::default()));
+        let syncs = Self {
+            matrix: matrix.clone(),
+            clock: Rc::clone(clock),
+            takes,
+            log: Rc::clone(&log),
+            came: HashMap::new(),
+        };
+        (syncs, log)
+    }
+
+    /// Ends the syncs that ran their time, at the first look after it, as
+    /// the thread's result wakes the loop: each brings what the homeserver
+    /// has then.
+    fn look(&mut self) {
+        let now = self.clock.get();
+        let ended: Vec<Option<String>> = self
+            .log
+            .borrow()
+            .running
+            .iter()
+            .filter(|(_, (_, at))| now >= at + self.takes)
+            .map(|(user, _)| user.clone())
+            .collect();
+        for user in ended {
+            let Some((job, at)) = self.log.borrow_mut().running.remove(&user) else {
+                continue;
+            };
+            let by = job.user.as_deref().map_or(As::Bot, As::User);
+            let synced = self.matrix.sync(job.since.as_deref(), by, job.wait);
+            self.came.insert(user, ((job, synced), now - at));
+            self.log.borrow_mut().ended += 1;
+        }
+    }
+}
+
+impl Syncs for FakeSyncs {
+    fn start(&mut self, job: SyncJob) {
+        let mut log = self.log.borrow_mut();
+        if !log.running.contains_key(&job.user) && !self.came.contains_key(&job.user) {
+            let at = self.clock.get();
+            log.running.insert(job.user.clone(), (job, at));
+        }
+    }
+
+    fn take(&mut self, user: Option<&str>) -> Option<Synced> {
+        self.look();
+        let (came, _) = self.came.remove(&user.map(str::to_owned))?;
+        let now = self.clock.get();
+        self.log.borrow_mut().taken.push((came.0.clone(), now));
+        Some(came)
+    }
+
+    fn came(&mut self, empty_after: Option<Duration>) -> bool {
+        self.look();
+        self.came.values().any(|(came, ran)| {
+            eventful(came) || empty_after.is_some_and(|min| *ran >= min.as_secs_f64())
+        })
+    }
+
+    fn keep_only(&mut self, users: &[Option<String>]) {
+        self.log
+            .borrow_mut()
+            .running
+            .retain(|user, _| users.contains(user));
+        self.came.retain(|user, _| users.contains(user));
+    }
+}
+
+/// What a fake worker thread did: each job it ended, when it started on
+/// it, and when it ended; and the jobs that the bot dropped.
+#[derive(Default)]
+pub struct WorkLog {
+    pub jobs: Vec<(String, f64, f64)>,
+    pub dropped: Vec<u64>,
+}
+
+/// The results of a worker thread as the tests drive it: one job at a
+/// time, `takes` seconds of the clock each, from when it came or the job
+/// before ended.
+pub struct Queue<R> {
+    clock: Rc<Cell<f64>>,
+    takes: f64,
+    items: VecDeque<(u64, String, R, f64)>,
+    free: f64,
+    log: Rc<RefCell<WorkLog>>,
+}
+
+impl<R> Queue<R> {
+    fn new(clock: Rc<Cell<f64>>, takes: f64) -> (Self, Rc<RefCell<WorkLog>>) {
+        let log = Rc::new(RefCell::new(WorkLog::default()));
+        let queue = Self {
+            clock,
+            takes,
+            items: VecDeque::new(),
+            free: 0.0,
+            log: Rc::clone(&log),
+        };
+        (queue, log)
+    }
+
+    fn push(&mut self, id: u64, label: String, result: R) {
+        let at = self.clock.get();
+        self.items.push_back((id, label, result, at));
+    }
+
+    /// Drops the jobs of `ids` that did not start: all but the first, once
+    /// its time began.
+    fn drop_jobs(&mut self, ids: &[u64]) {
+        self.log.borrow_mut().dropped.extend(ids);
+        let (now, free) = (self.clock.get(), self.free);
+        let mut first = true;
+        self.items.retain(|(id, _, _, at)| {
+            let started = first && at.max(free) <= now;
+            first = false;
+            started || !ids.contains(id)
+        });
+    }
+
+    fn done(&mut self) -> Vec<(u64, R)> {
+        let mut done = Vec::new();
+        while let Some((_, _, _, at)) = self.items.front() {
+            let began = at.max(self.free);
+            if self.clock.get() < began + self.takes {
+                break;
+            }
+            let Some((id, label, result, _)) = self.items.pop_front() else {
+                break;
+            };
+            self.free = began + self.takes;
+            self.log.borrow_mut().jobs.push((label, began, self.free));
+            done.push((id, result));
+        }
+        done
+    }
+}
+
+/// The voice of the test, which the bot's own voice and its voice thread
+/// share
+pub type SpeakSlot = Rc<RefCell<Option<Speak>>>;
+/// whisper of the test, which the bot's own and its hearing thread share
+pub type HearSlot = Rc<RefCell<Option<Transcribe>>>;
+
+/// The voice thread of the bot as the tests drive it: the test's voice
+/// speaks each sentence when the bot gives it, and the result is out as
+/// its queue says; its time is the voice's and the queue's.
+pub struct FakeVoice {
+    queue: Queue<Spoken>,
+    speak: SpeakSlot,
+}
+
+impl Jobs<String, Spoken> for FakeVoice {
+    fn start(&mut self, id: u64, sentence: String) {
+        let started = self.queue.clock.get();
+        let spoken = match self.speak.borrow().as_ref() {
+            Some(speak) => speak(&sentence, Audio::Wav),
+            None => Err(Error::Refused("no voice".into())),
+        };
+        let took = self.queue.clock.get() - started + self.queue.takes;
+        self.queue.push(id, sentence, (spoken, took));
+    }
+
+    fn drop_jobs(&mut self, ids: &[u64]) {
+        self.queue.drop_jobs(ids);
+    }
+
+    fn done(&mut self) -> Vec<(u64, Spoken)> {
+        self.queue.done()
+    }
+}
+
+/// The hearing thread of the bot as the tests drive it, as `FakeVoice`
+/// goes, with the test's whisper.
+pub struct FakeHear {
+    queue: Queue<Transcript>,
+    hear: HearSlot,
+    /// The wav of each job: one that is gone when its time ends cannot
+    /// be heard, as the thread reads it then
+    paths: HashMap<u64, PathBuf>,
+}
+
+impl Jobs<PathBuf, Transcript> for FakeHear {
+    fn start(&mut self, id: u64, path: PathBuf) {
+        let started = self.queue.clock.get();
+        let heard = match self.hear.borrow().as_ref() {
+            Some(hear) => hear(&path, true),
+            None => Err(Error::Refused("no transcriber".into())),
+        };
+        let took = self.queue.clock.get() - started + self.queue.takes;
+        self.paths.insert(id, path.clone());
+        self.queue
+            .push(id, path.display().to_string(), (heard, took));
+    }
+
+    fn drop_jobs(&mut self, ids: &[u64]) {
+        self.queue.drop_jobs(ids);
+    }
+
+    fn done(&mut self) -> Vec<(u64, Transcript)> {
+        let paths = &mut self.paths;
+        self.queue
+            .done()
+            .into_iter()
+            .map(|(id, (heard, took))| match paths.remove(&id) {
+                Some(path) if !path.exists() => {
+                    let gone = Error::Tool(format!("{}: gone", path.display()));
+                    (id, (Err(gone), took))
+                }
+                _ => (id, (heard, took)),
+            })
+            .collect()
+    }
+}
+
 fn unquote(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::new();
@@ -761,6 +1008,10 @@ pub struct T {
     pub heard: Rc<RefCell<Vec<Vec<u8>>>>,
     pub transcript: Rc<RefCell<String>>,
     pub lines: Rc<RefCell<Vec<String>>>,
+    /// The voice and whisper of the test, which the bot and its threads
+    /// share
+    pub speak_fn: SpeakSlot,
+    pub hear_fn: HearSlot,
     pub bot: Bot,
     pub room: String,
     pub start: usize,
@@ -771,9 +1022,11 @@ impl T {
         let dir = TempDir::new();
         let herdr = FakeHerdr::default();
         let matrix = FakeMatrix::default();
+        let clock = Rc::new(Cell::new(1000.0));
         let mut t = Self {
             bot: Bot::new(
                 Box::new(matrix.clone()),
+                Box::new(FakeSyncs::new(&matrix, &clock, 0.0).0),
                 Store::new(dir.path().join("unused.json")),
                 herdr_matrix::state::State::default(),
                 Deps::default(),
@@ -781,12 +1034,14 @@ impl T {
             dir,
             herdr,
             matrix,
-            clock: Rc::new(Cell::new(1000.0)),
+            clock,
             answers: Rc::default(),
             unread: Rc::default(),
             heard: Rc::default(),
             transcript: Rc::default(),
             lines: Rc::default(),
+            speak_fn: Rc::default(),
+            hear_fn: Rc::default(),
             room: String::new(),
             start: 0,
         };
@@ -821,8 +1076,20 @@ impl T {
             .expect("a state");
         let mut records =
             herdr_matrix::kind::Records::new(Box::new(|_| None), self.dir.path().join("home"));
+        *self.speak_fn.borrow_mut() = None;
+        *self.hear_fn.borrow_mut() = Some(Box::new(move |path, _| {
+            heard.borrow_mut().push(std::fs::read(path)?);
+            Ok((
+                Heard {
+                    text: transcript.borrow().clone(),
+                    ..Heard::default()
+                },
+                Runs::default(),
+            ))
+        }));
         Bot::new(
             Box::new(self.matrix.clone()),
+            Box::new(FakeSyncs::new(&self.matrix, &self.clock, 0.0).0),
             store,
             state,
             Deps {
@@ -839,17 +1106,10 @@ impl T {
                     }
                     Ok(answers.borrow().get(&ask.agent.pane_id).cloned())
                 }),
-                transcribe: Some(Box::new(move |path, _| {
-                    heard.borrow_mut().push(std::fs::read(path)?);
-                    Ok((
-                        Heard {
-                            text: transcript.borrow().clone(),
-                            ..Heard::default()
-                        },
-                        Runs::default(),
-                    ))
-                })),
+                transcribe: Some(self.own_hearing()),
+                hear: Some(Box::new(self.fake_hear(0.0).0)),
                 speak: None,
+                voice: None,
                 sleep: Box::new({
                     let clock = self.clock.clone();
                     move |wait| clock.set(clock.get() + wait.as_secs_f64())
@@ -875,6 +1135,77 @@ impl T {
 
     pub fn now(&self) -> f64 {
         self.clock.get()
+    }
+
+    /// The bot syncs on threads of their own, and each sync takes `takes`
+    /// seconds; what they did.
+    pub fn sync_threads(&mut self, takes: f64) -> Rc<RefCell<SyncLog>> {
+        let (syncs, log) = FakeSyncs::new(&self.matrix, &self.clock, takes);
+        self.bot.set_syncs(Box::new(syncs));
+        log
+    }
+
+    /// The bot's own whisper, the test's.
+    fn own_hearing(&self) -> Transcribe {
+        let hear = Rc::clone(&self.hear_fn);
+        Box::new(move |path, whole| match hear.borrow().as_ref() {
+            Some(hear) => hear(path, whole),
+            None => Err(Error::Refused("no transcriber".into())),
+        })
+    }
+
+    /// A hearing thread with the test's whisper, `takes` seconds an
+    /// utterance; what it did.
+    fn fake_hear(&self, takes: f64) -> (FakeHear, Rc<RefCell<WorkLog>>) {
+        let (queue, log) = Queue::new(self.clock.clone(), takes);
+        let hear = Rc::clone(&self.hear_fn);
+        let paths = HashMap::new();
+        (FakeHear { queue, hear, paths }, log)
+    }
+
+    /// whisper hears as `hear` does, at once in a call.
+    pub fn hear_by(&mut self, hear: Transcribe) {
+        *self.hear_fn.borrow_mut() = Some(hear);
+        let own = self.own_hearing();
+        let (thread, _) = self.fake_hear(0.0);
+        let deps = self.bot.deps_mut();
+        deps.transcribe = Some(own);
+        deps.hear = Some(Box::new(thread));
+    }
+
+    /// The bot cannot hear: no whisper.
+    pub fn no_hearing(&mut self) {
+        let deps = self.bot.deps_mut();
+        (deps.transcribe, deps.hear) = (None, None);
+    }
+
+    /// whisper in a call takes `takes` seconds an utterance; what its
+    /// thread did.
+    pub fn hearing_takes(&mut self, takes: f64) -> Rc<RefCell<WorkLog>> {
+        let (thread, log) = self.fake_hear(takes);
+        self.bot.deps_mut().hear = Some(Box::new(thread));
+        log
+    }
+
+    /// The voice speaks as `speak` does, at once in a call.
+    pub fn speak_by(&mut self, speak: Speak) {
+        *self.speak_fn.borrow_mut() = Some(speak);
+        let slot = Rc::clone(&self.speak_fn);
+        let own: Speak = Box::new(move |text, audio| match slot.borrow().as_ref() {
+            Some(speak) => speak(text, audio),
+            None => Err(Error::Refused("no voice".into())),
+        });
+        self.bot.deps_mut().speak = Some(own);
+        self.voice_takes(0.0);
+    }
+
+    /// The voice of a call takes `takes` seconds a sentence; what its
+    /// thread did.
+    pub fn voice_takes(&mut self, takes: f64) -> Rc<RefCell<WorkLog>> {
+        let (queue, log) = Queue::new(self.clock.clone(), takes);
+        let speak = Rc::clone(&self.speak_fn);
+        self.bot.deps_mut().voice = Some(Box::new(FakeVoice { queue, speak }));
+        log
     }
 
     pub fn advance(&self, seconds: f64) {

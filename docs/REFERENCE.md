@@ -433,10 +433,11 @@ programs.herdr.matrix.call = {
   - whisper hears each utterance during the wait. The prompt goes at the later of two times: the end of the pause, or when whisper is done.
   - A key alone goes at once while the agent waits on a choice, such as "two". Else a key or a command alone waits for the pause as other words do: "Stop..." and then "the server first" goes as the prompt "Stop... the server first".
   - A key or a command after words that the bot keeps joins them as words: "run the" and then "stop" goes as the prompt "run the stop".
-  - When you hang up, the kept text goes to the agent at once.
-  - When the call ends in another way, the chat shows the kept text quietly as `🗣️ <text>`, then `Not sent: the call ended.`
+  - When you hang up, the kept text goes to the agent at once. When whisper still hears your last words, the kept text waits for them, and goes with them.
+  - When the call ends in another way, the chat shows the kept text quietly as `🗣️ <text>`, then `Not sent: the call ended.` It too waits for the words that whisper still hears.
+  - When the bot stops, it waits up to 5 s for whisper. After that, the chat says quietly `I stopped before I heard the last words you said in the call.`
   - When anyone beside you joined the call, or the bot crashed, the bot drops the kept text.
-  - While the bot is in a call, a sync waits 0.5 s at most, and ends when the kept text is due. So the bot reads the helper in time, and the text goes when it is due, not at a later sync.
+  - The syncs with the homeserver run on threads of their own. In a call, the bot reads the helper's lines as they come, 100 ms apart at most, and the text goes when it is due. The sync wait of the homeserver does not hold them up.
 - The bot then acts as for a voice message (see [Voice messages](#voice-messages)), and turns keys and command words into keys and commands. The notice `🗣️ <text>` follows `!transcript`, once for the whole text:
   - After `!transcript on`, it comes for all that you say.
   - After `!transcript off`, the default, it comes for a key or a command, as `🗣️ <text> → <key or command>`, and before `Not sent` when the bot refuses what you said (see [Choices in a call](#choices-in-a-call)). The text of what reached the agent is not in the chat, and neither is the answer, as [Speaking](#speaking) says.
@@ -495,7 +496,7 @@ programs.herdr.matrix.call = {
 - The call says that answer after "From a timer:", in the main chat after "From a timer of <agent>:". The chat shows its text as a quiet notice. When the speech leaves out some of it, the text shows as a message that notifies. When you speak over the bot, the bot drops that answer too.
 - When the call ends before the turn, the answer follows `!speak`: a voice message after `!speak on` or `!speak voice`, else text only.
 - When you speak while the bot speaks, the helper lowers the volume once your speech starts, after about 0.3 s, and the bot holds the sentences that it still makes. How long you speak decides, not your words:
-  - Speech of more than 0.6 s, the pauses not counted: the helper stops at once, and the bot makes no more sentences. What you said decides, once whisper heard it:
+  - Speech of more than 0.6 s, the pauses not counted: the helper stops at once, and the bot holds what the voice makes, and starts the voice on no new answer. What you said decides, once whisper heard it:
     - No words, a word that only shows that you listen, or the bot's own voice: the bot says the answer again from the sentence that the helper stopped. A text that the helper stops a second time on the bot's own voice goes to the chat as a quiet notice. That tells the agent of no cut, and the rest of the turn is still said.
     - Else the bot drops the rest of what it was to say. It goes to the chat as a quiet notice. What the bot came to say after the stop, such as a choice, it says then. The agent goes on: say "stop" to stop it. The later messages of that turn also go to the chat as quiet notices, and the call does not say them. The next prompt to that agent ends this, and so does a new turn of it, such as of a prompt typed at the desk.
     - When whisper cannot hear it, or no `heard` line comes within the longest utterance and 2 s, the bot drops the rest as for words.
@@ -526,7 +527,7 @@ programs.herdr.matrix.call = {
 
 ### Files and journal
 
-- The helper writes each utterance to a directory of the call, `calls/<id>` in the files directory (see [Troubleshooting](#troubleshooting)). The bot writes there what it says.
+- The helper writes each utterance to a directory of the call, `calls/<id>` in the files directory, one for each join (see [Troubleshooting](#troubleshooting)). The bot writes there what it says.
 - The bot removes each file after use, and the directory when the call ends. At start, it removes `calls` whole.
 - The module runs the helper in a bubblewrap sandbox: it writes only in `calls`, and reads the Nix store and what TLS needs. The module sets the bot's `XDG_CACHE_HOME` to `xdg.cacheHome`, so `calls` is where the sandbox has it. See [SECURITY.md](SECURITY.md#calls).
 - The bot refuses an utterance that is not a regular file in that directory, and logs `error: <room or pane> call: <path> is not a file in <directory>`.
@@ -546,7 +547,7 @@ The journal line of a turn is:
 <room or pane> call turn: detect=<ms> pickup=<ms> convert=<ms> cut=<ms> whisper=<ms>+<ms> load=<ms>+<ms> hear=<ms> wait=<ms> deliver=<ms> first=<ms> progress=<ms> end=<ms> sure=<ms> voice=<ms>/<ms> play=<ms> total=<ms>
 ```
 
-- The bot logs it after it sent the sentences of the answer to the helper, or at the end of a turn that the call does not say.
+- The bot logs it once the voice made the sentences of the answer, or at the end of a turn that the call does not say.
 - `-` marks a stage that did not come.
 - `detect` and `pickup` are of the last utterance of the prompt. `convert`, `cut`, `whisper`, `load` and `hear` add up its utterances.
 
@@ -837,7 +838,7 @@ herdr-matrix help                           this text
 - A number or a 👍 that picks a choice has the kind `reaction`, with the key. A reaction note has the kind `reacted`, and the note of a removed reaction `unreacted`. What you said in a call has the kind `call`. A prompt from the machine has the kind `local`.
 - A reaction of an agent shows as `<pane> react <emoji>` or `<pane> react cleared`. A dropped one shows as `reaction for "<pane>" dropped: <why>`.
 - A dropped prompt or note shows why, and so does a prompt that waits or a note that is held.
-- A tick of the service loop with a stage that takes more than 500 ms shows as `slow tick: calls=<ms> onboard=<ms> sync=<ms> inbound=<ms> call=<ms> files=<ms> local=<ms> poll=<ms> purge=<ms>`. `sync` holds the wait of the homeserver for new events: it is slow only when it takes 500 ms more than that wait. `call` is the work of the calls: the lines of the helper, hearing and speech. `poll` is the poll of the agents, with the answers that it posts and says. The line comes once a minute at most. `skipped=<n>` at its end counts the slow ticks since the last line that it left out.
+- A tick of the service loop with a stage that takes more than 500 ms shows as `slow tick: calls=<ms> onboard=<ms> sync=<ms> inbound=<ms> call=<ms> files=<ms> local=<ms> poll=<ms> purge=<ms>`. `sync` takes what the syncs brought: they wait for new events on threads of their own, not in the tick. `call` is the work of the calls: the lines of the helper, hearing and speech. `poll` is the poll of the agents, with the answers that it posts and says. The line comes once a minute at most. `skipped=<n>` at its end counts the slow ticks since the last line that it left out.
 - Data from herdr or the homeserver that the bot cannot read shows as `unexpected data`.
 - An event of yours that the bot cannot read shows as `unread <type>`, with the msgtype of a message, after the pane in an agent's own chat: for example `unread m.room.message dm.filament.poll` or `wA:p1 unread m.sticker`. Items of a gallery that the bot cannot read show as `unread <n> gallery items`.
 - State events, answers to polls and deleted messages show nothing. So do calls without `call.enable`. With it, a call has its own lines (see [Calls](#calls)).
@@ -901,11 +902,11 @@ Files:
 - The bot takes the first 100 items of a gallery. It counts the rest as items that it cannot read.
 - When more messages came between two syncs than the homeserver sends at once, the bot reads up to 1000 of the rest in each chat. When it cannot read them all, it says so in that chat.
 - The homeserver keeps its own copy of each file. The files on this machine are readable by your user. See [Files](#files).
-- The bot works on one thread. It answers no chat while it does one of these:
+- The bot works on one thread. These run on threads of their own: the syncs with the homeserver, one for the bot and one for each own chat; the read of the call helper's lines; the voice of a call, which makes one sentence at a time; and whisper in a call, which hears one utterance at a time. The bot answers no chat while it does one of these:
   - It moves a file: up to 1 minute.
   - It hears a voice message: up to 1 minute to fetch the recording, and up to 2 minutes for all runs of `ffmpeg` and `whisper-cli` together. `whisper-cli` runs once for each stretch of speech.
   - It makes a voice message: up to 1 minute for the voice server and `ffmpeg` together.
-  - In a call, it hears an utterance or makes a sentence. The bot sees a barge-in only between two sentences.
+- A voice message during a call is heard and spoken beside the call: two runs of `whisper-cli`, or two requests to the voice server, can run at the same time and share the GPU. When the voice server timed out for one, the other leaves it alone too.
 - Pictures from the agent post without a thumbnail. The homeserver makes one.
 - The last message of a turn comes 0.5 s to 1 s after herdr reports the agent idle. herdr's own idle detection and the homeserver add to it.
 - While a turn is under way, the bot polls herdr every 0.5 s. Otherwise it polls every 3 s, which is also the delay of an away notice and of a prompt from the machine.

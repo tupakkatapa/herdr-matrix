@@ -2,6 +2,7 @@
 
 mod http;
 mod sync;
+mod syncs;
 
 use std::time::Duration;
 
@@ -12,6 +13,7 @@ pub use self::sync::{
     CALL_EXPIRES, CALL_MEMBER, CallMember, ENCRYPTED, Inbound, Media, Sync, What, private_room,
 };
 pub(crate) use self::sync::{member, present, unquoted};
+pub use self::syncs::{Connect, SyncJob, SyncThreads, Synced, Syncs, eventful};
 use crate::json::key_str;
 use crate::{Error, Result};
 

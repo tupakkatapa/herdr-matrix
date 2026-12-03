@@ -34,9 +34,10 @@ Do not run `cargo update` in `call/`. `livekit` and `webrtc-sys` are pinned to t
 - `nix/checks/`: the flake checks, with the gate VM test.
 - `call/`: the call helper, which carries a call's audio.
 - `src/`:
-  - `main.rs`: the command line. `app.rs`: settings from the environment, and the service loop.
+  - `main.rs`: the command line. `app.rs`: settings from the environment, and the service loop: ticks, and the steps of the calls between them.
   - `bot/`: the chat with the owner. `bot/inbound/` takes what the owner sends.
-  - `matrix/`: the client-server API, the HTTP transport and the sync.
+  - `matrix/`: the client-server API, the HTTP transport and the sync. `matrix/syncs.rs` runs the sync of each user on a thread of its own.
+  - `worker.rs`: a thread that runs jobs in order and wakes the service loop with each result.
   - `gate/` is the chat gate; `chats.rs` is its client.
   - `herdr.rs`: herdr's CLI. `kind/`: the agent kinds (Claude Code, pi, OpenCode); `kind/kinds.json` holds their facts for the bot and the module.
   - `voice.rs`: whisper.cpp and the voice server. `helper.rs`: the bot's side of the call helper.

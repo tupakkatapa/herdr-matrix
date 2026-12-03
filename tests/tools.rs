@@ -1339,6 +1339,32 @@ fn hung_voice_server_is_left_alone_for_a_while() {
 }
 
 #[test]
+fn speaker_beside_one_that_timed_out_leaves_the_server_alone_too() {
+    let dir = TempDir::new();
+    let socket = dir.path().join("speak.sock");
+    let listener = UnixListener::bind(&socket).expect("bind");
+    thread::spawn(move || {
+        let mut held = Vec::new();
+        for stream in listener.incoming() {
+            held.push(stream);
+        }
+    });
+    let short = || Speaking {
+        timeout: Duration::from_millis(200),
+        ..speaking(dir.path())
+    };
+    let first = Speaker::new(short(), socket, dir.path().join("speech/reply"));
+    let second = first.clone();
+    let worker = thread::spawn(move || first.speak("Hi.", Audio::Wav).map(|_| ()));
+    let err = worker.join().expect("joined").expect_err("times out");
+    assert_eq!(err.to_string(), "the voice server timed out");
+    let started = Instant::now();
+    let err = second.speak("Hi.", Audio::Wav).expect_err("left alone");
+    assert!(started.elapsed() < Duration::from_millis(100));
+    assert!(matches!(err, Error::Refused(_)), "{err:?}");
+}
+
+#[test]
 fn failed_ffmpeg_of_speech_is_named_and_cleans_up() {
     let _serial = serial();
     let dir = TempDir::new();

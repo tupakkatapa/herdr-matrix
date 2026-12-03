@@ -17,8 +17,8 @@ use std::time::Duration;
 use serde_json::Value;
 
 use super::own_chats::Why;
-use super::{Bot, Here, RETRY_MAX, SENT_MAX, STALE, SYNC_TURN, To, due};
-use crate::matrix::{Api as _, As, ENCRYPTED, Inbound, Media, SYNC_WAIT, Sync, What};
+use super::{Bot, Here, RETRY_MAX, SENT_MAX, STALE, To, due};
+use crate::matrix::{Api as _, As, ENCRYPTED, Inbound, Media, SYNC_WAIT, Sync, SyncJob, What};
 use crate::state::{Chat, Thread};
 use crate::{Error, Result};
 pub(super) use deliver::NO_AGENT_LINE;
@@ -253,31 +253,73 @@ impl How<'_> {
 impl Bot {
     /// New messages in the chat, then in each agent's own chat; an agent's
     /// own chat user sees only its own room. The first sync of a chat skips
-    /// history. While a turn is under way or the bot is in a call, the wait
-    /// is short, and it ends when what the owner said in a call is due. The
-    /// calls are kept up after it, whether it failed or not.
+    /// history. It handles the syncs that came on the sync threads, in
+    /// that order, and starts the next of each user. The calls are kept up
+    /// after it, whether it failed or not.
     ///
     /// # Errors
     /// When Matrix or herdr fails.
     pub fn sync(&mut self) -> Result<()> {
         self.begin();
         let synced = self.sync_chats();
-        self.lap("inbound", Duration::ZERO);
+        self.start_syncs();
+        self.lap("inbound");
         self.keep_calls();
-        self.lap("call", Duration::ZERO);
+        self.lap("call");
         synced
+    }
+
+    /// The sync of `user`, none for the bot, from `since` that came, if one
+    /// did; it starts one when none runs. One from another `since` is
+    /// dropped: its user's batch moved on, or was not saved.
+    fn synced(&mut self, user: Option<&str>, since: Option<&str>) -> Option<Result<Sync>> {
+        self.syncs.start(SyncJob {
+            user: user.map(str::to_owned),
+            since: since.map(str::to_owned),
+            wait: SYNC_WAIT,
+        });
+        match self.syncs.take(user)? {
+            (job, synced) if job.since.as_deref() == since => Some(synced),
+            _ => None,
+        }
+    }
+
+    /// Starts the next sync of the bot and of each own chat's user that
+    /// does not wait after a failure, on the sync threads; those of users
+    /// whose own chat ended go.
+    fn start_syncs(&mut self) {
+        let chats = self.state.own_chats.values();
+        let users: Vec<Option<String>> = std::iter::once(None)
+            .chain(chats.map(|chat| Some(chat.user.clone())))
+            .collect();
+        let jobs: Vec<SyncJob> = std::iter::once((None, self.state.since.clone()))
+            .chain(
+                self.state
+                    .own_chats
+                    .values()
+                    .filter(|chat| !self.waits(&format!("sync {}", chat.user), RETRY_MAX))
+                    .map(|chat| (Some(chat.user.clone()), chat.since.clone())),
+            )
+            .map(|(user, since)| SyncJob {
+                user,
+                since,
+                wait: SYNC_WAIT,
+            })
+            .collect();
+        self.syncs.keep_only(&users);
+        for job in jobs {
+            self.syncs.start(job);
+        }
     }
 
     fn sync_chats(&mut self) -> Result<()> {
         let first = self.state.since.is_none();
-        let wait = if self.state.pending.is_empty() && !self.in_call() {
-            SYNC_WAIT
-        } else {
-            SYNC_TURN
+        let since = self.state.since.clone();
+        let synced = self.synced(None, since.as_deref());
+        self.lap("sync");
+        let Some(synced) = synced else {
+            return self.sync_own_chats();
         };
-        let wait = self.heard_due().map_or(wait, |due| wait.min(due));
-        let synced = self.matrix.sync(self.state.since.as_deref(), As::Bot, wait);
-        self.lap("sync", wait);
         let mut resp = synced?;
         let cut = match (self.state.control.clone(), self.state.since.clone()) {
             (Some(room), Some(since)) => self.fill_gap(&mut resp, &room, As::Bot, &since),
@@ -306,23 +348,34 @@ impl Bot {
         if !moved && self.state.control.is_some() {
             self.calls(&resp, None)?;
         }
+        self.sync_own_chats()
+    }
+
+    /// New messages in each agent's own chat, as `sync` says. A user whose
+    /// sync failed waits as `retry` waits.
+    fn sync_own_chats(&mut self) -> Result<()> {
         let panes: Vec<String> = self.state.own_chats.keys().cloned().collect();
         for pane in panes {
             let Some(chat) = self.state.own_chats.get(&pane).cloned() else {
                 continue;
             };
             let fresh = chat.since.is_none();
-            let mut synced = None;
-            self.retry(&format!("sync {}", chat.user), RETRY_MAX, |bot| {
-                let since = chat.since.as_deref();
-                synced = Some(
-                    bot.matrix
-                        .sync(since, As::User(&chat.user), Duration::ZERO)?,
-                );
-                Ok(())
-            });
-            let Some(mut resp) = synced else {
+            let label = format!("sync {}", chat.user);
+            if self.waits(&label, RETRY_MAX) {
                 continue;
+            }
+            let at = self.now();
+            let synced = self.synced(Some(&chat.user), chat.since.as_deref());
+            let mut resp = match synced {
+                None => continue,
+                Some(Err(err)) => {
+                    self.record(&label, at, Err(err));
+                    continue;
+                }
+                Some(Ok(resp)) => {
+                    self.record(&label, at, Ok(()));
+                    resp
+                }
             };
             let cut = chat.since.as_deref().is_some_and(|since| {
                 self.fill_gap(&mut resp, &chat.room, As::User(&chat.user), since)

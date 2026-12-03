@@ -128,14 +128,18 @@ fn run() -> anyhow::Result<ExitCode> {
             return Ok(ExitCode::from(2));
         }
     }
-    let bot = std::cell::RefCell::new(from_env(&env)?);
+    let (wake, woken) = std::sync::mpsc::channel();
+    let bot = std::cell::RefCell::new(from_env(&env, &wake)?);
     bot.borrow().log_start();
     stop_on_signals();
+    let started = std::time::Instant::now();
     serve(
         &mut || bot.borrow_mut().tick(),
-        &|| bot.borrow().heard_due(),
+        &mut || bot.borrow_mut().call_step(),
+        &mut || bot.borrow_mut().pace(),
         &|line| eprintln!("{line}"),
-        &mut |wait| nap(wait, &STOP),
+        &mut |wait| nap(wait, &STOP, &woken),
+        &|| started.elapsed(),
     );
     bot.borrow_mut().shutdown();
     Ok(ExitCode::SUCCESS)
