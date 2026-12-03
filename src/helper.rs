@@ -42,6 +42,20 @@ pub enum Tone {
     Notice,
 }
 
+/// What the helper does with the music.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Music {
+    /// Play this wav of the call's directory under the voice, in place of
+    /// the music before
+    Play(PathBuf),
+    /// Pause it, and keep its place
+    Pause,
+    /// Play it on from its place
+    Resume,
+    /// Drop it
+    Stop,
+}
+
 /// A line to the helper after the join line.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
@@ -49,6 +63,7 @@ pub enum Command {
     Say(PathBuf),
     /// Play a tone
     Cue(Tone),
+    Music(Music),
     /// Stop what it plays, and drop what waits
     Hush,
     /// Leave the room and exit
@@ -64,6 +79,10 @@ impl Command {
             Self::Cue(Tone::Working) => json!({"cue": "working"}),
             Self::Cue(Tone::Failed) => json!({"cue": "failed"}),
             Self::Cue(Tone::Notice) => json!({"cue": "notice"}),
+            Self::Music(Music::Play(path)) => json!({"music": path}),
+            Self::Music(Music::Pause) => json!({"music": "pause"}),
+            Self::Music(Music::Resume) => json!({"music": "resume"}),
+            Self::Music(Music::Stop) => json!({"music": "stop"}),
             Self::Hush => json!({"hush": true}),
             Self::Quit => json!({"quit": true}),
         }
@@ -138,6 +157,17 @@ pub enum Event {
     /// It cannot play this wav of a Say line
     Failed {
         path: PathBuf,
+    },
+    /// The music of this wav played to its end
+    MusicEnded {
+        path: PathBuf,
+    },
+    /// It cannot play the music of this wav, or it stopped it: `stranger`
+    /// while someone beside the owner is in the room
+    MusicFailed {
+        path: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     Error {
         message: String,
@@ -386,12 +416,18 @@ mod tests {
         helper.send(&Command::Cue(Tone::Working)).expect("sent");
         helper.send(&Command::Cue(Tone::Failed)).expect("sent");
         helper.send(&Command::Cue(Tone::Notice)).expect("sent");
+        helper
+            .send(&Command::Music(Music::Play("/d/music-1.wav".into())))
+            .expect("sent");
+        for music in [Music::Pause, Music::Resume, Music::Stop] {
+            helper.send(&Command::Music(music)).expect("sent");
+        }
         helper.send(&Command::Hush).expect("sent");
         helper.stop();
         assert!(!helper.running());
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut got = Vec::new();
-        while got.len() < 7 && Instant::now() < deadline {
+        while got.len() < 11 && Instant::now() < deadline {
             got.extend(helper.lines());
             thread::sleep(Duration::from_millis(10));
         }
@@ -401,6 +437,10 @@ mod tests {
             "cue",
             "cue_failed",
             "cue_notice",
+            "music",
+            "music_pause",
+            "music_resume",
+            "music_stop",
             "hush",
             "quit",
         ];
@@ -468,6 +508,26 @@ mod tests {
                 "failed",
                 Event::Failed {
                     path: "/d/say-1.wav".into(),
+                },
+            ),
+            (
+                "music_ended",
+                Event::MusicEnded {
+                    path: "/d/music-1.wav".into(),
+                },
+            ),
+            (
+                "music_failed",
+                Event::MusicFailed {
+                    path: "/d/music-1.wav".into(),
+                    reason: None,
+                },
+            ),
+            (
+                "music_failed_stranger",
+                Event::MusicFailed {
+                    path: "/d/music-1.wav".into(),
+                    reason: Some("stranger".into()),
                 },
             ),
             (

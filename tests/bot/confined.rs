@@ -125,6 +125,7 @@ fn file_of_a_confined_agent_posts_as_the_agent_of_its_queue() {
         name: "notes.txt".into(),
         caption: None,
         at: t.now(),
+        play: false,
     };
     for pane in ["", "wB:p1"] {
         let mut file = fs::File::open(&source).expect("open");
@@ -157,6 +158,7 @@ fn queue_of_a_confined_agent_is_taken_five_at_a_time() {
             name: format!("{i:02}.txt"),
             caption: None,
             at: t.now() + f64::from(i) / 100.0,
+            play: false,
         };
         let mut file = fs::File::open(&source).expect("open");
         queue_upload(&nora.uploads, &upload, &mut file).expect("queued");
@@ -189,6 +191,7 @@ fn long_name_of_a_confined_agents_file_is_cut() {
         name: "é".repeat(500_000),
         caption: None,
         at: t.now(),
+        play: false,
     };
     let mut file = fs::File::open(&source).expect("open");
     queue_upload(&nora.uploads, &upload, &mut file).expect("queued");
@@ -222,6 +225,7 @@ fn file_of_a_confined_agent_needs_one_agent_in_its_folder() {
         name: "notes.txt".into(),
         caption: None,
         at: t.now(),
+        play: false,
     };
     queue_upload(&nora.uploads, &upload, &mut file).expect("queued");
     t.bot.local().expect("local");

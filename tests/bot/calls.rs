@@ -5869,3 +5869,5 @@ fn outside_answer_dropped_at_a_barge_in_goes_to_the_chat() {
     assert!(said.borrow().is_empty());
     assert_eq!(t.new_msgs(), ["Outside the call: Two new mails."]);
 }
+
+mod music;

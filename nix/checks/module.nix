@@ -568,6 +568,34 @@ in
       tail -n +2 ${wrapper} | grep -v '^$' | diff - ${expected}
       touch $out
     '';
+  # ffmpeg for the music of a call runs in bubblewrap, which binds the
+  # store and the directory of the copies, and gives no network
+  module-music-ffmpeg =
+    let
+      model = { url = "https://e.org/ggml.bin"; hash = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="; };
+      config = eval {
+        xdg.cacheHome = "/c";
+        programs.herdr = {
+          enable = true;
+          matrix = matrix // {
+            transcribe = { enable = true; inherit model; vad = model; };
+            call = { enable = true; livekitServiceUrl = "https://rtc.example.org/livekit/jwt"; };
+          };
+        };
+      };
+      env = (service config).Service.Environment;
+      wrapper = lib.removeSuffix "\"" (lib.removePrefix "\"HERDR_MATRIX_MUSIC_FFMPEG=" (lib.findFirst (lib.hasPrefix "\"HERDR_MATRIX_MUSIC_FFMPEG=") "" env));
+      expected = pkgs.writeText "herdr-matrix-music-ffmpeg-wrapper" ''
+        (umask 077 && ${pkgs.coreutils}/bin/mkdir -p -- /c/herdr-matrix/play)
+        exec ${pkgs.bubblewrap}/bin/bwrap --unshare-all --die-with-parent --new-session --clearenv --ro-bind /nix/store /nix/store --proc /proc --dev /dev --tmpfs /tmp --bind /c/herdr-matrix/play /c/herdr-matrix/play -- ${pkgs.ffmpeg-headless}/bin/ffmpeg "$@"
+      '';
+    in
+    assert lib.hasPrefix "/nix/store/" wrapper;
+    assert !(lib.any (lib.hasPrefix "\"HERDR_MATRIX_MUSIC_FFMPEG=") (service bare).Service.Environment);
+    pkgs.runCommand "herdr-matrix-module-music-ffmpeg" { } ''
+      tail -n +2 ${wrapper} | grep -v '^$' | diff - ${expected}
+      touch $out
+    '';
   # The record of the turns: off by default, else its directory
   # in the state home and its days
   module-record =

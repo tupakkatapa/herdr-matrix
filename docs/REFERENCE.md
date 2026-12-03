@@ -300,6 +300,7 @@ herdr-matrix send <file> [caption]...
 - The bot drops a file when the agent is gone, or when the file is older than 10 minutes, for example after downtime.
 - A file that the homeserver fails to take (no connection, or a 5xx answer) is tried 3 times, one minute apart, within 10 minutes. Then one notice, `Could not send <name>: <why>`, says why.
 - Another failure gives that notice at once.
+- `herdr-matrix play` plays an audio file in a call. See [Music](#music).
 
 ## Reactions
 
@@ -501,7 +502,7 @@ programs.herdr.matrix.call = {
 - A typed message, a voice message and a prompt from the machine keep their text in the chat, as outside a call.
 - The answer to a prompt from the machine waits for a quiet moment. The moment is quiet when all of these hold:
   - You do not speak, and the bot keeps nothing that you said.
-  - The call has nothing to play.
+  - The call has nothing to play. The music does not count.
   - No turn that you started in the call waits for its answer.
 - The call says that answer after "From a timer:", in the main chat after "From a timer of <agent>:". The chat shows its text as a quiet notice. When the speech leaves out some of it, the text shows as a message that notifies. When you speak over the bot, the bot drops that answer too. While you cannot hear the call, the call says that answer, and the chat shows it again, after "From a timer:", as a message that notifies.
 - When the call ends before the turn, the answer follows `!speak`: a voice message after `!speak on` or `!speak voice`, else text only.
@@ -512,7 +513,7 @@ programs.herdr.matrix.call = {
     - When whisper cannot hear it, or no `heard` line comes within the longest utterance and 2 s, the bot drops the rest as for words.
   - Shorter speech, such as "mm", "okay" or a cough: the answer goes on at full volume when your speech ends.
   - A key or a command alone, such as "stop" or "cancel", stops the bot too, once whisper heard it. A word that only shows that you listen does not, and neither does "attach", nor a word of the sentence the bot plays or said up to 1 s before: it may be its own voice.
-  - Only speech 10 dB louder than the echo of the bot counts toward the 0.6 s, so the voice of the bot through your speaker does not stop it. The echo is the loudest step that the helper played in the last 0.7 s, at the volume it played at, `call.echoCoupling` (−15 dB) lower.
+  - Only speech 10 dB louder than the echo of the bot counts toward the 0.6 s, so the voice of the bot through your speaker does not stop it. The echo is the loudest step that the helper played in the last 0.7 s, the music too, at the volume it played at, `call.echoCoupling` (−15 dB) lower.
   - Tune `call.echoCoupling` from the journal line `call hushed`: `level` is your speech, and `gate` the level it had to pass. When the bot stops on its own voice, `level` is the echo: raise `call.echoCoupling` until `gate` is above it. When it does not stop as you speak over it, lower `call.echoCoupling`.
 - After your words dropped an answer of the agent, your next prompt to that agent in that call tells it where, on its first line: `[Matrix] [voice] [call] [cut: heard up to "<sentence>"; <n> sentences not heard]`.
   - `<sentence>` is the last sentence of that answer that the helper played to its end while you did not speak over it. It is on one line, without quotes or brackets, and 60 characters at most: a longer one ends with `…`.
@@ -540,10 +541,37 @@ programs.herdr.matrix.call = {
 - While the call plays something of the bot, the bot refuses a spoken "attach": `Not attached: say attach again when the call is quiet.`
 - A voice message is different: a voice message "yes" answers a permission prompt (see [Limitations](#limitations)). In a call, the microphone is open all the time, and speech near you can be heard as "yes".
 
+### Music
+
+An agent plays an audio file in the call, such as a song that you ask for:
+
+```sh
+herdr-matrix play <file> [caption]...
+```
+
+- The command works as `herdr-matrix send` does: only in a herdr pane, with the same queue and the same refusals. It also refuses a file larger than 64 MiB.
+- The file plays in the call of the agent's own chat, else in the call of the main chat while the agent is attached there. Without such a call, the chat of the agent says quietly `Could not play <name>: not in a call`, and nothing plays.
+- ffmpeg makes a copy of the file into 48 kHz mono at about −23 LUFS, beside the loop of the bot, in 1 minute at most. It takes the first audio stream of an mp3, Ogg (Vorbis or Opus), FLAC, wav, AAC, MP4 or M4A (AAC or ALAC), Matroska or WebM file, decodes no picture, and opens no other file. With the module, it runs in a sandbox: see [SECURITY.md](SECURITY.md#calls). When ffmpeg cannot make music of the file, the chat says quietly `Could not play <name>: not an audio file that can be played`. The journal says why, with `<file>` in place of the path of the copy.
+- The call plays the first 10 minutes. The chat says quietly `▶️ <caption or name> (m:ss) in the call`, or `(the first 10:00)` for a longer file. The call says nothing.
+- The music plays under the voice. The voice of the bot, its tones and your speech make it play at a quarter of its volume.
+- When you speak over the bot, the voice stops as [Speaking](#speaking) says. The music plays on. The music is not the bot's speech: speech over the music alone stops nothing.
+- While there is music, only a sound 10 dB louder than the echo of what the call plays starts an utterance: the gate of `call.echoCoupling`. So music that comes back through your microphone does not become a prompt. With an earbud, the echo is small.
+- The music counts as something that the call plays: "okay", "ok" and "yeah" are fillers. See [Hearing](#hearing).
+- What you said is heard over the music when it started while the music played, or up to 1 s after it paused or stopped. Such words are no key and no command, except "stop", which always stops the agent: the chat shows them quietly, then `Not sent: I heard it over the music. Say it again when the call is quiet.` As words, they go to the agent that plays the music, as a prompt.
+- While the agent of the call waits on a choice, the music pauses. It plays on once the choice ended, unless you paused it. "resume the music" then says quietly `The music waits for your answer.` Words heard over the music answer no choice: the chat shows them, then the same notice.
+- One file plays at a time. A new file replaces the music, and a file that ffmpeg still makes for the same call.
+- While there is music, say "pause the music" to pause it, "resume the music" or "play the music" to play it on from there, and "stop the music" or "music off" to stop it. Each phrase goes alone, after the pause that ends what you say. The call plays the tone of a line of the bot, and the chat shows the phrase quietly: `🗣️ <what you said> → pause the music`, `resume the music` or `stop the music`.
+- "stop" alone stops the agent, as always, and also stops the music. "pause", "resume" and "play" alone go to the agent as words.
+- The music plays only while the call talks to the agent that played it. When the call talks to another agent, or to none, as after `!attach` or when the agent is gone, the music stops, and the chat says quietly `The music stopped: the call talks to another agent.` Words heard over the music then go to no agent: the chat shows them, then the same notice.
+- The music ends when the call ends, or when the helper starts again: the chat then says quietly `The music stopped: my audio connection started again.` While someone beside you is in the call, nothing plays: the chat says quietly `Could not play <name>: someone else is in the call`.
+- When the helper cannot play the music, the chat says quietly `Could not play <name>: the call could not play it`.
+- The journal says `<room or pane> call music <ms>` when the music starts, and `<room or pane> call music paused`, `resumed`, `stopped`, `ended` or `failed`. It never shows the name.
+- The record gets no line for the music, or for a word to it.
+
 ### Files and journal
 
-- The helper writes each utterance to a directory of the call, `calls/<id>` in the files directory, one for each join (see [Troubleshooting](#troubleshooting)). The bot writes there what it says.
-- The bot removes each file after use, and the directory when the call ends. At start, it removes `calls` whole.
+- The helper writes each utterance to a directory of the call, `calls/<id>` in the files directory, one for each join (see [Troubleshooting](#troubleshooting)). The bot writes there what it says, and the music.
+- The bot removes each file after use, and the directory when the call ends. At start, it removes `calls` whole, and `play`, where it keeps the copies of the files to play. A copy goes once ffmpeg made music of it, or when a newer file takes its place.
 - The module runs the helper in a bubblewrap sandbox: it writes only in `calls`, and reads the Nix store and what TLS needs. The module sets the bot's `XDG_CACHE_HOME` to `xdg.cacheHome`, so `calls` is where the sandbox has it. See [SECURITY.md](SECURITY.md#calls).
 - The bot refuses an utterance that is not a regular file in that directory, and logs `error: <room or pane> call: <path> is not a file in <directory>`.
 - The journal says these lines, with the length in characters. It never shows the text.
@@ -597,7 +625,9 @@ The bot and the helper exchange JSON lines: the bot writes to the helper's stdin
 | Join | Bot to helper, the first line | `url`: the media server. `token`: the token of the media server. `owner`: the start of the owner's identity, `<user id>:`. `dir`: the directory of the call's audio. `echo_coupling`: `call.echoCoupling`, from −40 to 0; −15 without it | The helper joins the room and hears only the owner |
 | Say | Bot to helper | `say`: the path of a wav in `dir` | The helper plays the files in order |
 | Cue | Bot to helper | `cue`: `"working"`, `"failed"` or `"notice"` | The helper plays the cue, the failure tone, or the tone of a line of the bot |
-| Hush | Bot to helper | `hush`: `true` | The helper stops what it plays and drops its queue. It writes no `said` for those wavs |
+| Music | Bot to helper | `music`: the path of a wav in `dir` | The helper plays the wav as the music, under the Say wavs and the cues, in place of the music before. See [Music](#music) |
+| Music control | Bot to helper | `music`: `"pause"`, `"resume"` or `"stop"` | The helper pauses the music and keeps its place, plays it on from there, or drops it |
+| Hush | Bot to helper | `hush`: `true` | The helper stops the Say wav or the cue that plays and drops its queue. It writes no `said` for those wavs. The music plays on |
 | Quit | Bot to helper | `quit`: `true` | The helper stops what it plays, leaves the room and exits. A closed stdin does the same |
 | `joined` | Helper to bot | `event`, `room`, `identity`: the helper's own identity, `end_ms`: the silence that ends an utterance, `max_ms`: the longest utterance | The bot is in the call, logs the line and says so in the chat. A `heard` line without `end` ended `end_ms` before the bot read it |
 | `participants` | Helper to bot | `event`, `count`: the participants beside the helper, the owner too, `strangers`: those of them whose identity does not start with `owner` | At the join, and when a participant comes or goes. With `count` above 1 or any `strangers`, the bot leaves the call, drops the `heard` lines that came with it, sends Hush and makes no more sentences. At 0 for 2 minutes, the bot leaves the call |
@@ -607,10 +637,12 @@ The bot and the helper exchange JSON lines: the bot writes to the helper's stdin
 | `speaking` | Helper to bot | `event` | The owner started to speak, after about 0.3 s of sound. A `heard` line of that utterance follows. Until then, the bot gives the agent nothing of what it keeps, and holds the Say lines of an answer. See [Hearing](#hearing) |
 | `heard` | Helper to bot | `event`, `path`: the wav of one utterance in `dir`, `ms`: its length, `end`: the time of its last sound, `at`: the time of the line, both in ms since 1970 | whisper hears it. The wait for the owner's silence starts at `end`; without `end`, `end_ms` before the bot read the line. `end` and `ms` give the pause before an utterance that joins the kept text. See [Hearing](#hearing) |
 | `lost` | Helper to bot | `event` | The utterance under way is lost: its wav could not be written. No `heard` line follows. The bot logs it, and waits no more for it. It does the same after an `error` line, and when no `heard` line comes within `max_ms` and 2 s of `speaking` |
-| `barge_in` | Helper to bot | `event` | The owner spoke while the helper played a wav of a Say line, or a Say line came while he spoke. It follows the `speaking` line. The helper plays on at a quarter of the volume until the utterance ends, then at full volume. The bot holds its next sentences until the `heard` line of that speech. Speech over the cue alone stops the cue and gives no `barge_in` |
-| `hushed` | Helper to bot | `event`, `voiced`: his voiced ms since he started to speak over them, the echo too; `coupling`: how far below what it played it takes the echo to be, in dB; `gate`: the level his speech passed, and `level`: the level of his steps that passed it, in dB of full scale | The owner spoke over the wavs of Say lines for more than 0.6 s, the pauses not counted. A step counts only when it is 10 dB louder than the echo of what the helper played. See [Speaking](#speaking). It follows the `barge_in` line. The helper stopped what it played and dropped its queue, as for Hush. The bot keeps the wavs until the `heard` line of that speech, then gives them again or drops the rest of the answer. See [Speaking](#speaking) |
+| `barge_in` | Helper to bot | `event` | The owner spoke while the helper played a wav of a Say line, or a Say line came while he spoke. It follows the `speaking` line. The helper plays on at a quarter of the volume until the utterance ends, then at full volume. The bot holds its next sentences until the `heard` line of that speech. Speech over the cue alone stops the cue and gives no `barge_in`, and so does speech over the music alone |
+| `hushed` | Helper to bot | `event`, `voiced`: his voiced ms since he started to speak over them, the echo too; `coupling`: how far below what it played it takes the echo to be, in dB; `gate`: the level his speech passed, and `level`: the level of his steps that passed it, in dB of full scale | The owner spoke over the wavs of Say lines for more than 0.6 s, the pauses not counted. A step counts only when it is 10 dB louder than the echo of what the helper played. See [Speaking](#speaking). It follows the `barge_in` line. The helper stopped the Say wav that played and dropped its queue, as for Hush. The bot keeps the wavs until the `heard` line of that speech, then gives them again or drops the rest of the answer. See [Speaking](#speaking) |
 | `said` | Helper to bot | `event`, `path`: a wav of a Say line | The wav played to its end. The bot removes it |
 | `failed` | Helper to bot | `event`, `path`: a wav of a Say line | The helper cannot read or play the wav. The bot removes it, and posts the answer it is of as a message that notifies |
+| `music_ended` | Helper to bot | `event`, `path`: the wav of a Music line | The music played to its end. The bot removes the wav |
+| `music_failed` | Helper to bot | `event`, `path`: the wav of a Music line, `reason`: `"stranger"` when someone beside the owner is in the room | The helper cannot read the wav, or it dropped the music because someone beside the owner is in the room. The bot removes the wav and says why in the chat |
 | `error` | Helper to bot | `event`, `message` | The bot logs it. Before `joined`, the join failed, and the bot tries again. After a failure that ends the helper, the bot leaves the call |
 | `reconnecting`, `reconnected` | Helper to bot | `event` | The media server lost the helper, and the helper joins again on its own. The bot logs it |
 | `not_listening` | Helper to bot | `event` | The media server rates the connection of each participant of the owner as lost, so he may not hear the helper. The bot logs it, and posts the answers to the chat too. See [Speaking](#speaking) |
@@ -618,7 +650,7 @@ The bot and the helper exchange JSON lines: the bot writes to the helper's stdin
 | `quality` | Helper to bot | `event`, `participant`: the identity of a participant of the owner, `quality`: `excellent`, `good`, `poor` or `lost` | The media server rated the connection of that participant anew. The helper writes the line only when that rating changed, or for the first rating after the participant joined. The bot logs it |
 | `left` | Helper to bot | `event` | The helper left the room. The bot starts a new helper once, else leaves the call. See [Joining](#joining) |
 
-- The helper ignores a line that is not JSON, or that is none of Say, Cue, Hush and Quit, such as `{"cue": "other"}` or `{"quit": false}`. A Say line whose wav the helper cannot read or play gives an `error` line and a `failed` line.
+- The helper ignores a line that is not JSON, or that is none of Say, Cue, Music, Hush and Quit, such as `{"cue": "other"}`, `{"music": "music-1.wav"}` or `{"quit": false}`. A Say line whose wav the helper cannot read or play gives an `error` line and a `failed` line. A Music line whose wav it cannot read gives an `error` line and a `music_failed` line.
 - A join line that the helper cannot read, one with an empty `owner`, or one whose `url` is not `wss://` and not `ws://` to this host, gives an `error` line, and the helper exits with code 1.
 - The bot logs each line of the helper that it does not act on as `<room or pane> call helper: <line>`: `joined`, `participant`, `error`, `reconnecting`, `reconnected`, `quality`, `left`, `participants` of 1 or less, an unknown event, an event without a field it needs, and a line that is not JSON.
 - The bot ignores a `said` line whose path it did not give the helper. It refuses a `heard` path that is not a regular file in `dir`. See [Files and journal](#files-and-journal).
@@ -836,6 +868,7 @@ herdr-matrix                                run the bot, as its service does
 herdr-matrix prompt <agent> <text>...       queue a prompt for an agent; it waits while the agent works or waits on a choice, and is dropped when the name matches no agent or several, or after 10 minutes
 herdr-matrix prompt --cwd <dir> <text>...   the same, for the one agent working in <dir>
 herdr-matrix send <file> [caption]...       post a file to the owner's chat, from a herdr pane
+herdr-matrix play <file> [caption]...       play an audio file in the owner's call, from a herdr pane
 herdr-matrix react <emoji> [--to <words>]   react to the owner's newest message this agent got, or to the newest that holds the words; from a herdr pane
 herdr-matrix react --clear [--to <words>]   remove that reaction
 herdr-matrix chats rooms|read|search|send   the owner's bridged chats, through the gate
@@ -845,7 +878,7 @@ herdr-matrix help                           this text
 ```
 
 - `herdr-matrix help`, `-h` and `--help` print this text and exit with code 0.
-- After `send`, `prompt`, `react` and `guide`, only `-h` and `--help` print it: `herdr-matrix send help` posts a file named `help`. `chats --help` prints the usage of `chats`.
+- After `send`, `play`, `prompt`, `react` and `guide`, only `-h` and `--help` print it: `herdr-matrix send help` posts a file named `help`. `chats --help` prints the usage of `chats`.
 - `gate` takes no `--help`: the gate service runs it.
 - Arguments that fit no line print the text on stderr and exit with code 2.
 - The bot's own command without arguments does the same when `HERDR_MATRIX_HOMESERVER` and `HERDR_MATRIX_TOKEN` are not set.
@@ -916,6 +949,7 @@ Files:
 - A one-word voice message such as "yes" answers a choice at once, a permission prompt too, and whisper may hear such a word in noise. What you say in a call does not answer a permission prompt. See [Calls](#calls).
 - In a call, the helper finds speech by its level alone: a loud noise near you can be an utterance, and soft speech in noise can be lost.
 - In a call, the bot sees only that your connection to the media server is lost. When your call app stays connected but stops its audio output, or sends it to another device, the bot cannot see it, and the call plays to no one. Element X may do this when the call screen leaves the foreground. The join notice says to check the audio output. LiveKit tells the helper of no device that stops receiving its track.
+- In a call, the helper adds the music to the voice and cuts what passes full scale: a loud part of the music under a loud sentence can clip. The music plays at a quarter of its volume under the voice, at about −23 LUFS, so this is rare.
 - Without `speak.enable`, after `!transcript off`, the chat shows no progress of a turn that you start in a call: only its last message.
 - Speech leaves out a bare address and keeps the words around it: "See <https://example.org>." is said as "See .", then "The link is in the chat."
 - The leave notice of a call shows the last error of the helper as the helper wrote it, in the words of LiveKit.

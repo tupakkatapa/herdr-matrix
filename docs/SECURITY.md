@@ -40,7 +40,19 @@ With `call.enable`, the bot joins calls ([Calls](REFERENCE.md#calls)).
 - The call also says the answer of a turn that started outside the bot, such as a prompt typed at the desk, or a turn that a confined agent starts by itself. So text that the agent chose comes into the call, and the one-word echo above applies to it too.
 - While the call plays something of the bot, the bot refuses a spoken "attach". So an answer heard back cannot attach the chat to another agent.
 - The bot never approves anything by itself.
-- The audio of a call is in a private directory of the bot's user (mode `0700`). The bot removes each file after use, and the directory when the call ends. At start, it removes the audio of the calls of an earlier run.
+- An agent can play an audio file in the call with `herdr-matrix play` ([Music](REFERENCE.md#music)). The file plays only in the call of the agent's own chat, or of the main chat while the agent is attached there. A confined agent needs `allow.sendFiles`, as for `herdr-matrix send`.
+  - ffmpeg reads a private copy of the file, 64 MiB at most, in `$XDG_CACHE_HOME/herdr-matrix/play`, for 1 minute at most. It opens only that copy (`-protocol_whitelist file,pipe`), only as an audio file (`-format_whitelist`), and decodes only audio (`-codec_whitelist`). It never opens a list that names other files, such as `concat` or `hls`, and decodes no picture. The bot stops it when it writes more than 64 KiB of errors.
+  - With the module, this ffmpeg runs in a bubblewrap sandbox: no network, the Nix store read-only, `$XDG_CACHE_HOME/herdr-matrix/play` read and write, an empty `/tmp`, its own `/proc` and `/dev`, and no environment variable. `checks.module-music-ffmpeg` holds that the sandbox binds nothing else. So an agent cannot make ffmpeg read a file that the agent cannot read. Without the module, the bot runs the program that `HERDR_MATRIX_MUSIC_FFMPEG` names, else `ffmpeg` on `PATH`, with the environment above and without a sandbox.
+  - The bot moves the wav into the directory of the call by a rename, so it never writes through a symlink that the helper left there.
+  - The agent chooses the music, and the music comes back through your microphone: whisper can hear its words as yours. These rules keep it from acting for you:
+    - While there is music, only a sound 10 dB louder than its echo, by `call.echoCoupling`, starts an utterance. The gate covers only the start: once you speak, the music under your voice is in the recording too.
+    - What the microphone heard over the music, an utterance that started while it played or up to 1 s after it paused or stopped, is no key and no command: the bot refuses it, but "stop". It is judged when it was heard, not when it goes.
+    - A nod over the music is a filler.
+    - While the agent of the call waits on a choice, the music pauses, and words heard over the music answer no choice.
+    - A heard "stop" stops the agent and the music. A stop is safe.
+    - The music plays only while the call talks to the agent that played it, and stops when the call talks to another agent. What was heard over the music never goes to another agent.
+  - Words of the music that pass the gate can still reach the agent that plays it as a prompt, with the standing of what you say. They never reach another agent. A loud speaker, or a coupling set too low, makes that likelier. With an earbud, the echo is small.
+- The audio of a call is in a private directory of the bot's user (mode `0700`). The bot removes each file after use, and the directory when the call ends. At start, it removes the audio of the calls of an earlier run, and the copies of the files to play.
 - The bot reads only a regular file that the helper names in that directory, never a symlink. It copies the file to a private directory of its own, `$XDG_CACHE_HOME/herdr-matrix/hear`, and `ffmpeg` and `whisper-cli` read and write only that copy and the files beside it. It refuses a file larger than 64 MiB, and copies no more of it. It writes each answer to a new file, so it never writes through a symlink that the helper left.
 - With the module, the helper runs in a bubblewrap sandbox, as your user. It has:
   - the network of the host;
@@ -168,7 +180,7 @@ Each grant is one path that only this sandbox holds:
   - They go to the socket `/run/herdr-matrix-gate/<user>.nora/socket`, whose gate refuses other commands with `not allowed for this agent`.
   - `allow.chats.rooms` limits the agent to these room ids. To the agent, other rooms do not exist.
   - They need `gate.enable`. The rules of the [chat gate](#chats-for-the-agents) apply first.
-- `allow.sendFiles`, on by default, gives `herdr-matrix send`. You already get every text of the agent. The file goes to the queue `$XDG_CACHE_HOME/herdr-matrix/uploads/nora`, and the bot posts it as the agent working in `cwd`. The queue names the agent, never what the agent writes in it.
+- `allow.sendFiles`, on by default, gives `herdr-matrix send` and `herdr-matrix play`. You already get every text of the agent. The file goes to the queue `$XDG_CACHE_HOME/herdr-matrix/uploads/nora`, and the bot posts it as the agent working in `cwd`. The queue names the agent, never what the agent writes in it.
 - `allow.react`, on by default, gives `herdr-matrix react`. The reaction goes to the queue `$XDG_CACHE_HOME/herdr-matrix/reactions/nora`, and the bot puts it as the agent working in `cwd`, on a message that this agent got. The queue names the agent, never what the agent writes in it. The bot checks the emoji again.
 
 The bot reads the agent's answers from the newest session file in its state directory. It reads what the agent writes there and in its queue as untrusted: it follows no symlink and opens only regular files.

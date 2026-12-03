@@ -77,6 +77,24 @@ impl Bot {
         Ok(typed)
     }
 
+    /// Shows quietly in `chat` what the owner said in a call, `heard`, and
+    /// what the bot `did` of it.
+    pub(in crate::bot) fn echo_did(
+        &mut self,
+        heard: &str,
+        did: &str,
+        chat: Option<&Chat>,
+    ) -> Result<()> {
+        let body = format!("{TRANSCRIPT} {heard} \u{2192} {did}");
+        let html = format!(
+            "{TRANSCRIPT} {} \u{2192} {}",
+            transcript(heard),
+            escape(did)
+        );
+        self.say_html(&body, &html, To::chat(chat).quiet())?;
+        Ok(())
+    }
+
     /// What the owner said in the call in `chat`, the own chat of the agent
     /// in pane `own_pane` or the main chat: handled as a voice message, in
     /// the main timeline. A refusal shows what was heard. A failure is said

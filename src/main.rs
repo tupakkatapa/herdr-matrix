@@ -2,13 +2,16 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use herdr_matrix::app::{Target, from_env, nap, queue_file, queue_prompt, queue_reaction, serve};
+use herdr_matrix::app::{
+    Target, from_env, nap, queue_file, queue_play, queue_prompt, queue_reaction, serve,
+};
 use herdr_matrix::{chats, gate};
 
 const USAGE: &str = "usage: herdr-matrix                                run the bot, as its service does
        herdr-matrix prompt <agent> <text>...       queue a prompt for an agent; it waits while the agent works or waits on a choice, and is dropped when the name matches no agent or several, or after 10 minutes
        herdr-matrix prompt --cwd <dir> <text>...   the same, for the one agent working in <dir>
        herdr-matrix send <file> [caption]...       post a file to the owner's chat, from a herdr pane
+       herdr-matrix play <file> [caption]...       play an audio file in the owner's call, from a herdr pane
        herdr-matrix react <emoji> [--to <words>]   react to the owner's newest message this agent got, or to the newest that holds the words; from a herdr pane
        herdr-matrix react --clear [--to <words>]   remove that reaction
        herdr-matrix chats rooms|read|search|send   the owner's bridged chats, through the gate
@@ -67,7 +70,11 @@ fn run() -> anyhow::Result<ExitCode> {
             return Ok(ExitCode::SUCCESS);
         }
         [command, arg]
-            if help(arg) && matches!(command.as_str(), "send" | "prompt" | "react" | "guide") =>
+            if help(arg)
+                && matches!(
+                    command.as_str(),
+                    "send" | "play" | "prompt" | "react" | "guide"
+                ) =>
         {
             println!("{USAGE}");
             return Ok(ExitCode::SUCCESS);
@@ -94,6 +101,10 @@ fn run() -> anyhow::Result<ExitCode> {
         }
         [command, file, caption @ ..] if command == "send" => {
             queue_file(&env, Path::new(file), &caption.join(" "))?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        [command, file, caption @ ..] if command == "play" => {
+            queue_play(&env, Path::new(file), &caption.join(" "))?;
             return Ok(ExitCode::SUCCESS);
         }
         [command, what, rest @ ..] if command == "react" => {

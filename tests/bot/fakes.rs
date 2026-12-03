@@ -1149,6 +1149,7 @@ impl T {
                 reactions: Some(self.reactions()),
                 agents: Vec::new(),
                 calls: None,
+                music: None,
                 record: None,
             },
         )
@@ -1420,6 +1421,7 @@ impl T {
             name: name.into(),
             caption: caption.map(str::to_owned),
             at: self.now(),
+            play: false,
         };
         let mut file = std::fs::File::open(&source).expect("open");
         herdr_matrix::inbox::queue_upload(&self.uploads(), &upload, &mut file).expect("queued");

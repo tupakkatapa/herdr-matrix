@@ -641,6 +641,206 @@ fn ffmpeg_opens_local_files_only() {
     );
 }
 
+/// A file of the bot's to play, in its private directory.
+fn song(dir: &Path) -> PathBuf {
+    let work = dir.join("work");
+    fs::create_dir_all(&work).expect("mkdir");
+    let song = work.join("1-x-song.mp3");
+    fs::write(&song, "music").expect("write");
+    song
+}
+
+#[test]
+fn music_is_mono_at_48_khz_of_an_audio_file_only_and_10_minutes_at_most() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    let args = dir.path().join("args");
+    // A wav head and 3 s of 48 kHz mono 16-bit
+    script(
+        dir.path(),
+        "ffmpeg",
+        &format!(
+            "printf '%s\\n' \"$@\" > {}\nfor a; do out=$a; done; head -c {} /dev/zero > \"$out\"",
+            args.display(),
+            44 + 3 * 96_000
+        ),
+    );
+    let song = song(dir.path());
+    let (wav, ms) =
+        voice::music(&dir.path().join("ffmpeg"), &song, voice::MUSIC_TIMEOUT).expect("music");
+    assert_eq!(ms, 3000);
+    assert!(wav.is_file() && wav.starts_with(dir.path().join("work")));
+    assert!(!song.exists());
+    let args = fs::read_to_string(&args).expect("args");
+    let args: Vec<&str> = args.lines().collect();
+    let input = args.iter().position(|a| *a == "-i").expect("an input");
+    let has = |part: &[&str], pair: [&str; 2]| part.windows(2).any(|w| w == pair);
+    assert!(
+        has(&args[..input], ["-protocol_whitelist", "file,pipe"]),
+        "{args:?}"
+    );
+    let listed = |option: &str| {
+        args[..input]
+            .windows(2)
+            .find(|w| w[0] == option)
+            .map_or_else(|| panic!("{option} in {args:?}"), |w| w[1])
+    };
+    let formats = listed("-format_whitelist");
+    assert!(
+        !formats.contains("concat") && !formats.contains("hls"),
+        "{formats}"
+    );
+    let codecs = listed("-codec_whitelist");
+    assert!(
+        !codecs.contains("png") && codecs.contains("flac"),
+        "{codecs}"
+    );
+    assert_eq!(args[input + 1], song.display().to_string());
+    for pair in [
+        ["-map", "0:a:0"],
+        ["-ac", "1"],
+        ["-ar", "48000"],
+        ["-t", "600"],
+        ["-c:a", "pcm_s16le"],
+    ] {
+        assert!(has(&args[input..], pair), "{pair:?} in {args:?}");
+    }
+}
+
+#[test]
+fn ffmpeg_that_writes_too_much_is_stopped() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    script(dir.path(), "ffmpeg", "head -c 100000 /dev/zero >&2");
+    let song = song(dir.path());
+    let err = voice::music(&dir.path().join("ffmpeg"), &song, voice::MUSIC_TIMEOUT)
+        .expect_err("too much");
+    assert!(err.to_string().contains("wrote over 65536 bytes"), "{err}");
+    assert_eq!(leftovers(dir.path()), Vec::<PathBuf>::new());
+}
+
+/// Runs the ffmpeg of the `PATH` with `args` in `dir`; true when it
+/// worked.
+fn ffmpeg_in(dir: &Path, args: &[&str]) -> bool {
+    Command::new("ffmpeg")
+        .args(["-nostdin", "-loglevel", "error"])
+        .args(args)
+        .current_dir(dir)
+        .status()
+        .expect("ffmpeg on PATH")
+        .success()
+}
+
+#[test]
+fn real_ffmpeg_makes_music_of_audio_files_and_of_no_list_of_files() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    let at = dir.path();
+    let sine = ["-f", "lavfi", "-i", "sine=frequency=440:duration=2"];
+    for (name, codec) in [
+        ("a.mp3", "libmp3lame"),
+        ("a.ogg", "libvorbis"),
+        ("a.opus", "libopus"),
+        ("a.flac", "flac"),
+        ("a.m4a", "aac"),
+        ("alac.m4a", "alac"),
+        ("a.wav", "pcm_s24le"),
+    ] {
+        assert!(
+            ffmpeg_in(at, &[&sine[..], &["-c:a", codec, "-y", name]].concat()),
+            "{name}"
+        );
+    }
+    assert!(ffmpeg_in(
+        at,
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:s=64x64:d=1",
+            "-frames:v",
+            "1",
+            "-y",
+            "cover.png"
+        ]
+    ));
+    assert!(ffmpeg_in(
+        at,
+        &[
+            "-i",
+            "a.mp3",
+            "-i",
+            "cover.png",
+            "-map",
+            "0",
+            "-map",
+            "1",
+            "-c",
+            "copy",
+            "-disposition:v",
+            "attached_pic",
+            "-y",
+            "cover.mp3"
+        ]
+    ));
+    let hls = [&sine[..], &["-f", "hls", "-y", "list.m3u8"]].concat();
+    assert!(ffmpeg_in(at, &hls));
+    fs::write(
+        at.join("list.ffconcat"),
+        "ffconcat version 1.0\nfile 'a.mp3'\n",
+    )
+    .expect("write");
+    // Without the whitelists, ffmpeg would read the files a list names
+    for list in ["list.m3u8", "list.ffconcat"] {
+        let plain = ["-i", list, "-f", "wav", "-y", "plain.wav"];
+        assert!(ffmpeg_in(at, &plain), "{list}");
+    }
+    // The copy sits beside the files that a list names
+    let music = |name: &str| {
+        let copy = at.join(format!("1-x-{name}"));
+        fs::copy(at.join(name), &copy).expect("copy");
+        let made = voice::music(Path::new("ffmpeg"), &copy, voice::MUSIC_TIMEOUT);
+        assert!(!copy.exists(), "{name}");
+        made
+    };
+    for name in [
+        "a.mp3",
+        "a.ogg",
+        "a.opus",
+        "a.flac",
+        "a.m4a",
+        "alac.m4a",
+        "a.wav",
+        "cover.mp3",
+    ] {
+        let (wav, ms) = music(name).unwrap_or_else(|err| panic!("{name}: {err}"));
+        assert!((1900..=2200).contains(&ms), "{name}: {ms}");
+        fs::remove_file(wav).expect("remove");
+    }
+    for name in ["list.m3u8", "list.ffconcat", "cover.png"] {
+        assert!(music(name).is_err(), "{name}");
+        assert!(!at.join(format!("1-x-{name}.wav")).exists(), "{name}");
+    }
+}
+
+#[test]
+fn file_without_audio_is_no_music_and_leaves_nothing() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    script(
+        dir.path(),
+        "ffmpeg",
+        "for a; do out=$a; done; echo part > \"$out\"\n\
+         echo \"Stream map '0:a:0' matches no streams.\" >&2\n\
+         echo 'Error opening output files: Invalid argument' >&2; exit 234",
+    );
+    let song = song(dir.path());
+    let err = voice::music(&dir.path().join("ffmpeg"), &song, voice::MUSIC_TIMEOUT)
+        .expect_err("no audio");
+    assert_eq!(err.to_string(), "no audio in it");
+    assert_eq!(leftovers(dir.path()), Vec::<PathBuf>::new());
+}
+
 #[test]
 fn failed_whisper_cleans_up() {
     let _serial = serial();
@@ -1903,9 +2103,14 @@ fn prompt_command_queues_by_cwd() {
 /// `herdr-matrix send` in a pane, with `XDG_CACHE_HOME` set; its exit
 /// code and what it wrote on stderr.
 fn send(cache: &Path, pane: Option<&str>, args: &[&str]) -> (Option<i32>, String) {
+    queue_by("send", cache, pane, args)
+}
+
+/// `herdr-matrix <verb>` in a pane, as `send` runs it.
+fn queue_by(verb: &str, cache: &Path, pane: Option<&str>, args: &[&str]) -> (Option<i32>, String) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_herdr-matrix"));
     command
-        .arg("send")
+        .arg(verb)
         .args(args)
         .env_clear()
         .env("XDG_CACHE_HOME", cache);
@@ -1952,6 +2157,7 @@ fn send_command_queues_a_copy() {
             serde_json::from_slice(&fs::read(path).expect("read")).expect("JSON");
         let data = path.with_extension("data");
         assert_eq!(fs::read(data).expect("a copy"), b"picture");
+        assert_eq!(entry.get("play"), None);
         entries.push((
             entry["pane"].clone(),
             entry["name"].clone(),
@@ -2022,6 +2228,113 @@ fn send_command_in_a_sandbox_queues_in_the_agents_queue() {
 }
 
 const NO_PANE: &str = "send works only in a herdr pane: HERDR_PANE_ID is not set";
+
+/// The entries of the queue `dir`, each with its copy.
+fn queued_files(dir: &Path) -> Vec<(serde_json::Value, Vec<u8>)> {
+    let mut paths: Vec<PathBuf> = fs::read_dir(dir)
+        .expect("a queue")
+        .map(|e| e.expect("entry").path())
+        .filter(|p| p.extension() == Some("json".as_ref()))
+        .collect();
+    paths.sort();
+    paths
+        .iter()
+        .map(|p| {
+            let entry = serde_json::from_slice(&fs::read(p).expect("read")).expect("JSON");
+            (entry, fs::read(p.with_extension("data")).expect("a copy"))
+        })
+        .collect()
+}
+
+#[test]
+fn play_command_queues_a_copy_to_play() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    let song = dir.path().join("song.mp3");
+    fs::write(&song, "music").expect("write");
+    let song = song.display().to_string();
+    assert_eq!(
+        queue_by("play", dir.path(), Some("w1:p2"), &[&song, "The", "song"]),
+        (Some(0), String::new())
+    );
+    let queued = queued_files(&dir.path().join("herdr-matrix/uploads"));
+    let [(entry, data)] = &queued[..] else {
+        panic!("{queued:?}");
+    };
+    assert_eq!(
+        (
+            &entry["pane"],
+            &entry["name"],
+            &entry["caption"],
+            &entry["play"]
+        ),
+        (
+            &"w1:p2".into(),
+            &"song.mp3".into(),
+            &"The song".into(),
+            &true.into()
+        )
+    );
+    assert_eq!(data, b"music");
+    let own = dir.path().join("uploads/nora");
+    let out = Command::new(env!("CARGO_BIN_EXE_herdr-matrix"))
+        .args(["play", &song])
+        .env_clear()
+        .env("HERDR_MATRIX_UPLOADS", &own)
+        .output()
+        .expect("ran");
+    assert_eq!(
+        (out.status.code(), String::from_utf8_lossy(&out.stderr)),
+        (Some(0), "".into())
+    );
+    let queued = queued_files(&own);
+    assert_eq!(
+        (&queued[0].0["pane"], &queued[0].0["play"]),
+        (&"".into(), &true.into())
+    );
+}
+
+#[test]
+fn play_command_refuses_as_send_does_and_a_file_over_64_mib() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    let song = dir.path().join("song.mp3");
+    fs::write(&song, "music").expect("write");
+    let big = dir.path().join("big.flac");
+    fs::File::create(&big)
+        .and_then(|f| f.set_len(voice::AUDIO_MAX + 1))
+        .expect("a sparse file");
+    let empty = dir.path().join("empty.mp3");
+    fs::write(&empty, "").expect("write");
+    let shown = |p: &Path| p.display().to_string();
+    for (pane, path, want) in [
+        (
+            None,
+            shown(&song),
+            "play works only in a herdr pane: HERDR_PANE_ID is not set".to_owned(),
+        ),
+        (
+            Some("w1:p2"),
+            shown(&empty),
+            format!("{}: empty", empty.display()),
+        ),
+        (
+            Some("w1:p2"),
+            shown(&big),
+            format!("{}: larger than 64 MiB", big.display()),
+        ),
+    ] {
+        assert_eq!(
+            queue_by("play", dir.path(), pane, &[&path]),
+            (Some(1), format!("herdr-matrix: {want}\n")),
+            "{path}"
+        );
+    }
+    let (code, err) = queue_by("play", dir.path(), Some("w1:p2"), &[]);
+    assert_eq!(code, Some(2));
+    assert!(err.starts_with("usage: herdr-matrix"), "{err}");
+    assert!(!dir.path().join("herdr-matrix/uploads").exists());
+}
 
 /// `herdr-matrix react` with `XDG_CACHE_HOME` and the variables `vars`;
 /// its exit code, stdout and stderr.

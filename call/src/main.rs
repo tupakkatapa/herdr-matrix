@@ -111,11 +111,22 @@ enum Tone {
     Notice,
 }
 
+/// What the bot asks of the music.
+#[derive(Debug, PartialEq)]
+enum Music {
+    /// Play this wav under the voice, in place of the music before
+    Play(PathBuf),
+    Pause,
+    Resume,
+    Stop,
+}
+
 /// A line of the bot after the join line.
 #[derive(Debug, PartialEq)]
 enum Command {
     Say(PathBuf),
     Cue(Tone),
+    Music(Music),
     Hush,
     Quit,
     Other,
@@ -126,6 +137,7 @@ fn parse_command(line: &str) -> Command {
     struct Line {
         say: Option<PathBuf>,
         cue: Option<String>,
+        music: Option<String>,
         #[serde(default)]
         hush: bool,
         #[serde(default)]
@@ -141,6 +153,15 @@ fn parse_command(line: &str) -> Command {
             "working" => Command::Cue(Tone::Working),
             "failed" => Command::Cue(Tone::Failed),
             "notice" => Command::Cue(Tone::Notice),
+            _ => Command::Other,
+        },
+        Ok(Line {
+            music: Some(music), ..
+        }) => match music.as_str() {
+            "pause" => Command::Music(Music::Pause),
+            "resume" => Command::Music(Music::Resume),
+            "stop" => Command::Music(Music::Stop),
+            path if Path::new(path).is_absolute() => Command::Music(Music::Play(path.into())),
             _ => Command::Other,
         },
         _ => Command::Other,
@@ -191,6 +212,17 @@ enum Event {
     },
     Failed {
         path: PathBuf,
+    },
+    /// The music of this wav played to its end
+    MusicEnded {
+        path: PathBuf,
+    },
+    /// The music of this wav cannot play, or stopped: `stranger` while
+    /// someone beside the owner is in the room
+    MusicFailed {
+        path: PathBuf,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<&'static str>,
     },
     Error {
         message: String,
@@ -364,6 +396,8 @@ struct Detector {
     /// The level below which a voiced step is not loud, in dB of full
     /// scale
     gate: f64,
+    /// While true, a step below `gate` starts no speech either
+    gate_start: bool,
     /// A part of a step from the last push
     partial: Vec<i16>,
     /// The levels of the last steps, `CUT_MS` of them
@@ -381,6 +415,7 @@ impl Detector {
             loud: 0,
             loud_power: 0.0,
             gate: f64::NEG_INFINITY,
+            gate_start: false,
             partial: Vec::new(),
             levels: VecDeque::new(),
         }
@@ -415,6 +450,7 @@ impl Detector {
             floor + FLOOR_RISE_DB * f64::from(STEP_MS) / 1000.0
         });
         let over = level - floor;
+        let starts = over >= START_DB && (!self.gate_start || level >= self.gate);
         self.samples.extend_from_slice(chunk);
         if self.levels.len() == steps(CUT_MS) {
             self.levels.pop_front();
@@ -426,7 +462,7 @@ impl Detector {
             (0, 0.0)
         };
         match self.phase {
-            Phase::Silent if over >= START_DB => {
+            Phase::Silent if starts => {
                 self.phase = Phase::Rising;
                 self.voiced = STEP_MS;
                 (self.loud, self.loud_power) = (loud, power);
@@ -434,7 +470,7 @@ impl Detector {
             }
             Phase::Silent => self.keep_pre(),
             Phase::Rising => {
-                self.voiced = if over >= START_DB {
+                self.voiced = if starts {
                     self.loud += loud;
                     self.loud_power += power;
                     self.voiced + STEP_MS
@@ -547,14 +583,21 @@ fn read_wav(path: &Path) -> Result<Vec<i16>> {
         .collect::<Result<Vec<_>, _>>()
         .with_context(|| format!("read {}", path.display()))?;
     let channels = usize::from(spec.channels.max(1));
-    let mono: Vec<i16> = all
-        .chunks(channels)
-        .map(|frame| {
-            let sum: i32 = frame.iter().map(|&s| i32::from(s)).sum();
-            let n = i32::try_from(frame.len()).unwrap_or(1);
-            i16::try_from(sum / n).unwrap_or_default()
-        })
-        .collect();
+    // Music of 10 minutes is 58 MB: a wav as it plays is not copied
+    let mono: Vec<i16> = if channels == 1 {
+        all
+    } else {
+        all.chunks(channels)
+            .map(|frame| {
+                let sum: i32 = frame.iter().map(|&s| i32::from(s)).sum();
+                let n = i32::try_from(frame.len()).unwrap_or(1);
+                i16::try_from(sum / n).unwrap_or_default()
+            })
+            .collect()
+    };
+    if spec.sample_rate == PLAY_RATE {
+        return Ok(mono);
+    }
     Ok(resample(&mono, spec.sample_rate, PLAY_RATE))
 }
 
@@ -604,32 +647,156 @@ fn cue(tone: Tone) -> Vec<i16> {
     out
 }
 
+/// `sample` at `percent` of its volume.
+fn scaled(sample: i16, percent: i32) -> i16 {
+    i16::try_from(i32::from(sample) * percent / 100).unwrap_or(sample)
+}
+
+/// The music: the wav the bot gave, none for no music, and its samples
+/// at `PLAY_RATE`; the next one to play; whether it is paused; and whether
+/// the owner speaks, which ducks it.
+#[derive(Default)]
+struct Tape {
+    path: Option<PathBuf>,
+    samples: Vec<i16>,
+    at: usize,
+    paused: bool,
+    under: bool,
+}
+
+/// The music under the clips: each clip mixes it in, and it plays alone
+/// while no clip plays.
+#[derive(Clone, Default)]
+struct Bed(Arc<Mutex<Tape>>);
+
+impl Bed {
+    fn tape(&self) -> std::sync::MutexGuard<'_, Tape> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Plays `samples`, of the wav `path`, from their start, in place of
+    /// the music before.
+    fn load(&self, path: PathBuf, samples: Vec<i16>) {
+        let mut tape = self.tape();
+        (tape.path, tape.samples) = (Some(path), samples);
+        (tape.at, tape.paused) = (0, false);
+    }
+
+    fn pause(&self, paused: bool) {
+        self.tape().paused = paused;
+    }
+
+    /// Drops the music; the wav it was of.
+    fn stop(&self) -> Option<PathBuf> {
+        let mut tape = self.tape();
+        tape.samples = Vec::new();
+        tape.path.take()
+    }
+
+    /// Ducks the music while the owner speaks.
+    fn duck(&self, under: bool) {
+        self.tape().under = under;
+    }
+
+    /// True while there is music, paused or not.
+    fn loaded(&self) -> bool {
+        self.tape().path.is_some()
+    }
+
+    /// True while music plays: not paused, and not at its end.
+    fn plays(&self) -> bool {
+        let tape = self.tape();
+        tape.path.is_some() && !tape.paused && tape.at < tape.samples.len()
+    }
+
+    /// The next `n` samples of the music, at `DUCK_PERCENT` of its volume
+    /// under a clip or while the owner speaks; none while none plays.
+    fn step(&self, n: usize, under_clip: bool) -> Option<Vec<i16>> {
+        let mut tape = self.tape();
+        if tape.path.is_none() || tape.paused || tape.at >= tape.samples.len() {
+            return None;
+        }
+        let end = (tape.at + n).min(tape.samples.len());
+        let percent = if under_clip || tape.under {
+            DUCK_PERCENT
+        } else {
+            100
+        };
+        let step = tape.samples[tape.at..end]
+            .iter()
+            .map(|&s| scaled(s, percent))
+            .collect();
+        tape.at = end;
+        Some(step)
+    }
+
+    /// The wav of the music once it played to its end: the music is over.
+    fn ended(&self) -> Option<PathBuf> {
+        let mut tape = self.tape();
+        if tape.at < tape.samples.len() {
+            return None;
+        }
+        tape.samples = Vec::new();
+        tape.path.take()
+    }
+}
+
+/// What a clip pushes to the track, a step of `STEP_MS` at a time: the
+/// clip, at `DUCK_PERCENT` of its volume while `ducked`, with the music
+/// under it; without a clip, the music alone, until it ends, pauses or
+/// stops. Each step goes to `played`.
+struct Steps {
+    clip: Option<Vec<i16>>,
+    at: usize,
+    ducked: Arc<AtomicBool>,
+    bed: Bed,
+    played: Played,
+}
+
+impl Iterator for Steps {
+    type Item = Vec<i16>;
+
+    fn next(&mut self) -> Option<Vec<i16>> {
+        let n = samples(STEP_MS, PLAY_RATE);
+        let step = match &self.clip {
+            None => self.bed.step(n, false)?,
+            Some(clip) if self.at < clip.len() => {
+                let end = (self.at + n).min(clip.len());
+                let percent = if self.ducked.load(Ordering::Relaxed) {
+                    DUCK_PERCENT
+                } else {
+                    100
+                };
+                let mut step: Vec<i16> = clip[self.at..end]
+                    .iter()
+                    .map(|&s| scaled(s, percent))
+                    .collect();
+                self.at = end;
+                if let Some(music) = self.bed.step(step.len(), true) {
+                    for (sample, under) in step.iter_mut().zip(music) {
+                        *sample = sample.saturating_add(under);
+                    }
+                }
+                step
+            }
+            Some(_) => return None,
+        };
+        self.played.push(power(&step));
+        Some(step)
+    }
+}
+
 /// Where the clips play: the published track.
 trait Sink: Clone + Send + 'static {
-    /// Plays `samples` at `PLAY_RATE` to their end, at `DUCK_PERCENT` of
-    /// their volume while `ducked`.
-    /// Each step it pushes goes to `played`.
-    fn play(
-        &self,
-        samples: Vec<i16>,
-        ducked: Arc<AtomicBool>,
-        played: Played,
-    ) -> impl Future<Output = Result<()>> + Send;
+    /// Plays `steps` at `PLAY_RATE` to their end.
+    fn play(&self, steps: Steps) -> impl Future<Output = Result<()>> + Send;
     /// Drops what it holds that did not play yet.
     fn clear(&self);
 }
 
 impl Sink for NativeAudioSource {
-    async fn play(&self, samples: Vec<i16>, ducked: Arc<AtomicBool>, played: Played) -> Result<()> {
-        for data in samples.chunks(self::samples(STEP_MS, PLAY_RATE)) {
-            let data: Vec<i16> = if ducked.load(Ordering::Relaxed) {
-                data.iter()
-                    .map(|&s| i16::try_from(i32::from(s) * DUCK_PERCENT / 100).unwrap_or(s))
-                    .collect()
-            } else {
-                data.to_vec()
-            };
-            played.push(power(&data));
+    async fn play(&self, steps: Steps) -> Result<()> {
+        for data in steps {
             let frame = AudioFrame {
                 data: data.as_slice().into(),
                 sample_rate: PLAY_RATE,
@@ -646,12 +813,13 @@ impl Sink for NativeAudioSource {
     }
 }
 
-/// A clip that plays: its number, the path the bot gave, its task, when it
-/// started, and the power of each of its steps.
+/// A clip that plays: its number, the path the bot gave, its task, and
+/// whether it is the music alone.
 struct Playing {
     clip: u64,
     path: Option<PathBuf>,
     task: JoinHandle<()>,
+    music: bool,
 }
 
 /// The power of each step pushed to the track in the last `ECHO_MS` and
@@ -691,7 +859,7 @@ impl Played {
 }
 
 /// What plays into the call: a queue of clips, each with the path the bot
-/// gave or none for the cue.
+/// gave or none for the cue, and the music under them.
 struct Player<S> {
     sink: S,
     queue: VecDeque<(Option<PathBuf>, Vec<i16>)>,
@@ -703,6 +871,7 @@ struct Player<S> {
     done: mpsc::UnboundedSender<(u64, bool)>,
     /// True while what plays is ducked
     ducked: Arc<AtomicBool>,
+    bed: Bed,
 }
 
 impl<S: Sink> Player<S> {
@@ -718,12 +887,14 @@ impl<S: Sink> Player<S> {
             done,
             ducked: Arc::default(),
             played: Played::default(),
+            bed: Bed::default(),
         };
         (player, finished)
     }
 
+    /// True while a clip plays or waits; the music alone is none.
     fn busy(&self) -> bool {
-        self.playing.is_some() || !self.queue.is_empty()
+        self.playing.as_ref().is_some_and(|p| !p.music) || !self.queue.is_empty()
     }
 
     /// True while a clip of the bot plays or waits.
@@ -732,29 +903,50 @@ impl<S: Sink> Player<S> {
             || self.queue.iter().any(|(path, _)| path.is_some())
     }
 
+    /// Queues a clip; the music alone makes way for it at once.
     fn add(&mut self, path: Option<PathBuf>, samples: Vec<i16>) {
         self.queue.push_back((path, samples));
+        if self.playing.as_ref().is_some_and(|p| p.music)
+            && let Some(playing) = self.playing.take()
+        {
+            playing.task.abort();
+        }
         self.next();
     }
 
+    /// Plays the next clip, else the music alone.
     fn next(&mut self) {
         if self.playing.is_some() {
             return;
         }
-        let Some((path, samples)) = self.queue.pop_front() else {
-            return;
+        let (path, clip) = match self.queue.pop_front() {
+            Some((path, samples)) => (path, Some(samples)),
+            None if self.bed.plays() => (None, None),
+            None => return,
+        };
+        let music = clip.is_none();
+        let steps = Steps {
+            clip,
+            at: 0,
+            ducked: Arc::clone(&self.ducked),
+            bed: self.bed.clone(),
+            played: self.played.clone(),
         };
         self.clips += 1;
         let (sink, done, clip) = (self.sink.clone(), self.done.clone(), self.clips);
-        let (ducked, played) = (Arc::clone(&self.ducked), self.played.clone());
         let task = tokio::spawn(async move {
-            let played = sink.play(samples, ducked, played).await;
+            let played = sink.play(steps).await;
             if let Err(error) = &played {
                 report(error);
             }
             let _ = done.send((clip, played.is_ok()));
         });
-        self.playing = Some(Playing { clip, path, task });
+        self.playing = Some(Playing {
+            clip,
+            path,
+            task,
+            music,
+        });
     }
 
     /// The loudest level that the echo of what it pushed to the track can
@@ -784,13 +976,17 @@ impl<S: Sink> Player<S> {
         })
     }
 
+    /// Stops the clip that plays and drops the queue; the music goes on.
     fn hush(&mut self) {
-        if let Some(playing) = self.playing.take() {
-            playing.task.abort();
+        if self.playing.as_ref().is_none_or(|p| !p.music) {
+            if let Some(playing) = self.playing.take() {
+                playing.task.abort();
+            }
+            self.queue.clear();
+            self.sink.clear();
         }
-        self.queue.clear();
-        self.sink.clear();
         self.resume();
+        self.next();
     }
 
     /// Lowers the volume of what plays and waits, until `resume`.
@@ -804,6 +1000,32 @@ impl<S: Sink> Player<S> {
 
     fn is_ducked(&self) -> bool {
         self.ducked.load(Ordering::Relaxed)
+    }
+
+    /// Plays `samples`, of the wav `path`, as the music, in place of the
+    /// music before.
+    fn music(&mut self, path: PathBuf, samples: Vec<i16>) {
+        self.bed.load(path, samples);
+        self.next();
+    }
+
+    fn pause_music(&self) {
+        self.bed.pause(true);
+    }
+
+    fn resume_music(&mut self) {
+        self.bed.pause(false);
+        self.next();
+    }
+
+    /// Drops the music; the wav it was of.
+    fn stop_music(&self) -> Option<PathBuf> {
+        self.bed.stop()
+    }
+
+    /// The line that the music played to its end, once.
+    fn music_over(&self) -> Option<Event> {
+        self.bed.ended().map(|path| Event::MusicEnded { path })
     }
 }
 
@@ -895,17 +1117,22 @@ impl Ear {
     /// Hears `frame`: an utterance goes to a file of its own; speech that
     /// starts while a clip of the bot plays or waits ducks it until the
     /// utterance ends, or hushes it once it is longer than `HUSH_MS`, and
-    /// stops the cue alone. The lines for the bot.
+    /// stops the cue alone. Speech ducks the music until it ends. While
+    /// there is music, only a step above the echo gate starts speech. The
+    /// lines for the bot.
     fn hear<S: Sink>(&mut self, frame: &[i16], player: &mut Player<S>) -> Vec<Event> {
         let mut events = Vec::new();
         self.detector.gate = player.echo().map_or(f64::NEG_INFINITY, |echo| {
             echo + self.coupling + ECHO_MARGIN_DB
         });
+        // Music has no words to tell its echo from his speech by
+        self.detector.gate_start = player.bed.loaded();
         for heard in self.detector.push(frame) {
             match heard {
                 Heard::Rising => events.push(Event::Rising),
                 Heard::Fizzled => events.push(Event::Fizzled),
                 Heard::Started => {
+                    player.bed.duck(true);
                     let saying = player.saying();
                     if saying {
                         player.duck();
@@ -969,6 +1196,33 @@ impl Ear {
         }
     }
 
+    /// Plays `samples`, the wav `path` of the bot, as the music. While
+    /// someone else is in the room, it plays nothing.
+    fn music<S: Sink>(
+        &self,
+        path: PathBuf,
+        samples: Vec<i16>,
+        player: &mut Player<S>,
+    ) -> Vec<Event> {
+        if self.strangers > 0 {
+            return vec![stranger(path)];
+        }
+        player.music(path, samples);
+        Vec::new()
+    }
+
+    /// `strangers` are in the room beside the owner: while any is, nothing
+    /// plays, and the music stops. The line that it stopped.
+    fn strangers_in<S: Sink>(&mut self, strangers: usize, player: &mut Player<S>) -> Option<Event> {
+        self.strangers = strangers;
+        if strangers == 0 {
+            return None;
+        }
+        let stopped = player.stop_music();
+        player.hush();
+        stopped.map(stranger)
+    }
+
     /// The owner's audio ended: the utterance under way ends with it.
     fn end<S: Sink>(&mut self, player: &Player<S>) -> Option<Event> {
         match self.detector.end()? {
@@ -985,6 +1239,7 @@ impl Ear {
         if self.over.take().is_some() {
             player.resume();
         }
+        player.bed.duck(false);
         let end = unix_ms().saturating_sub(quiet.into());
         self.written += 1;
         let path = self.dir.join(format!("{}.wav", self.written));
@@ -1054,19 +1309,12 @@ async fn run() -> Result<()> {
 
     loop {
         tokio::select! {
-            line = stdin.next_line() => match line?.as_deref().map(parse_command) {
-                None | Some(Command::Quit) => break,
-                Some(Command::Say(path)) => match read_wav(&path) {
-                    Ok(samples) => ear.say(path, samples, &mut player).iter().for_each(emit),
-                    Err(error) => {
-                        report(&error);
-                        emit(&Event::Failed { path });
-                    }
-                },
-                Some(Command::Cue(tone)) => player.add(None, cue(tone)),
-                Some(Command::Hush) => player.hush(),
-                Some(Command::Other) => {}
-            },
+            line = stdin.next_line() => {
+                let command = line?.as_deref().map(parse_command);
+                if !command.is_some_and(|command| obey(command, &mut ear, &mut player)) {
+                    break;
+                }
+            }
             event = events.recv() => match event {
                 None | Some(RoomEvent::Disconnected { .. }) => break,
                 Some(RoomEvent::Reconnecting) => emit(&Event::Reconnecting),
@@ -1110,32 +1358,76 @@ async fn run() -> Result<()> {
                 emit(&said);
             },
         }
+        if let Some(over) = player.music_over() {
+            emit(&over);
+        }
     }
 
+    player.stop_music();
     player.hush();
     room.close().await.context("leave the room")?;
     emit(&Event::Left);
     Ok(())
 }
 
+/// Acts on `command`, a line of the bot; false when it says to quit.
+fn obey<S: Sink>(command: Command, ear: &mut Ear, player: &mut Player<S>) -> bool {
+    match command {
+        Command::Quit => return false,
+        Command::Say(path) => match read_wav(&path) {
+            Ok(samples) => ear.say(path, samples, player).iter().for_each(emit),
+            Err(error) => {
+                report(&error);
+                emit(&Event::Failed { path });
+            }
+        },
+        Command::Cue(tone) => player.add(None, cue(tone)),
+        Command::Music(Music::Play(path)) => match read_wav(&path) {
+            Ok(samples) => ear.music(path, samples, player).iter().for_each(emit),
+            Err(error) => {
+                report(&error);
+                emit(&Event::MusicFailed { path, reason: None });
+            }
+        },
+        Command::Music(Music::Pause) => player.pause_music(),
+        Command::Music(Music::Resume) => player.resume_music(),
+        Command::Music(Music::Stop) => {
+            player.stop_music();
+        }
+        Command::Hush => player.hush(),
+        Command::Other => {}
+    }
+    true
+}
+
 /// How many others are in `room`, and how many of them are not the owner;
 /// then whether he may hear the bot, when that changed. While one is not
-/// the owner, nothing plays.
+/// the owner, nothing plays, and the music stops.
 fn participants<S: Sink>(room: &Room, ear: &mut Ear, player: &mut Player<S>) -> Vec<Event> {
     let identities: Vec<ParticipantIdentity> = room.remote_participants().into_keys().collect();
-    ear.strangers = identities
+    let strangers = identities
         .iter()
         .filter(|identity| !ear.owner_identity(identity.as_str()))
         .count();
-    if ear.strangers > 0 {
-        player.hush();
-    }
+    let stopped = ear.strangers_in(strangers, player);
     ear.present(identities.iter().map(ParticipantIdentity::as_str));
     let count = Event::Participants {
         count: identities.len(),
-        strangers: ear.strangers,
+        strangers,
     };
-    std::iter::once(count).chain(listen(room, ear)).collect()
+    std::iter::once(count)
+        .chain(stopped)
+        .chain(listen(room, ear))
+        .collect()
+}
+
+/// The line that the music of `path` stopped: someone beside the owner is
+/// in the room.
+fn stranger(path: PathBuf) -> Event {
+    Event::MusicFailed {
+        path,
+        reason: Some("stranger"),
+    }
 }
 
 /// Whether the owner's participants in `room` may hear the bot: the line
@@ -1301,6 +1593,23 @@ mod tests {
                 },
             ),
             (
+                fixture!("music_ended"),
+                Event::MusicEnded {
+                    path: "/d/music-1.wav".into(),
+                },
+            ),
+            (
+                fixture!("music_failed"),
+                Event::MusicFailed {
+                    path: "/d/music-1.wav".into(),
+                    reason: None,
+                },
+            ),
+            (
+                fixture!("music_failed_stranger"),
+                stranger("/d/music-1.wav".into()),
+            ),
+            (
                 fixture!("error"),
                 Event::Error {
                     message: "join the room: timed out".into(),
@@ -1378,6 +1687,14 @@ mod tests {
             (fixture!("cue_notice"), Command::Cue(Tone::Notice)),
             (r#"{"cue":"other"}"#, Command::Other),
             (fixture!("hush"), Command::Hush),
+            (
+                fixture!("music"),
+                Command::Music(Music::Play("/d/music-1.wav".into())),
+            ),
+            (fixture!("music_pause"), Command::Music(Music::Pause)),
+            (fixture!("music_resume"), Command::Music(Music::Resume)),
+            (fixture!("music_stop"), Command::Music(Music::Stop)),
+            (r#"{"music":"music-1.wav"}"#, Command::Other),
             (r#"{"resume":true}"#, Command::Other),
             (r#"{"hush":false}"#, Command::Other),
             (fixture!("quit"), Command::Quit),
@@ -1589,11 +1906,12 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// A track that keeps the length of each clip it plays; while
-    /// `endless`, a clip never ends.
+    /// A track that keeps the length of each clip it plays, and each
+    /// sample it gets, at once; while `endless`, a clip never ends.
     #[derive(Clone, Default)]
     struct Track {
         played: Arc<Mutex<Vec<usize>>>,
+        pushed: Arc<Mutex<Vec<i16>>>,
         cleared: Arc<Mutex<usize>>,
         endless: bool,
         /// A clip of this length fails
@@ -1601,22 +1919,13 @@ mod tests {
     }
 
     impl Sink for Track {
-        async fn play(
-            &self,
-            samples: Vec<i16>,
-            ducked: Arc<AtomicBool>,
-            played: Played,
-        ) -> Result<()> {
-            let gain = if ducked.load(Ordering::Relaxed) {
-                f64::from(DUCK_PERCENT) / 100.0
-            } else {
-                1.0
-            };
-            for step in samples.chunks(super::samples(STEP_MS, PLAY_RATE)) {
-                played.push(power(step) * gain * gain);
+        async fn play(&self, steps: Steps) -> Result<()> {
+            let len = steps.clip.as_ref().map(Vec::len);
+            for step in steps {
+                self.pushed.lock().unwrap().extend(step);
             }
-            self.played.lock().unwrap().push(samples.len());
-            if self.fails == Some(samples.len()) {
+            self.played.lock().unwrap().extend(len);
+            if len.is_some() && self.fails == len {
                 anyhow::bail!("the track is gone");
             }
             if self.endless {
@@ -2012,6 +2321,177 @@ mod tests {
         assert_eq!(heard, [Event::Rising, Event::Speaking]);
         assert!(!player.busy());
         assert_eq!(*track.cleared.lock().unwrap(), 1);
+    }
+
+    fn pushed(track: &Track) -> Vec<i16> {
+        track.pushed.lock().unwrap().clone()
+    }
+
+    const MUSIC: &str = "/d/music-1.wav";
+
+    #[tokio::test]
+    async fn music_plays_ducked_under_a_clip_then_alone_to_its_end() {
+        let track = Track::default();
+        let (mut player, mut finished) = Player::new(track.clone());
+        let step = samples(STEP_MS, PLAY_RATE);
+        player.add(Some("/d/say-1.wav".into()), vec![8000; step]);
+        player.music(MUSIC.into(), vec![1000; 2 * step]);
+        assert!(player.busy());
+        while let Ok(Some(clip)) =
+            tokio::time::timeout(Duration::from_millis(100), finished.recv()).await
+        {
+            player.finished(clip);
+        }
+        let mut want = vec![8250; step];
+        want.extend(vec![1000; step]);
+        assert_eq!(pushed(&track), want);
+        assert_eq!(played(&track), [step]);
+        assert_eq!(
+            player.music_over(),
+            Some(Event::MusicEnded { path: MUSIC.into() })
+        );
+        assert_eq!(player.music_over(), None);
+    }
+
+    #[test]
+    fn music_pauses_resumes_from_where_it_was_and_stops() {
+        let bed = Bed::default();
+        assert_eq!(bed.step(2, false), None);
+        bed.load(MUSIC.into(), vec![100, 200, 300, 400]);
+        assert_eq!(bed.step(1, false), Some(vec![100]));
+        bed.pause(true);
+        assert!(bed.loaded() && !bed.plays());
+        assert_eq!(bed.step(1, false), None);
+        bed.pause(false);
+        bed.duck(true);
+        assert_eq!(bed.step(1, false), Some(vec![50]));
+        bed.duck(false);
+        assert_eq!(bed.step(1, true), Some(vec![75]));
+        assert_eq!(bed.ended(), None);
+        bed.stop();
+        assert!(!bed.loaded());
+        assert_eq!((bed.step(1, false), bed.ended()), (None, None));
+    }
+
+    #[tokio::test]
+    async fn speech_over_the_music_ducks_it_and_neither_barges_in_nor_hushes() {
+        let track = Track {
+            endless: true,
+            ..Track::default()
+        };
+        let (mut player, _finished) = Player::new(track.clone());
+        let dir = std::env::temp_dir().join(format!("herdr-matrix-music-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ear = ear(&dir);
+        player.music(MUSIC.into(), vec![1000; samples(3000, PLAY_RATE)]);
+        tokio::task::yield_now().await;
+        let mut speech = vec![0; samples(500, HEAR_RATE)];
+        speech.extend(tone(HUSH_MS + 400, 8000));
+        assert_eq!(
+            hear(&mut ear, &speech, &mut player),
+            [Event::Rising, Event::Speaking]
+        );
+        assert!(player.bed.tape().under);
+        assert!(player.playing.as_ref().is_some_and(|p| p.music));
+        assert_eq!(*track.cleared.lock().unwrap(), 0);
+        let heard = hear(&mut ear, &vec![0; samples(1000, HEAR_RATE)], &mut player);
+        assert!(matches!(&heard[..], [Event::Heard { .. }]), "{heard:?}");
+        assert!(!player.bed.tape().under);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn hush_stops_the_clip_and_the_music_goes_on() {
+        let track = Track {
+            endless: true,
+            ..Track::default()
+        };
+        let (mut player, _finished) = Player::new(track.clone());
+        let step = samples(STEP_MS, PLAY_RATE);
+        player.add(Some("/d/say-1.wav".into()), vec![0; step]);
+        player.music(MUSIC.into(), vec![400; 3 * step]);
+        tokio::task::yield_now().await;
+        player.hush();
+        assert!(!player.busy() && player.bed.loaded());
+        tokio::task::yield_now().await;
+        let mut want = vec![100; step];
+        want.extend(vec![400; 2 * step]);
+        assert_eq!(pushed(&track), want);
+    }
+
+    #[tokio::test]
+    async fn echo_of_the_music_below_the_gate_starts_no_speech() {
+        let (mut player, _finished) = Player::new(Track {
+            endless: true,
+            ..Track::default()
+        });
+        let mut ear = ear(&std::env::temp_dir());
+        hear(&mut ear, &vec![0; samples(200, HEAR_RATE)], &mut player);
+        player.music(MUSIC.into(), clip(8000));
+        tokio::task::yield_now().await;
+        // 20 dB below the music
+        assert_eq!(echo(&mut ear, &mut player, 800, 2000), []);
+        let heard = hear(&mut ear, &tone(1000, 8000), &mut player);
+        assert_eq!(heard, [Event::Rising, Event::Speaking]);
+    }
+
+    #[test]
+    fn music_while_someone_else_is_in_the_room_fails() {
+        let (mut player, _finished) = Player::new(Track::default());
+        let ear = Ear {
+            strangers: 1,
+            ..ear(&std::env::temp_dir())
+        };
+        let failed = ear.music(MUSIC.into(), vec![0; 2], &mut player);
+        assert_eq!(failed, [stranger(MUSIC.into())]);
+        assert!(!player.bed.loaded());
+    }
+
+    #[tokio::test]
+    async fn music_stops_when_someone_else_joins_and_says_so() {
+        let (mut player, _finished) = Player::new(Track {
+            endless: true,
+            ..Track::default()
+        });
+        let mut ear = ear(&std::env::temp_dir());
+        assert_eq!(ear.strangers_in(0, &mut player), None);
+        player.music(MUSIC.into(), vec![0; 2]);
+        assert_eq!(ear.strangers_in(0, &mut player), None);
+        assert!(player.bed.loaded());
+        assert_eq!(
+            ear.strangers_in(1, &mut player),
+            Some(stranger(MUSIC.into()))
+        );
+        assert!(!player.bed.loaded());
+        assert_eq!(ear.strangers_in(1, &mut player), None);
+    }
+
+    #[tokio::test]
+    async fn clip_takes_the_place_of_the_music_that_plays_alone() {
+        let track = Track {
+            endless: true,
+            ..Track::default()
+        };
+        let (mut player, _finished) = Player::new(track.clone());
+        player.music(MUSIC.into(), vec![400; samples(3000, PLAY_RATE)]);
+        tokio::task::yield_now().await;
+        assert!(player.playing.as_ref().is_some_and(|p| p.music));
+        player.add(Some("/d/say-1.wav".into()), vec![0; 7]);
+        tokio::task::yield_now().await;
+        assert_eq!(played(&track), [7]);
+        assert!(player.saying());
+    }
+
+    #[test]
+    fn new_music_takes_the_place_of_the_music_that_plays() {
+        let bed = Bed::default();
+        bed.load(MUSIC.into(), vec![100, 200, 300]);
+        assert_eq!(bed.step(2, false), Some(vec![100, 200]));
+        bed.load("/d/music-2.wav".into(), vec![7, 8]);
+        assert_eq!(bed.step(1, false), Some(vec![7]));
+        assert_eq!(bed.ended(), None);
+        assert_eq!(bed.step(5, false), Some(vec![8]));
+        assert_eq!(bed.ended(), Some("/d/music-2.wav".into()));
     }
 
     #[test]

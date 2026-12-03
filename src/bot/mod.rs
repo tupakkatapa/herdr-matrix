@@ -102,6 +102,8 @@ pub type Spoken = (Result<(Vec<u8>, u64)>, f64);
 /// What whisper heard in an utterance of a call, its runs, and the seconds
 /// it took
 pub type Transcript = (Result<(Heard, Runs)>, f64);
+/// A file an agent plays in a call as music: its wav and length in ms
+pub type MusicMade = Result<(PathBuf, u64)>;
 /// What an agent did since the last prompt, read from its own record
 pub type Answer = Box<dyn FnMut(&kind::Ask) -> kind::Read>;
 
@@ -185,6 +187,9 @@ pub struct Deps {
     pub agents: Vec<AgentSettings>,
     /// Calls the owner starts, which the bot joins; none leaves them alone
     pub calls: Option<crate::helper::Calls>,
+    /// Makes the music of a call of a copy of a file, on a thread of its
+    /// own; none plays no file
+    pub music: Option<Box<dyn Jobs<PathBuf, MusicMade>>>,
     /// The local record of the turns; none keeps no record
     pub record: Option<Record>,
 }
@@ -223,6 +228,7 @@ impl Default for Deps {
             reactions: None,
             agents: Vec::new(),
             calls: None,
+            music: None,
             record: None,
         }
     }
@@ -765,6 +771,7 @@ impl Bot {
         self.state.attached = Some(a.pane_id.clone());
         self.attached_name = Some((a.pane_id.clone(), a.name.clone()));
         self.save()?;
+        self.music_follows_the_call();
         self.nick();
         Ok(())
     }

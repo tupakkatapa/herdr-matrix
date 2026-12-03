@@ -19,6 +19,8 @@ use crate::state::{self, Chat, InCall, sha256_hex};
 use crate::voice::{Audio, Heard, Runs, no_words};
 use crate::{Error, Result, files};
 
+mod music;
+
 /// The device of the bot in a call
 pub const DEVICE: &str = "HERDRCALL";
 /// How long after the bot stops putting it off the homeserver ends its
@@ -200,6 +202,12 @@ struct Joined {
     hearing_now: VecDeque<Utterance>,
     /// The owner cannot hear the call, as the helper last said
     unheard: bool,
+    /// What an agent plays under the voice, and until when its echo may
+    /// come back after it went quiet
+    music: Option<music::Song>,
+    music_until: f64,
+    /// The pane of the agent that played the last music
+    music_of: Option<String>,
 }
 
 /// An utterance of the owner that whisper hears: its job, its wav, its
@@ -223,6 +231,8 @@ struct Kept {
     due: f64,
     start: Option<f64>,
     last: f64,
+    /// True when the owner's microphone may have heard the music in it
+    over_music: bool,
 }
 
 impl Kept {
@@ -238,6 +248,7 @@ impl Kept {
         let (from, to) = heard.span.unwrap_or((0, length.unwrap_or(0)));
         let first = start.map(|start| start + secs(from));
         let last = start.map_or(end, |start| start + secs(to));
+        let kept_over_music = kept.as_ref().is_some_and(|kept| kept.over_music);
         let (heard, start) = match kept {
             None => (heard.clone(), start),
             Some(mut kept) => {
@@ -256,6 +267,7 @@ impl Kept {
             due: end,
             start,
             last,
+            over_music: kept_over_music,
         }
     }
 }
@@ -544,6 +556,8 @@ pub(super) struct Rtc {
     joins: u64,
     /// What the owner said in calls that ended while whisper heard it
     orphans: Vec<Orphan>,
+    /// The files that ffmpeg makes music of, for a call
+    making: Vec<music::Making>,
 }
 
 /// Where a call is, as the journal names it: the pane of an own chat, else
@@ -599,6 +613,15 @@ fn echoes(heard: &str, said: &[String]) -> bool {
     let heard = words(heard);
     let said: Vec<String> = said.iter().flat_map(|s| words(s)).collect();
     heard.len() >= 2 && heard.iter().all(|w| said.contains(w))
+}
+
+/// The journal line of a `hushed` line of the helper of the call at `at`:
+/// its voiced ms, and its coupling, gate and level in dB.
+fn hushed_line(at: &str, voiced: Option<u64>, [coupling, gate, level]: [Option<f64>; 3]) -> String {
+    let voiced = voiced.map_or_else(|| "-".into(), |ms| ms.to_string());
+    let db = |db: Option<f64>| db.map_or_else(|| "-".into(), |db| format!("{db:.1}"));
+    let (coupling, gate, level) = (db(coupling), db(gate), db(level));
+    format!("{at} call hushed {voiced} coupling={coupling} gate={gate} level={level}")
 }
 
 /// Writes `wav` to `file`, a new file: the helper can write in the
@@ -758,9 +781,11 @@ impl Bot {
         if std::mem::replace(&mut self.rtc.started, true) {
             return;
         }
-        let dir = self.deps.files.join("calls");
-        if let Err(err) = files::remove_dir(&dir) {
-            self.log(&format!("error: {}: {err}", dir.display()));
+        for name in ["calls", "play"] {
+            let dir = self.deps.files.join(name);
+            if let Err(err) = files::remove_dir(&dir) {
+                self.log(&format!("error: {}: {err}", dir.display()));
+            }
         }
         self.end_earlier_calls();
     }
@@ -1269,6 +1294,9 @@ impl Bot {
                 ending: None,
                 hearing_now: VecDeque::new(),
                 unheard: false,
+                music: None,
+                music_until: 0.0,
+                music_of: None,
             },
         );
         Ok(())
@@ -1392,8 +1420,8 @@ impl Bot {
     }
 
     /// The helper of the call in `room` stopped: what it was to say goes,
-    /// the answers it did not say whole go to the chat, and nothing waits
-    /// for what the owner says over it.
+    /// and so does the music; the answers it did not say whole go to the
+    /// chat, and nothing waits for what the owner says over it.
     fn helper_gone(&mut self, room: &str) {
         let Some(joined) = self.rtc.joined.get_mut(room) else {
             return;
@@ -1404,6 +1432,7 @@ impl Bot {
         joined.over = Over::No;
         (joined.heard_to, joined.cut, joined.muted) = (None, None, None);
         let pane = joined.pane.clone();
+        self.music_lost(room);
         self.remove_made(&gone);
         self.post_unsaid(room, pane.as_deref(), unsaid, false);
         self.save_calls();
@@ -1700,6 +1729,7 @@ impl Bot {
         }
         self.take_made();
         self.take_heard();
+        self.take_music();
         let rooms: Vec<String> = self.rtc.joined.keys().cloned().collect();
         for room in rooms {
             let read = self.now();
@@ -1726,6 +1756,7 @@ impl Bot {
                         && self.helper_down(&room, why, now) => {}
                 Some(why) => self.leave_call(&room, why),
                 None => {
+                    self.music_follows_the_call();
                     self.speech_lost(&room, now);
                     self.say_held(&room);
                     self.deliver_kept(&room, now);
@@ -1874,6 +1905,9 @@ impl Bot {
                     self.log(&format!("{at} call helper: {line}"));
                     self.not_said(room, &path);
                 }
+                Some(event @ (Event::MusicEnded { .. } | Event::MusicFailed { .. })) => {
+                    self.music_over(room, &event);
+                }
                 Some(Event::BargeIn) => {
                     if let Some(joined) = self.rtc.joined.get_mut(room)
                         && joined.over == Over::No
@@ -1888,13 +1922,7 @@ impl Bot {
                     gate,
                     level,
                 }) => {
-                    let voiced = voiced.map_or_else(|| "-".into(), |ms| ms.to_string());
-                    let db =
-                        |db: Option<f64>| db.map_or_else(|| "-".into(), |db| format!("{db:.1}"));
-                    let (coupling, gate, level) = (db(coupling), db(gate), db(level));
-                    self.log(&format!(
-                        "{at} call hushed {voiced} coupling={coupling} gate={gate} level={level}"
-                    ));
+                    self.log(&hushed_line(&at, voiced, [coupling, gate, level]));
                     self.hushed(room);
                 }
                 Some(event) if is_crowded(&event) => {}
@@ -2037,16 +2065,16 @@ impl Bot {
             self.barge_in_over(room, false);
             return;
         }
-        let playing = self
-            .rtc
-            .joined
-            .get(room)
-            .is_some_and(|j| j.over != Over::No || !j.saying.is_empty());
+        // The music plays too, but it has no speech of the bot to stop
+        let (saying, playing) = self.rtc.joined.get(room).map_or((false, false), |j| {
+            let saying = j.over != Over::No || !j.saying.is_empty();
+            (saying, saying || music::music_heard(j, end))
+        });
         // A key or a command over the bot, such as "stop", is shorter than
         // the speech that makes the helper hush. "Attach" may be the bot's
         // own voice, and is refused while it plays; so may a word it says
         let text = heard.as_ref().ok().map(|(heard, _)| heard.text.as_str());
-        let stop = playing
+        let stop = saying
             && text.is_some_and(|text| {
                 let (typed, became) = typed(text);
                 became
@@ -2136,12 +2164,16 @@ impl Bot {
             return;
         };
         let (typed, became) = typed(&heard.text);
-        if joined.kept.is_none() && asked && became && !typed.starts_with('!') {
+        // An utterance that started while the music played is over it
+        let start = ms.map_or(end, |ms| end - Duration::from_millis(ms).as_secs_f64());
+        let over_music = music::music_heard(joined, start);
+        if joined.kept.is_none() && asked && became && !typed.starts_with('!') && !over_music {
             let pane = joined.pane.clone();
             self.deliver_heard(heard, pane.as_deref());
             return;
         }
         let mut kept = Kept::add(joined.kept.take(), heard, ms, end);
+        kept.over_music |= over_music;
         let silence = if unfinished(&kept.heard.text) {
             calls.unfinished_silence
         } else {
@@ -2202,11 +2234,12 @@ impl Bot {
     }
 
     /// True while the helper of the call in the room of `chat` has
-    /// something of the bot to play.
+    /// something of the bot to play, or the music may be heard.
     pub(super) fn call_plays(&self, chat: Option<&Chat>) -> bool {
+        let now = self.now();
         self.call_room(chat)
             .and_then(|room| self.rtc.joined.get(&room))
-            .is_some_and(|joined| !joined.saying.is_empty())
+            .is_some_and(|joined| !joined.saying.is_empty() || music::music_heard(joined, now))
     }
 
     /// True while the owner speaks in the call in `room`, or whisper hears
@@ -2220,12 +2253,18 @@ impl Bot {
 
     /// True while the agent of the call in `room` waits on a choice.
     fn call_asks(&self, room: &str) -> bool {
-        let pane = match self.rtc.joined.get(room).map(|j| j.pane.clone()) {
+        self.call_agent(room)
+            .is_some_and(|p| self.state.asked.contains_key(&p))
+    }
+
+    /// The pane of the agent that the call in `room` talks to: of its own
+    /// chat, else the attached one.
+    fn call_agent(&self, room: &str) -> Option<String> {
+        match self.rtc.joined.get(room).map(|j| j.pane.clone()) {
             Some(Some(pane)) => Some(pane),
             Some(None) => self.attached(&self.listed).map(|a| a.pane_id.clone()),
             None => None,
-        };
-        pane.is_some_and(|p| self.state.asked.contains_key(&p))
+        }
     }
 
     /// The speech of the owner over the helper of the call in `room` is
@@ -2548,7 +2587,21 @@ impl Bot {
             return;
         }
         let pane = joined.pane.clone();
-        if let Some(kept) = joined.kept.take() {
+        let Some(kept) = joined.kept.take() else {
+            return;
+        };
+        let text = kept.heard.text.as_str();
+        if self.music_word(room, text) {
+            return;
+        }
+        // What the music may have said: a stop always goes, and words go
+        // as words to the agent that plays it
+        let (typed, became) = typed(text);
+        let other =
+            self.rtc.joined.get(room).and_then(|j| j.music_of.clone()) != self.call_agent(room);
+        if kept.over_music && typed != "!stop" && (became || other || self.call_asks(room)) {
+            self.over_music(room, text);
+        } else {
             self.deliver_heard(&kept.heard, pane.as_deref());
         }
     }

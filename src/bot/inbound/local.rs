@@ -165,10 +165,10 @@ impl Bot {
         self.local_upload(&upload, data, agents)
     }
 
-    /// Posts a file an agent queued in its own chat, else in the main chat;
-    /// one that fails is logged and said there. One the homeserver failed
-    /// to take is tried `UPLOAD_TRIES` times, `UPLOAD_RETRY` apart, while it
-    /// is not too old, and
+    /// Posts a file an agent queued in its own chat, else in the main chat,
+    /// or plays it in a call; one that fails is logged and said there. One
+    /// the homeserver failed to take is tried `UPLOAD_TRIES` times,
+    /// `UPLOAD_RETRY` apart, while it is not too old, and
     /// said when it is dropped. True when it is to be tried again.
     fn local_upload(&mut self, upload: &Upload, data: &Path, agents: &[Agent]) -> bool {
         let pane = upload.pane.as_str();
@@ -192,6 +192,10 @@ impl Bot {
         }
         if !agents.iter().any(|a| a.pane_id == pane) {
             self.log(&dropped("no agent works there"));
+            return false;
+        }
+        if upload.play {
+            self.play_upload(upload, data);
             return false;
         }
         match self.post_file(upload, data, chat.as_ref()) {

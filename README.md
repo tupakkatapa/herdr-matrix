@@ -11,10 +11,10 @@ A Matrix chat with the coding agents that [herdr](https://github.com/ogulcanceli
 - **Away notices**: after `!away`, every agent that stops or waits on a choice posts in the chat.
 - **Choices**: questions and permission prompts come as numbered lists. Tap a number to answer.
 - **Files and voice**: pictures and files go to the agent. With [`transcribe.enable`](docs/REFERENCE.md#voice-model), voice messages are transcribed and count as written. `!transcript on` shows their text, and in a call both what you say and the answer. With [`speak.enable`](docs/REFERENCE.md#spoken-answers), `!speak voice` speaks the answer to a voice message, and `!speak on` speaks every answer.
-- **Calls** (experimental): call the bot in a chat, talk to the agent and hear its answer. While you are in the call, the agent's answer to a typed message or a timer is said too. A permission prompt still needs a tap or a typed answer. See [Set up calls](#set-up-calls).
+- **Calls** (experimental): call the bot in a chat, talk to the agent and hear its answer. While you are in the call, the agent's answer to a typed message or a timer is said too. The agent can play an audio file in the call, under its voice. A permission prompt still needs a tap or a typed answer. See [Set up calls](#set-up-calls).
 - **Record**: [`record.enable`](docs/REFERENCE.md#record-of-the-turns) keeps a local record of the turns.
 - **Replies, threads, edits and deletions**: a reply goes to the agent of its message. A message in a thread gets its answer in that thread. An edit or a deletion of your message reaches the agent that got it.
-- **Files from the agent**: `herdr-matrix send` posts a file in the agent's chat.
+- **Files from the agent**: `herdr-matrix send` posts a file in the agent's chat. `herdr-matrix play` plays an audio file in your call.
 - **Reactions**: in both directions. `herdr-matrix react` is the agent's side.
 - **Own chats**: an agent can have a direct chat of its own, as a user named after the agent.
 - **Silent turns**: an agent that answers `NOOP` posts nothing, so a routine check can stay quiet.
@@ -214,7 +214,7 @@ Calls are experimental. The bot joins a call that you start in Element X, hears 
 
 ## For the agent
 
-[`docs/guide.md`](docs/guide.md) tells an agent how the chat works: what `[Matrix]` means, how to answer and to ask in the chat, the notes of the bot, and the commands `herdr-matrix send`, `react`, `chats` and `guide`.
+[`docs/guide.md`](docs/guide.md) tells an agent how the chat works: what `[Matrix]` means, how to answer and to ask in the chat, the notes of the bot, and the commands `herdr-matrix send`, `play`, `react`, `chats` and `guide`.
 The marks after `[Matrix]` tell the agent two facts. `[voice]` means that the words are a transcript: the agent confirms a word that changes what it does. `[spoken]` and `[call]` mean that you hear the answer.
 `herdr-matrix guide` prints it.
 To give it to an agent, see [Agent guide](docs/REFERENCE.md#agent-guide).

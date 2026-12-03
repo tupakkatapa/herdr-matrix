@@ -35,8 +35,8 @@ pub struct Prompt {
     pub cwd: Option<String>,
 }
 
-/// A file the agent in `pane` posts as `name`; `at` is in seconds since
-/// the epoch.
+/// A file the agent in `pane` posts as `name`, or with `play`, plays in
+/// the call; `at` is in seconds since the epoch.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Upload {
     pub pane: String,
@@ -44,6 +44,8 @@ pub struct Upload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caption: Option<String>,
     pub at: f64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub play: bool,
 }
 
 /// A reaction of the agent in `pane` on a message of the owner it got:
@@ -356,6 +358,7 @@ mod tests {
             name: "shot.png".into(),
             caption: Some("Look".into()),
             at,
+            play: false,
         }
     }
 

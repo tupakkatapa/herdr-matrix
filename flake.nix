@@ -80,6 +80,7 @@
               rust-analyzer
               pre-commit
               sqlite
+              ffmpeg-headless
             ];
             shellHook = config.pre-commit.installationScript;
           };

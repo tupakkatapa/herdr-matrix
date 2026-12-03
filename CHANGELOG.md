@@ -4,6 +4,10 @@ All notable changes to this project are in this file. The format follows [Keep a
 
 ## [Unreleased]
 
+### Added
+
+- `herdr-matrix play <file> [caption]...` plays an audio file in your call, under the voice of the bot. Say "pause the music", "resume the music" and "stop the music" to control it; "stop" alone stops the agent and the music. A confined agent needs `allow.sendFiles`. With the module, the ffmpeg that converts the file runs in a sandbox without network. See [Music](docs/REFERENCE.md#music).
+
 ### Changed
 
 - When the media server rates the connection of each of your devices in a call as lost, the call helper says so (`not_listening`, then `listening`). The call goes on, and the answers go to the chat too, as messages that notify. Once a call, the chat says `I may have lost you in the call. My answers come here too. Open the call screen, or check your connection.`

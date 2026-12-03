@@ -896,7 +896,10 @@ pub const AUDIO_MAX: u64 = 64 << 20;
 /// A copy of `audio` in `dir`, a private directory. `audio` is opened as a
 /// regular file and never through a symlink. One larger than [`AUDIO_MAX`]
 /// is refused, also one that grows past it while it is copied.
-fn private_copy(audio: &Path, dir: &Path) -> Result<PathBuf> {
+///
+/// # Errors
+/// When `audio` is no regular file or too large, or the copy fails.
+pub fn private_copy(audio: &Path, dir: &Path) -> Result<PathBuf> {
     let from = files::open_inside(audio.parent().unwrap_or(audio), audio)?;
     let too_big = || {
         Error::Refused(format!(
@@ -922,6 +925,100 @@ fn private_copy(audio: &Path, dir: &Path) -> Result<PathBuf> {
         return Err(too_big());
     }
     Ok(copy)
+}
+
+/// The longest music that a call plays: a longer file plays its start
+pub const MUSIC_MAX: Duration = Duration::from_mins(10);
+/// How long ffmpeg may take to make the music of a call
+pub const MUSIC_TIMEOUT: Duration = Duration::from_mins(1);
+/// The demuxers that ffmpeg may open for music: audio files, and no list
+/// that names other files, as `concat` or `hls` do
+const MUSIC_FORMATS: &str = "mp3,ogg,flac,wav,aac,mov,mp4,m4a,3gp,3g2,mj2,matroska,webm";
+/// The decoders that ffmpeg may use for music: audio only, so no picture
+/// or video decoder reads what an agent wrote
+const MUSIC_CODECS: &str = "mp3float,mp3,vorbis,libvorbis,opus,libopus,flac,aac,aac_fixed,alac,\
+                            pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_f64le,pcm_u8,pcm_s16be,\
+                            pcm_s24be";
+/// Bytes that ffmpeg may write to its output and its errors for music
+const MUSIC_OUTPUT_MAX: u64 = 64 << 10;
+/// Bytes of a ms of the music: 48 kHz, mono, 16-bit
+const MUSIC_BYTES_PER_MS: u64 = 96;
+/// Bytes of the head of a wav
+const WAV_HEAD: u64 = 44;
+
+/// `audio`, a file in a private directory of the bot, as the music of a
+/// call: a wav beside it at 48 kHz, mono and 16-bit, at about −23 LUFS,
+/// of its first audio stream and at most [`MUSIC_MAX`] long; its length
+/// in ms. ffmpeg opens only `audio`, as one of `MUSIC_FORMATS` with one
+/// of `MUSIC_CODECS`, runs at most `timeout`, and is stopped when it
+/// writes more than `MUSIC_OUTPUT_MAX`. `audio` is removed; so is the
+/// wav, when it fails.
+///
+/// # Errors
+/// [`Error::Refused`] when `audio` has no audio stream; else when ffmpeg
+/// fails, or takes longer than `timeout`.
+pub fn music(ffmpeg: &Path, audio: &Path, timeout: Duration) -> Result<(PathBuf, u64)> {
+    let wav = suffixed(audio, ".wav");
+    let made = make_music(ffmpeg, audio, &wav, timeout);
+    let mut gone = vec![audio.to_path_buf()];
+    if made.is_err() {
+        gone.push(wav.clone());
+    }
+    let removed = remove_all(&gone);
+    let ms = made?;
+    removed?;
+    Ok((wav, ms))
+}
+
+fn make_music(ffmpeg: &Path, audio: &Path, wav: &Path, timeout: Duration) -> Result<u64> {
+    let most = MUSIC_MAX.as_secs().to_string();
+    let ran = run_bounded(
+        ffmpeg,
+        &[
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-format_whitelist",
+            MUSIC_FORMATS,
+            "-codec_whitelist",
+            MUSIC_CODECS,
+            "-i",
+            &audio.to_string_lossy(),
+            "-map",
+            "0:a:0",
+            "-vn",
+            "-sn",
+            "-dn",
+            "-af",
+            "loudnorm=I=-23",
+            "-ac",
+            "1",
+            "-ar",
+            "48000",
+            "-t",
+            &most,
+            "-c:a",
+            "pcm_s16le",
+            "-f",
+            "wav",
+            "-y",
+            &wav.to_string_lossy(),
+        ],
+        timeout,
+        MUSIC_OUTPUT_MAX,
+    )?
+    .ok_or_else(|| Error::Tool("ffmpeg timed out".into()))?;
+    if ran.code != 0 {
+        if ran.stderr.contains("matches no streams") {
+            return Err(Error::Refused("no audio in it".into()));
+        }
+        let why = ran.stderr.trim().lines().last().unwrap_or("failed");
+        return Err(Error::Tool(format!("ffmpeg: {why}")));
+    }
+    let len = fs::metadata(wav)?.len();
+    Ok(len.saturating_sub(WAV_HEAD) / MUSIC_BYTES_PER_MS)
 }
 
 /// Removes those of `files` that are there; the first failure is the

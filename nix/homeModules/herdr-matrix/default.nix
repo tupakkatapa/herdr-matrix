@@ -141,7 +141,7 @@ let
         sendFiles = lib.mkOption {
           type = lib.types.bool;
           default = true;
-          description = "`herdr-matrix send`: the agent posts files in its chat with the owner, who already gets every text of the agent. The bot takes the agent from the directory of the queue, `$XDG_CACHE_HOME/herdr-matrix/uploads/<name>`.";
+          description = "`herdr-matrix send` and `herdr-matrix play`: the agent posts files in its chat with the owner, who already gets every text of the agent, and plays audio files in the owner's call. The bot takes the agent from the directory of the queue, `$XDG_CACHE_HOME/herdr-matrix/uploads/<name>`.";
         };
         react = lib.mkOption {
           type = lib.types.bool;
@@ -533,6 +533,17 @@ let
       ++ lib.concatMap (file: [ "--ro-bind-try" file file ]) [ "/etc/ssl/certs/ca-certificates.crt" "/etc/resolv.conf" "/etc/hosts" "/etc/nsswitch.conf" ]
       ++ [ "--proc" "/proc" "--dev" "/dev" "--tmpfs" "/tmp" "--bind" calls calls "--" (lib.getExe cfg.matrix.call.package) ]
     )} "$@"
+  '';
+  # Where the bot puts the copy of a file that an agent plays in a call
+  plays = "${config.xdg.cacheHome}/herdr-matrix/play";
+  # ffmpeg that makes music of such a copy, in bubblewrap: the store and
+  # the copies; no network, no home and no environment
+  musicFfmpeg = pkgs.writeShellScript "herdr-matrix-music-ffmpeg" ''
+    (umask 077 && ${lib.getExe' pkgs.coreutils "mkdir"} -p -- ${lib.escapeShellArg plays})
+    exec ${lib.getExe' pkgs.bubblewrap "bwrap"} ${lib.escapeShellArgs [
+      "--unshare-all" "--die-with-parent" "--new-session" "--clearenv" "--ro-bind" "/nix/store" "/nix/store"
+      "--proc" "/proc" "--dev" "/dev" "--tmpfs" "/tmp" "--bind" plays plays "--" (lib.getExe' pkgs.ffmpeg-headless "ffmpeg")
+    ]} "$@"
   '';
   fetchModels = pkgs.callPackage ./models.nix {
     dir = models;
@@ -1090,6 +1101,7 @@ in
             # Where the bot puts its files, the calls among them
             XDG_CACHE_HOME = config.xdg.cacheHome;
             HERDR_MATRIX_CALL_HELPER = "${callHelper}";
+            HERDR_MATRIX_MUSIC_FFMPEG = "${musicFfmpeg}";
             HERDR_MATRIX_CALL_SILENCE = toString cfg.matrix.call.silence;
             HERDR_MATRIX_CALL_UNFINISHED_SILENCE = toString cfg.matrix.call.unfinishedSilence;
             HERDR_MATRIX_CALL_ECHO_COUPLING = toString cfg.matrix.call.echoCoupling;

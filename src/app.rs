@@ -10,14 +10,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::bot::{AgentSettings, Bot, Deps, Pace, RESTART_EVERY, Record};
+use crate::bot::{AgentSettings, Bot, Deps, MusicMade, Pace, RESTART_EVERY, Record};
 use crate::commands::emoji;
 use crate::helper::{self, Calls};
 use crate::inbox::{self, Prompt, Reaction, Upload};
 use crate::matrix::{Api as _, As, Http, SyncThreads, post_json};
 use crate::state::Store;
 use crate::voice::{self, Hearing, Speaker, Speaking, Transcriber, Warm};
-use crate::worker::Worker;
+use crate::worker::{Jobs, Worker};
 use crate::{Error, Result};
 
 /// The longest wait after failures in a row
@@ -63,6 +63,8 @@ pub struct Settings {
     pub call_unfinished_silence: Duration,
     /// How far below what the call plays its echo can be heard, in dB
     pub call_echo_coupling: f64,
+    /// The ffmpeg that makes the music of a call of an agent's file
+    pub music_ffmpeg: PathBuf,
     /// The local record of the turns; none keeps none
     pub record: Option<Record>,
 }
@@ -93,6 +95,7 @@ impl fmt::Debug for Settings {
             .field("call_silence", &self.call_silence)
             .field("call_unfinished_silence", &self.call_unfinished_silence)
             .field("call_echo_coupling", &self.call_echo_coupling)
+            .field("music_ffmpeg", &self.music_ffmpeg)
             .field("record", &self.record)
             .finish()
     }
@@ -275,6 +278,9 @@ pub fn settings(env: &dyn Fn(&str) -> Option<String>) -> Result<Settings> {
         call_silence,
         call_unfinished_silence,
         call_echo_coupling,
+        music_ffmpeg: env("HERDR_MATRIX_MUSIC_FFMPEG")
+            .filter(|path| !path.is_empty())
+            .map_or_else(|| PathBuf::from("ffmpeg"), PathBuf::from),
         record,
     })
 }
@@ -448,6 +454,7 @@ pub fn from_env(env: &dyn Fn(&str) -> Option<String>, wake: &Sender<()>) -> Resu
     }
     if let (Some(program), Some(service)) = (s.call_helper, s.call_service) {
         let (homeserver, token) = (s.homeserver.clone(), s.token.clone());
+        deps.music = Some(music_by(s.music_ffmpeg.clone(), wake));
         let wake = wake.clone();
         deps.calls = Some(Calls {
             service,
@@ -500,6 +507,19 @@ fn speak_by(deps: &mut Deps, socket: PathBuf, wake: &Sender<()>) {
     )));
     deps.speak = Some(Box::new(move |text, audio| main.speak(text, audio)));
     deps.speak_ready = Box::new(move || voice::ready(&socket));
+}
+
+/// Makes the music of a call with `ffmpeg` on a thread of its own, which
+/// sends `wake` after each.
+fn music_by(ffmpeg: PathBuf, wake: &Sender<()>) -> Box<dyn Jobs<PathBuf, MusicMade>> {
+    Box::new(Worker::spawn(
+        wake.clone(),
+        move || {
+            let ffmpeg = ffmpeg.clone();
+            move |copy: PathBuf| voice::music(&ffmpeg, &copy, voice::MUSIC_TIMEOUT)
+        },
+        |why| Err(Error::Tool(format!("ffmpeg: {why}"))),
+    ))
 }
 
 /// The agent a prompt is for: the one a name or pane id names, or the
@@ -563,7 +583,32 @@ pub fn queue_file(
     path: &Path,
     caption: &str,
 ) -> Result<PathBuf> {
-    let (own, pane) = queue_owner(env, "HERDR_MATRIX_UPLOADS", "send")?;
+    queue_copy(env, path, caption, false)
+}
+
+/// Queues an audio file for the running bot, which plays it in the call
+/// of the agent, as `queue_file` queues a file to post.
+///
+/// # Errors
+/// As `queue_file`, and when the file is larger than
+/// [`crate::voice::AUDIO_MAX`].
+pub fn queue_play(
+    env: &dyn Fn(&str) -> Option<String>,
+    path: &Path,
+    caption: &str,
+) -> Result<PathBuf> {
+    queue_copy(env, path, caption, true)
+}
+
+/// `queue_file`, or with `play`, `queue_play`.
+fn queue_copy(
+    env: &dyn Fn(&str) -> Option<String>,
+    path: &Path,
+    caption: &str,
+    play: bool,
+) -> Result<PathBuf> {
+    let command = if play { "play" } else { "send" };
+    let (own, pane) = queue_owner(env, "HERDR_MATRIX_UPLOADS", command)?;
     let refused = |why: &str| Error::Refused(format!("{}: {why}", path.display()));
     // Opening a FIFO would wait for a writer
     if !fs::metadata(path)
@@ -579,6 +624,10 @@ pub fn queue_file(
     }
     if meta.len() == 0 {
         return Err(refused("empty"));
+    }
+    if play && meta.len() > crate::voice::AUDIO_MAX {
+        let most = crate::voice::AUDIO_MAX >> 20;
+        return Err(refused(&format!("larger than {most} MiB")));
     }
     let name = path
         .file_name()
@@ -599,6 +648,7 @@ pub fn queue_file(
             name,
             caption: Some(caption.to_owned()).filter(|c| !c.is_empty()),
             at,
+            play,
         },
         &mut file,
     )
@@ -825,6 +875,62 @@ mod tests {
             err.to_string(),
             "HERDR_MATRIX_CALL_SERVICE http://rtc.e.org/jwt is not https://, and not on this host"
         );
+    }
+
+    #[test]
+    fn music_is_made_by_the_ffmpeg_that_is_set() {
+        let dir = TempDir::new();
+        let unset = env(dir.path(), &[]);
+        let s = settings(&|k| unset.get(k).cloned()).expect("settings");
+        assert_eq!(s.music_ffmpeg, PathBuf::from("ffmpeg"));
+        let set = env(
+            dir.path(),
+            &[("HERDR_MATRIX_MUSIC_FFMPEG", "/nix/store/x-ffmpeg".into())],
+        );
+        let s = settings(&|k| set.get(k).cloned()).expect("settings");
+        assert_eq!(s.music_ffmpeg, PathBuf::from("/nix/store/x-ffmpeg"));
+    }
+
+    #[test]
+    fn bot_in_calls_makes_music_with_the_ffmpeg_that_is_set() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = TempDir::new();
+        // A wav head and 1 s of 48 kHz mono 16-bit
+        let ffmpeg = dir.path().join("music-ffmpeg");
+        fs::write(
+            &ffmpeg,
+            "#!/bin/sh\nfor a; do out=$a; done; head -c 96044 /dev/zero > \"$out\"\n",
+        )
+        .expect("write");
+        fs::set_permissions(&ffmpeg, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let env = env(
+            dir.path(),
+            &[
+                ("HERDR_MATRIX_CALL_HELPER", "/bin/helper".into()),
+                ("HERDR_MATRIX_CALL_SERVICE", "https://rtc.e.org/jwt".into()),
+                ("HERDR_MATRIX_MUSIC_FFMPEG", ffmpeg.display().to_string()),
+            ],
+        );
+        let mut bot =
+            from_env(&|k| env.get(k).cloned(), &std::sync::mpsc::channel().0).expect("bot");
+        let copy = dir.path().join("1-x-song.mp3");
+        fs::write(&copy, "ID3").expect("write");
+        let music = bot.deps_mut().music.as_mut().expect("a music thread");
+        music.start(1, copy.clone());
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let made = loop {
+            if let Some((1, made)) = music.done().pop() {
+                break made;
+            }
+            assert!(std::time::Instant::now() < deadline, "no music");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let (wav, ms) = made.expect("music");
+        assert_eq!(
+            (wav, ms),
+            (PathBuf::from(format!("{}.wav", copy.display())), 1000)
+        );
+        assert!(!copy.exists());
     }
 
     #[test]

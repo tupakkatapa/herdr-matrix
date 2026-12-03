@@ -285,6 +285,7 @@ fn failed_upload_from_the_future_is_dropped_after_three_tries() {
         name: "a.txt".into(),
         caption: None,
         at: t.now() + 1e9,
+        play: false,
     };
     let mut file = fs::File::open(&source).expect("open");
     herdr_matrix::inbox::queue_upload(&t.uploads(), &upload, &mut file).expect("queued");

@@ -297,6 +297,7 @@ impl Bot {
             // A failure is logged, and the numbers are put again later
             let _ = self.put_numbers(&event);
         }
+        self.music_follows_the_call();
         Ok(())
     }
 
