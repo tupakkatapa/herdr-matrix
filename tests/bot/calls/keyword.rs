@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::fs;
 use std::rc::Rc;
 
-use super::{Rtc, SERVICE, calls_on, element, fixture, heard, in_call, member, texts, voice};
+use super::{Rtc, SERVICE, calls_on, element, fixture, hear, heard, in_call, member, texts, voice};
 use crate::fakes::{T, answers, ready};
 use herdr_matrix::bot::{AgentSettings, Keyword};
 use herdr_matrix::state::Listen;
@@ -370,6 +370,71 @@ fn spoken_open_needs_the_keyword_in_the_same_utterance() {
     t.sync();
     heard(&mut t, &rtc, 2, "Hey Nora, open microphone.");
     assert_eq!(t.bot.state().listen, Listen::Open);
+}
+
+#[test]
+fn spoken_open_without_the_keyword_is_refused_at_the_hang_up() {
+    // Kept, or still heard by whisper at the hang-up
+    for late in [false, true] {
+        let (mut t, rtc) = in_keyword_call();
+        if late {
+            t.hearing_takes(2.0);
+        }
+        hear(&mut t, &rtc, 1, "Open microphone.");
+        t.event_in(None, member("PHONE", &json!({})));
+        t.advance(3.0);
+        t.bot.call_step();
+        assert_eq!(t.bot.state().listen, Listen::Keyword, "{late}");
+        let msgs = t.new_msgs();
+        let refused = "Not changed: say Hey Nora first to open the microphone.";
+        assert!(msgs.iter().any(|m| m == refused), "{late}: {msgs:?}");
+    }
+}
+
+/// The owner hangs up; what whisper still hears goes once heard.
+fn hang_up(t: &mut T) {
+    t.event_in(None, member("PHONE", &json!({})));
+    t.advance(3.0);
+    t.bot.call_step();
+}
+
+#[test]
+fn keyword_is_taken_off_words_heard_after_the_hang_up() {
+    let (mut t, rtc) = in_keyword_call();
+    t.hearing_takes(2.0);
+    hear(&mut t, &rtc, 1, "Hey Nora, run the tests.");
+    hang_up(&mut t);
+    assert_eq!(t.prompts(), ["run the tests."]);
+    // The name alone right after the wake
+    let (mut t, rtc) = in_keyword_call();
+    rtc.borrow_mut().lines.push(fixture("woke"));
+    t.sync();
+    t.hearing_takes(2.0);
+    hear(&mut t, &rtc, 1, "Hi Nora, run the tests.");
+    hang_up(&mut t);
+    assert_eq!(t.prompts(), ["run the tests."]);
+    // With the keyword, an open goes as in the call
+    let (mut t, rtc) = in_keyword_call();
+    t.hearing_takes(2.0);
+    hear(&mut t, &rtc, 1, "Hey Nora, open microphone.");
+    hang_up(&mut t);
+    assert_eq!(t.bot.state().listen, Listen::Open);
+}
+
+#[test]
+fn end_phrase_at_the_hang_up_reaches_no_agent() {
+    // Kept, or still heard by whisper at the hang-up
+    for late in [false, true] {
+        let (mut t, rtc) = in_keyword_call();
+        if late {
+            t.hearing_takes(2.0);
+        }
+        hear(&mut t, &rtc, 1, "Hey Nora, that's all.");
+        hang_up(&mut t);
+        assert!(t.prompts().is_empty(), "{late}: {:?}", t.prompts());
+        let end = format!("{} call heard the end", t.room);
+        assert!(t.log_lines().contains(&end), "{late}: {:?}", t.log_lines());
+    }
 }
 
 #[test]

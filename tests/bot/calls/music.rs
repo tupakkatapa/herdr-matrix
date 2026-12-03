@@ -490,6 +490,24 @@ fn new_helper_has_no_music() {
 }
 
 #[test]
+fn music_the_helper_does_not_take_is_not_music() {
+    let (mut t, rtc) = in_call();
+    music_on(&mut t, Some(3000));
+    rtc.borrow_mut().deaf = true;
+    play(&mut t, "wA:p1", "song.mp3", None);
+    t.start = t.matrix.sent().len();
+    t.sync();
+    assert!(!dir(&rtc).join("music-1.wav").exists());
+    assert_eq!(
+        t.new_msgs(),
+        ["Could not play song.mp3: the call could not play it"]
+    );
+    rtc.borrow_mut().deaf = false;
+    heard(&mut t, &rtc, 1, "Pause the music.");
+    assert_eq!(t.prompts(), ["Pause the music."]);
+}
+
+#[test]
 fn music_the_helper_stops_for_someone_else_says_why() {
     let (mut t, rtc) = in_call();
     let wav = playing(&mut t, &rtc);
@@ -608,6 +626,55 @@ fn command_or_key_over_the_music_is_refused_and_words_go_to_its_agent() {
     hear(&mut t, &rtc, 3, "run the tests");
     silence(&mut t);
     assert_eq!(t.prompts(), ["run the tests"]);
+}
+
+/// The owner hangs up; what whisper still hears goes once heard.
+fn hang_up(t: &mut T) {
+    t.event_in(None, member("PHONE", &json!({})));
+    t.advance(3.0);
+    t.bot.call_step();
+}
+
+#[test]
+fn command_or_key_over_the_music_is_refused_at_the_hang_up_and_words_go_to_its_agent() {
+    // Kept, or still heard by whisper at the hang-up
+    for late in [false, true] {
+        let (mut t, rtc) = in_call();
+        t.set("wB:p1", "idle");
+        t.poll();
+        t.tell("!attach repo-wA");
+        playing(&mut t, &rtc);
+        if late {
+            t.hearing_takes(2.0);
+        }
+        hear(&mut t, &rtc, 1, "Attach repo-wB.");
+        hang_up(&mut t);
+        assert_eq!(t.bot.state().attached.as_deref(), Some("wA:p1"), "{late}");
+        let msgs = t.new_msgs();
+        assert!(msgs.contains(&MUSIC_REFUSED.to_owned()), "{late}: {msgs:?}");
+
+        let (mut t, rtc) = in_call();
+        playing(&mut t, &rtc);
+        heard(&mut t, &rtc, 1, "pick a fruit");
+        asks(&mut t, Some(fruit()));
+        if late {
+            t.hearing_takes(2.0);
+        }
+        hear(&mut t, &rtc, 2, "Two.");
+        hang_up(&mut t);
+        assert!(t.herdr.did("send-keys").is_empty(), "{late}");
+        let msgs = t.new_msgs();
+        assert!(msgs.contains(&MUSIC_REFUSED.to_owned()), "{late}: {msgs:?}");
+
+        let (mut t, rtc) = in_call();
+        playing(&mut t, &rtc);
+        if late {
+            t.hearing_takes(2.0);
+        }
+        hear(&mut t, &rtc, 1, "run the tests");
+        hang_up(&mut t);
+        assert_eq!(t.prompts(), ["run the tests"], "{late}");
+    }
 }
 
 #[test]

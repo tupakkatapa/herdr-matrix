@@ -327,6 +327,20 @@ impl<'a> To<'a> {
     }
 }
 
+/// Whether the homeserver answered after the bot's sync failed, since the
+/// last sync that came.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Answered {
+    /// It did not answer, or no sync failed: the next failure may be an old
+    /// one
+    No,
+    /// It answered, and the answer dropped the last failure as old: the
+    /// next failure takes the answer, without asking again
+    Dropped,
+    /// It answered, and a tick failed since
+    Yes,
+}
+
 /// Where a message goes whose `To` names no thread.
 #[derive(Clone)]
 enum Here {
@@ -505,9 +519,9 @@ pub struct Bot {
     user_id: Option<String>,
     /// True once the name and picture are set
     profiled: bool,
-    /// True when the homeserver answered after the bot's sync failed, and
-    /// no sync came since: the next failure is not an old one
-    homeserver_answered: bool,
+    /// Whether the homeserver answered after the bot's sync failed: once
+    /// it did, the next failure is not an old one
+    homeserver_answered: Answered,
     /// Transaction ids of messages not yet out whole, by what they send
     txns: IndexMap<String, String>,
     /// The sha256 of each own chat picture read in this run, by its path
@@ -635,7 +649,7 @@ impl Bot {
             typing: BTreeMap::new(),
             user_id: None,
             profiled: false,
-            homeserver_answered: false,
+            homeserver_answered: Answered::No,
             txns: IndexMap::new(),
             digests: HashMap::new(),
             held_files: Vec::new(),

@@ -447,7 +447,7 @@ programs.herdr.matrix.call = {
   - whisper hears each utterance during the wait. The prompt goes at the later of two times: the end of the pause, or when whisper is done.
   - A key alone goes at once while the agent waits on a choice, such as "two". Else a key or a command alone waits for the pause as other words do: "Stop..." and then "the server first" goes as the prompt "Stop... the server first".
   - A key or a command after words that the bot keeps joins them as words: "run the" and then "stop" goes as the prompt "run the stop".
-  - When you hang up, the kept text goes to the agent at once. When whisper still hears your last words, the kept text waits for them, and goes with them.
+  - When you hang up, the kept text goes to the agent at once. When whisper still hears your last words, the kept text waits for them, and goes with them. The rules of the call still apply: a key or a command heard over the [music](#music), and in [keyword mode](#keyword-mode) a spoken open without the keyword, are refused as in the call. In keyword mode, the bot also takes the keyword off your last words, and drops an end phrase.
   - When the call ends in another way, the chat shows the kept text quietly as `🗣️ <text>`, then `Not sent: the call ended.` It too waits for the words that whisper still hears.
   - When the bot stops, it waits up to 5 s for whisper. After that, the chat says quietly `I stopped before I heard the last words you said in the call.`
   - When anyone beside you joined the call, or the bot crashed, the bot drops the kept text.
@@ -1004,7 +1004,7 @@ Files:
   - It moves a file: up to 1 minute.
   - It hears a voice message: up to 1 minute to fetch the recording, and up to 2 minutes for all runs of `ffmpeg` and whisper together. whisper runs once for each stretch of speech.
   - It makes a voice message: up to 1 minute for the voice server and `ffmpeg` together.
-  - The sync of the bot failed: it asks the homeserver for its versions, up to 2 s, once in each wait after a failure. When the homeserver answers, the next sync starts on its thread at once. When that sync fails too, the wait grows, as in an outage.
+  - The sync of the bot failed: it asks the homeserver for its versions, up to 2 s, once in each wait after a failure. When the homeserver answers, the bot drops the failure as old, the journal says `sync: dropped an old failure: <error>`, and the next sync starts on its thread at once. When that sync fails too, the wait grows, as in an outage.
 - A voice message during a call is heard and spoken beside the call: two runs of `whisper-cli`, or two requests to the voice server, can run at the same time and share the GPU. When the voice server timed out for one, the other leaves it alone too. The whisper server hears one run at a time: `whisper-cli` hears the other run at once.
 - Pictures from the agent post without a thumbnail. The homeserver makes one.
 - The last message of a turn comes 0.5 s to 1 s after herdr reports the agent idle. herdr's own idle detection and the homeserver add to it.

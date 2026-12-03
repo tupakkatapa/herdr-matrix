@@ -19,7 +19,7 @@ use crate::voice::{Heard, Pause, Runs};
 #[derive(Default)]
 pub(super) struct Window {
     pub(super) asked: BTreeSet<String>,
-    woke: bool,
+    pub(super) woke: bool,
 }
 
 /// The agent of a call, by name, and its keyword.
@@ -96,6 +96,19 @@ fn strip(heard: &mut Heard, keyword: &str, loose: bool) -> bool {
     true
 }
 
+/// Takes `keyword` off the start of what whisper `heard`, as [`strip`]
+/// does, `woke` right after the wake; true when it did.
+pub(super) fn strip_heard(
+    heard: &mut Result<(Heard, Runs)>,
+    keyword: Option<&str>,
+    woke: bool,
+) -> bool {
+    let Ok((heard, _)) = heard else {
+        return false;
+    };
+    keyword.is_some_and(|keyword| strip(heard, keyword, woke))
+}
+
 impl Bot {
     /// The mode of the calls: as set while keyword mode is set up, else the
     /// open microphone, so a keyword taken out of the settings leaves no
@@ -169,15 +182,17 @@ impl Bot {
         };
         let woke = std::mem::take(&mut joined.window.woke);
         let pane = joined.pane.clone();
-        let Ok((heard, _)) = heard else {
-            return false;
-        };
+        let keyword = self.call_keyword(pane.as_deref());
+        strip_heard(heard, keyword.as_deref(), woke)
+    }
+
+    /// In keyword mode, the keyword of the agent of a call in the own chat
+    /// of the agent in `pane`, or in the main chat; none without one.
+    pub(super) fn call_keyword(&self, pane: Option<&str>) -> Option<String> {
         if self.call_mode() == Listen::Open {
-            return false;
+            return None;
         }
-        self.call_agent_of(pane.as_deref())
-            .and_then(|a| a.keyword)
-            .is_some_and(|keyword| strip(heard, &keyword.text, woke))
+        Some(self.call_agent_of(pane)?.keyword?.text)
     }
 
     /// Acts on `event`, a line of the helper of the call in `room`, `at`,
@@ -200,19 +215,19 @@ impl Bot {
         self.log(&line);
     }
 
-    /// In keyword mode, `text`, which the call in `room` kept without the
-    /// keyword before it, asks to open the microphone: the bot refuses, as
-    /// a voice that did not say the keyword may not open it. True then.
-    pub(super) fn open_refused(&mut self, room: &str, text: &str, keyed: bool) -> bool {
+    /// In keyword mode, `text`, which a call in the own chat of the agent
+    /// in `pane`, or in the main chat, kept without the keyword before it,
+    /// asks to open the microphone: the bot refuses, as a voice that did
+    /// not say the keyword may not open it. True then.
+    pub(super) fn open_refused(&mut self, pane: Option<&str>, text: &str, keyed: bool) -> bool {
         if keyed || self.call_mode() == Listen::Open || self.typed(text).0 != "!listen open" {
             return false;
         }
-        let pane = self.rtc.joined.get(room).and_then(|j| j.pane.clone());
         let keyword = self
-            .call_agent_of(pane.as_deref())
+            .call_agent_of(pane)
             .and_then(|a| a.keyword)
             .map_or_else(|| "the keyword".to_owned(), |k| k.text);
-        let chat = self.call_chat(pane.as_deref());
+        let chat = self.call_chat(pane);
         let said = format!("Not changed: say {keyword} first to open the microphone.");
         if let Err(err) = self.say(&said, To::chat(chat.as_ref()).quiet()) {
             self.log(&format!("error: notice: {err}"));

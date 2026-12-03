@@ -17,7 +17,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use super::own_chats::Why;
-use super::{Bot, Here, RETRY_MAX, SENT_MAX, STALE, To, due};
+use super::{Answered, Bot, Here, RETRY_MAX, SENT_MAX, STALE, To, due};
 use crate::matrix::{Api as _, As, ENCRYPTED, Inbound, Media, SYNC_WAIT, Sync, SyncJob, What};
 use crate::state::{Chat, Thread};
 use crate::{Error, Result};
@@ -322,22 +322,29 @@ impl Bot {
         // The thread's failure may be as old as the wait after the last
         // failure: when the homeserver answers now, the next sync on the
         // thread brings what it has, as one that did not come yet. A sync
-        // that fails after it answered fails the tick
+        // that fails after it answered fails the tick. The homeserver is
+        // asked once per failed tick, on the main thread: the answer that
+        // dropped a failure holds for the next one
         let mut resp = match synced {
             Ok(resp) => {
-                self.homeserver_answered = false;
+                self.homeserver_answered = Answered::No;
                 resp
             }
-            Err(err) => match (self.matrix.answers(), self.homeserver_answered) {
-                (true, false) => {
-                    self.homeserver_answered = true;
-                    return self.sync_own_chats();
+            Err(err) => {
+                let held = self.homeserver_answered == Answered::Dropped;
+                match (held || self.matrix.answers(), self.homeserver_answered) {
+                    (true, Answered::No) => {
+                        self.homeserver_answered = Answered::Dropped;
+                        self.log(&format!("sync: dropped an old failure: {err}"));
+                        return self.sync_own_chats();
+                    }
+                    (answers, _) => {
+                        self.homeserver_answered =
+                            if answers { Answered::Yes } else { Answered::No };
+                        return Err(err);
+                    }
                 }
-                (answers, _) => {
-                    self.homeserver_answered = answers;
-                    return Err(err);
-                }
-            },
+            }
         };
         let cut = match (self.state.control.clone(), self.state.since.clone()) {
             (Some(room), Some(since)) => self.fill_gap(&mut resp, &room, As::Bot, &since),

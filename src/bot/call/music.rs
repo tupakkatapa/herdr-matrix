@@ -48,7 +48,7 @@ const NOT_AUDIO: &str = "not an audio file that can be played";
 
 /// What the chat says of words that may be the music, which do not answer
 /// a choice
-const OVER_MUSIC: &str =
+pub(super) const OVER_MUSIC: &str =
     "Not sent: I heard it over the music. Say it again when the call is quiet.";
 
 /// `ms` as minutes and seconds, `m:ss`.
@@ -149,7 +149,8 @@ impl Bot {
 
     /// ffmpeg made `made` of the file of `making`: the helper of its call
     /// plays it, in place of the music before, and the chat of the call
-    /// says so quietly. When the call ended, the music goes.
+    /// says so quietly. When the call ended, the music goes; when the helper
+    /// takes no input, the chat says it could not play it.
     fn music_made(&mut self, making: Making, made: MusicMade) {
         let Making {
             room,
@@ -191,10 +192,21 @@ impl Bot {
             self.music_notice(&said, chat.as_ref());
             return;
         }
+        if let Some(joined) = self.rtc.joined.get_mut(&room) {
+            joined.written += 1;
+        }
+        // A helper that takes no input plays nothing, the music before too
+        if !self.tell_helper(&room, &Command::Music(Music::Play(file.clone()))) {
+            self.remove_music(&file);
+            self.music_gone(&room);
+            self.log(&format!("{at} call music failed"));
+            let said = format!("Could not play {name}: the call could not play it");
+            self.music_notice(&said, chat.as_ref());
+            return;
+        }
         let Some(joined) = self.rtc.joined.get_mut(&room) else {
             return;
         };
-        joined.written += 1;
         joined.music_of = Some(player.clone());
         let song = Song {
             file: file.clone(),
@@ -206,7 +218,6 @@ impl Bot {
         if let Some(old) = joined.music.replace(song) {
             self.remove_music(&old.file);
         }
-        self.tell_helper(&room, &Command::Music(Music::Play(file)));
         self.log(&format!("{at} call music {ms}"));
         let length = if ms >= u64::try_from(MUSIC_MAX.as_millis()).unwrap_or(u64::MAX) {
             format!("the first {}", minutes(ms))

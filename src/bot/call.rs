@@ -226,6 +226,12 @@ struct Utterance {
     read: f64,
 }
 
+/// The start of a wav of `ms` that ended at `end`; `end` without its
+/// length.
+fn started(ms: Option<u64>, end: f64) -> f64 {
+    ms.map_or(end, |ms| end - Duration::from_millis(ms).as_secs_f64())
+}
+
 /// What the owner said in a call that waits for his silence, with the
 /// times of its words from `start`: when it goes, when its first utterance
 /// with a time started, and when its last word ended, in seconds since
@@ -283,13 +289,20 @@ impl Kept {
 
 /// What the owner said in a call that ended while whisper heard some of
 /// it: the call's room and pane, what the bot kept of it, the utterances
-/// that whisper hears, the directory of their wavs, and whether it goes to
-/// the agent, or to the chat as not sent.
+/// that whisper hears and the jobs of those that started over the music,
+/// the pane of the agent that played the music, in keyword mode the
+/// keyword and whether the next utterance is the first after the wake, the
+/// directory of their wavs, and whether it goes to the agent, or to the
+/// chat as not sent.
 struct Orphan {
     room: String,
     pane: Option<String>,
     kept: Option<Kept>,
     hearing: VecDeque<Utterance>,
+    over_music: Vec<u64>,
+    music_of: Option<String>,
+    keyword: Option<String>,
+    woke: bool,
     dir: PathBuf,
     deliver: bool,
 }
@@ -1540,11 +1553,20 @@ impl Bot {
         }
         self.log(&format!("{at} call left: {why}"));
         self.post_unsaid(room, joined.pane.as_deref(), unsaid, true);
+        let over_music = hearing
+            .iter()
+            .filter(|u| music::music_heard(&joined, started(u.ms, u.end)))
+            .map(|u| u.job)
+            .collect();
         let orphan = Orphan {
             room: room.to_owned(),
             pane: joined.pane.clone(),
             kept,
             hearing,
+            over_music,
+            music_of: joined.music_of.clone(),
+            keyword: self.call_keyword(joined.pane.as_deref()),
+            woke: joined.window.woke,
             dir: joined.dir.clone(),
             deliver,
         };
@@ -1564,15 +1586,33 @@ impl Bot {
     }
 
     /// What the owner said in a call that ended, once whisper heard all of
-    /// it: it goes to the agent, or to the chat as not sent.
+    /// it: it goes to the agent, or to the chat as not sent. It goes as it
+    /// would in the call: what the music may have said, and a spoken open
+    /// without the keyword, go to the chat as not sent, and an end phrase
+    /// in keyword mode goes nowhere.
     fn last_words(&mut self, orphan: Orphan) {
         let Some(kept) = orphan.kept else {
             return;
         };
-        if orphan.deliver {
-            self.deliver_heard(&kept.heard, orphan.pane.as_deref());
-        } else {
-            self.post_unheard(&orphan.room, orphan.pane.as_deref(), &kept.heard.text);
+        let (room, pane) = (orphan.room.as_str(), orphan.pane.as_deref());
+        let text = kept.heard.text.as_str();
+        if self.call_mode() == Listen::Keyword && end_phrase(text) {
+            self.log(&format!("{} call heard the end", place(pane, room)));
+            return;
+        }
+        if !orphan.deliver {
+            self.post_unheard(room, pane, text, "Not sent: the call ended.");
+            return;
+        }
+        let agent = orphan
+            .pane
+            .clone()
+            .or_else(|| self.attached(&self.listed).map(|a| a.pane_id.clone()));
+        if self.music_refuses(&kept, orphan.music_of.as_deref(), agent.as_deref()) {
+            self.log(&format!("{} call heard over the music", place(pane, room)));
+            self.post_unheard(room, pane, text, music::OVER_MUSIC);
+        } else if !self.open_refused(pane, text, kept.keyed) {
+            self.deliver_heard(&kept.heard, pane);
         }
     }
 
@@ -1580,7 +1620,7 @@ impl Bot {
     /// says: its text joins what the bot kept of that call, and once
     /// whisper heard the last of them, it goes as `last_words` says. False
     /// for an utterance of no such call.
-    fn heard_late(&mut self, job: u64, (heard, _): Transcript) -> bool {
+    fn heard_late(&mut self, job: u64, (mut heard, _): Transcript) -> bool {
         let found = self.rtc.orphans.iter_mut().enumerate().find_map(|(i, o)| {
             let at = o.hearing.iter().position(|u| u.job == job)?;
             Some((i, o.hearing.remove(at)?))
@@ -1592,11 +1632,17 @@ impl Bot {
             self.log(&format!("error: {}: {err}", utterance.path.display()));
         }
         let orphan = &mut self.rtc.orphans[i];
+        let over_music = orphan.over_music.contains(&utterance.job);
+        let woke = std::mem::take(&mut orphan.woke);
+        let keyed = listen::strip_heard(&mut heard, orphan.keyword.as_deref(), woke);
         match heard {
-            Ok((heard, _)) if no_words(&heard.text) || filler(&heard.text, false) => {}
+            Ok((heard, _)) if no_words(&heard.text) || filler(&heard.text, over_music) => {}
             Ok((heard, _)) => {
-                let kept = orphan.kept.take();
-                orphan.kept = Some(Kept::add(kept, &heard, utterance.ms, utterance.end));
+                let first = orphan.kept.is_none();
+                let mut kept = Kept::add(orphan.kept.take(), &heard, utterance.ms, utterance.end);
+                kept.over_music |= over_music;
+                kept.keyed |= first && keyed;
+                orphan.kept = Some(kept);
             }
             Err(err) => self.log(&format!("error: {err}")),
         }
@@ -1628,8 +1674,8 @@ impl Bot {
 
     /// Posts quietly in the main timeline `text`, what the owner said in
     /// the call in `room` that did not go to the agent before the call
-    /// ended, while the chat of the call is in `room`.
-    fn post_unheard(&mut self, room: &str, pane: Option<&str>, text: &str) {
+    /// ended, then `why`, while the chat of the call is in `room`.
+    fn post_unheard(&mut self, room: &str, pane: Option<&str>, text: &str, why: &str) {
         let chat = self.call_chat(pane);
         if !self.room(chat.as_ref()).is_ok_and(|(r, _)| r == room) {
             return;
@@ -1637,7 +1683,7 @@ impl Bot {
         let here = std::mem::replace(&mut self.here, Here::Main);
         let posted = self
             .echo(text, None, chat.as_ref(), true)
-            .and_then(|_| self.say("Not sent: the call ended.", To::chat(chat.as_ref()).quiet()));
+            .and_then(|_| self.say(why, To::chat(chat.as_ref()).quiet()));
         if let Err(err) = posted {
             self.log(&format!("error: notice: {err}"));
         }
@@ -2210,8 +2256,7 @@ impl Bot {
             return;
         };
         // An utterance that started while the music played is over it
-        let start = ms.map_or(end, |ms| end - Duration::from_millis(ms).as_secs_f64());
-        let over_music = music::music_heard(joined, start);
+        let over_music = music::music_heard(joined, started(ms, end));
         if joined.kept.is_none() && asked && became && !typed.starts_with('!') && !over_music {
             let pane = joined.pane.clone();
             self.deliver_heard(heard, pane.as_deref());
@@ -2646,22 +2691,28 @@ impl Bot {
             ));
             return;
         }
-        if self.open_refused(room, text, kept.keyed) || self.music_word(room, text) {
+        if self.open_refused(pane.as_deref(), text, kept.keyed) || self.music_word(room, text) {
             return;
         }
-        // What the music may have said: a stop always goes, and words go
-        // as words to the agent that plays it
-        let (typed, became) = self.typed(text);
-        let other =
-            self.rtc.joined.get(room).and_then(|j| j.music_of.clone()) != self.call_agent(room);
-        if kept.over_music && typed != "!stop" && (became || other || self.call_asks(room)) {
+        let music_of = self.rtc.joined.get(room).and_then(|j| j.music_of.clone());
+        if self.music_refuses(&kept, music_of.as_deref(), self.call_agent(room).as_deref()) {
             self.over_music(room, text);
         } else {
-            if !became {
+            if !self.typed(text).1 {
                 self.asked_in_window(room);
             }
             self.deliver_heard(&kept.heard, pane.as_deref());
         }
+    }
+
+    /// True when `kept` may be what the music of the agent in `music_of`
+    /// said, and does not go to `agent`, the agent of the call: a stop
+    /// always goes, and words go as words to the agent that played the
+    /// music while it waits on no choice.
+    fn music_refuses(&self, kept: &Kept, music_of: Option<&str>, agent: Option<&str>) -> bool {
+        let (typed, became) = self.typed(&kept.heard.text);
+        let asks = agent.is_some_and(|p| self.state.asked.contains_key(p));
+        kept.over_music && typed != "!stop" && (became || music_of != agent || asks)
     }
 
     /// Gives the agent `heard`, what the owner said in a call in the own

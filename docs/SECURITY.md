@@ -48,7 +48,7 @@ With `call.enable`, the bot joins calls ([Calls](REFERENCE.md#calls)).
   - The wake, two rising notes, plays when the keyword opens the window. One soft note plays when an answer opens it, and one soft low note when it closes. A note can be missed, as under other sound. `call woke` in the journal with nothing heard after it shows a false wake: raise `call.keywordThreshold`.
   - The keyword over what the call plays wakes it only when it is 10 dB louder than the echo of the call, so the bot's own voice and the music do not wake it.
   - The mode changes by `!listen`, or by a whole spoken utterance. While the call plays something of the bot, the bot refuses a spoken change, as it refuses "attach". The agent has no command for it: a prompt from the machine and the chat gate never run a command.
-  - Any voice that says the keyword and "open microphone" in one utterance turns keyword mode off, for every call, and the state keeps it. The call then says "Open microphone. I hear all you say." aloud. Without the keyword in the same utterance, also in a window that an answer opened, the bot refuses it.
+  - Any voice that says the keyword and "open microphone" in one utterance turns keyword mode off, for every call, and the state keeps it. The call then says "Open microphone. I hear all you say." aloud. Without the keyword in the same utterance, also in a window that an answer opened or after you hung up, the bot refuses it.
   - When the configuration has no keyword any more, a call is open, also when the state still says keyword mode. `!listen open` always works.
   - The microphone of your phone still sends all your audio to the media server, and the helper still receives it. Keyword mode decides what the bot keeps and hears, not what leaves the phone. Mute the call to send nothing.
 - The bot never approves anything by itself.
@@ -58,7 +58,7 @@ With `call.enable`, the bot joins calls ([Calls](REFERENCE.md#calls)).
   - The bot moves the wav into the directory of the call by a rename, so it never writes through a symlink that the helper left there.
   - The agent chooses the music, and the music comes back through your microphone: whisper can hear its words as yours. These rules keep it from acting for you:
     - While there is music, only a sound 10 dB louder than its echo, by `call.echoCoupling`, starts an utterance. The gate covers only the start: once you speak, the music under your voice is in the recording too.
-    - What the microphone heard over the music, an utterance that started while it played or up to 1 s after it paused or stopped, is no key and no command: the bot refuses it, but "stop". It is judged when it was heard, not when it goes.
+    - What the microphone heard over the music, an utterance that started while it played or up to 1 s after it paused or stopped, is no key and no command: the bot refuses it, but "stop". It is judged when it was heard, not when it goes, also when it goes after you hung up.
     - A nod over the music is a filler.
     - While the agent of the call waits on a choice, the music pauses, and words heard over the music answer no choice.
     - A heard "stop" stops the agent and the music. A stop is safe.

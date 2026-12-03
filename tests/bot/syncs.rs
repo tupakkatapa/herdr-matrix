@@ -283,6 +283,35 @@ fn failed_sync_asks_only_whether_the_homeserver_answers() {
 }
 
 #[test]
+fn homeserver_is_asked_once_per_failed_tick_and_a_dropped_failure_is_logged() {
+    let mut t = T::new();
+    t.set("wA:p1", "idle");
+    t.sync_threads(0.0);
+    t.sync();
+    t.clear_log();
+    t.matrix.0.borrow_mut().calls.clear();
+    t.matrix.0.borrow_mut().refuse = vec!["/sync".into()];
+    let probes = |t: &T| {
+        let calls = t.matrix.0.borrow().calls.clone();
+        calls
+            .iter()
+            .filter(|c| c.1 == "/_matrix/client/versions")
+            .count()
+    };
+    assert!(t.bot.sync().is_ok());
+    assert_eq!(
+        t.log_lines(),
+        ["sync: dropped an old failure: cannot reach the homeserver: /sync failed"]
+    );
+    assert_eq!(probes(&t), 1);
+    // The answer holds for the next failure, which fails the tick
+    assert!(t.bot.sync().is_err());
+    assert_eq!(probes(&t), 1);
+    assert!(t.bot.sync().is_err());
+    assert_eq!(probes(&t), 2);
+}
+
+#[test]
 fn sync_that_fails_while_the_homeserver_answers_fails_the_tick() {
     // Such as a token that the homeserver no longer takes: the tick fails,
     // so the wait grows, until a sync comes
