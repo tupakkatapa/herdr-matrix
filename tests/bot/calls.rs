@@ -2974,7 +2974,7 @@ fn first_message_before_a_tool_call_is_said_before_the_answer_comes() {
 }
 
 #[test]
-fn turn_that_ends_on_the_progress_the_call_said_says_done() {
+fn turn_that_ends_on_the_progress_the_call_said_says_nothing_more() {
     let (mut t, rtc) = in_call();
     let said = voice(&mut t);
     heard(&mut t, &rtc, 1, "run the tests");
@@ -2997,12 +2997,13 @@ fn turn_that_ends_on_the_progress_the_call_said_says_done() {
     t.poll();
     t.poll();
     t.poll();
-    assert_eq!(texts(&said.borrow()), ["Let me run them.", "Done."]);
+    assert_eq!(texts(&said.borrow()), ["Let me run them."]);
     assert_eq!(t.new_msgs(), Vec::<String>::new());
+    assert!(t.bot.state().pending.is_empty());
 }
 
 #[test]
-fn message_said_after_the_hold_that_ends_the_turn_says_done() {
+fn message_said_after_the_hold_that_ends_the_turn_is_said_once() {
     let (mut t, rtc) = in_call();
     let said = voice(&mut t);
     t.tell("!transcript on");
@@ -3017,11 +3018,26 @@ fn message_said_after_the_hold_that_ends_the_turn_says_done() {
     t.set("wA:p1", "idle");
     t.poll();
     t.poll();
-    assert_eq!(texts(&said.borrow()), ["All pass.", "Done."]);
+    assert_eq!(texts(&said.borrow()), ["All pass."]);
     assert_eq!(
         t.new_msgs(),
         ["\u{1F5E3}\u{FE0F} run the tests", "All pass.", "All pass."]
     );
+    assert!(t.bot.state().pending.is_empty());
+}
+
+#[test]
+fn call_turn_without_text_says_done() {
+    let (mut t, rtc) = in_call();
+    let said = voice(&mut t);
+    heard(&mut t, &rtc, 1, "run the tests");
+    t.said("wA:p1", &[], None);
+    t.set("wA:p1", "working");
+    t.poll();
+    t.set("wA:p1", "idle");
+    t.poll();
+    t.poll();
+    assert_eq!(texts(&said.borrow()), ["Done."]);
 }
 
 #[test]

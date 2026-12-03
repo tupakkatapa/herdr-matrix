@@ -295,6 +295,32 @@ fn answer_to_a_prompt_of_the_window_opens_it_again_and_a_typed_one_does_not() {
 }
 
 #[test]
+fn answer_said_as_progress_opens_the_window_once_the_turn_ends() {
+    let (mut t, rtc) = in_keyword_call();
+    let said = voice(&mut t);
+    rtc.borrow_mut().plays = true;
+    heard(&mut t, &rtc, 1, "Hey Nora, run the tests.");
+    t.set("wA:p1", "working");
+    t.poll();
+    t.said("wA:p1", &[("u1", "old answer"), ("u2", "All pass.")], None);
+    t.poll();
+    t.advance(25.0);
+    t.poll();
+    t.sync();
+    t.set("wA:p1", "idle");
+    t.poll();
+    t.poll();
+    t.sync();
+    assert_eq!(texts(&said.borrow()), ["All pass."]);
+    let follow = fixture_value("follow");
+    assert!(
+        rtc.borrow().sent.contains(&follow),
+        "{:?}",
+        rtc.borrow().sent
+    );
+}
+
+#[test]
 fn turn_of_the_window_that_ends_unsaid_opens_no_window_later() {
     // Stopped, or silent
     for stopped in [true, false] {

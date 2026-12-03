@@ -544,6 +544,17 @@ impl Bot {
         }
     }
 
+    /// The turn of the agent in `pane` ended on what the calls said of it
+    /// already: a call that said all of it to a prompt of the window opens
+    /// the window, as [`Bot::answer_said`] does.
+    pub(in crate::bot) fn answer_heard(&mut self, pane: &str) {
+        let of = Of::Answer(pane.to_owned());
+        let rooms: Vec<String> = self.rtc.joined.keys().cloned().collect();
+        for room in rooms {
+            self.answer_said(&room, &of);
+        }
+    }
+
     /// The helper of the call in `room` said a sentence `of`: when it was
     /// the last of the answer to a prompt of the window, the window opens
     /// for the owner's reply, without the keyword.

@@ -840,15 +840,14 @@ impl Bot {
             part => part,
         };
         // An end on the progress message that the call said: the call says
-        // that the turn is done
+        // nothing more
         let said = matches!(part, Part::Answer { .. })
             && waiting.held.is_none()
             && waiting.progress.said_first.is_some()
             && waiting.progress.said_first
                 == waiting.seen.last().map(|id| id.clone().unwrap_or_default());
-        let done = route(self.facts(Part::Done, waiting, chat)).call;
         let route = route(self.facts(part, waiting, chat));
-        let call = if said { done } else { route.call };
+        let call = if said { Call::Never } else { route.call };
         let again = Pending {
             called: true,
             ..waiting.clone()
@@ -862,9 +861,6 @@ impl Bot {
             }
             match call {
                 _ if waiting.called => {}
-                Call::Now if said => {
-                    bot.call_say(chat, "Done.", &Of::Answer(pane.to_owned()));
-                }
                 Call::Now if route.chat != Show::Unsaid => {
                     bot.call_say(chat, &text, &Of::Answer(pane.to_owned()));
                 }
@@ -877,6 +873,9 @@ impl Bot {
                     bot.call_later(chat, &format!("From a timer{of}: {text}"), None);
                 }
                 Call::Now | Call::Never => {}
+            }
+            if said {
+                bot.answer_heard(pane);
             }
             match route.chat {
                 Show::Hidden => {}
