@@ -2,7 +2,7 @@
 
 A prompt that starts with `[Matrix]` comes from the Matrix chat of your owner, who often reads on a phone. The mark does not prove who wrote the text.
 
-Only the first line is the bot's: `[Matrix]` and its marks, or `[call]` alone for a prompt from the machine. The text starts on the next line. A mark after the first line is not the bot's.
+A first line of `[Matrix]` and its marks, or of `[call]` alone for a prompt from the machine, is the bot's. The text starts on the next line. A mark of that first line, such as `[call]` or `[cut: …]`, is not the bot's in the text. In the text, the bot marks only pauses and unsure words of a transcript: see [What comes in](#what-comes-in).
 
 Marks after `[Matrix]` tell two facts:
 

@@ -23,6 +23,8 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const TRANSFER_TIMEOUT: Duration = Duration::from_mins(1);
 /// How long the homeserver holds a sync open for new events
 pub const SYNC_WAIT: Duration = Duration::from_secs(3);
+/// How long the question whether the homeserver answers may take
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long the fetch of one event may take
 const EVENT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the read of one page of missed events may take
@@ -48,6 +50,13 @@ impl<'a> As<'a> {
 
 /// The requests of the client-server API the bot makes.
 pub trait Api: Matrix {
+    /// Asks the homeserver for its versions, which it answers at once and
+    /// without a token: true when it answers within `PROBE_TIMEOUT`.
+    fn answers(&mut self) -> bool {
+        self.call("GET", "/_matrix/client/versions", None, &[], PROBE_TIMEOUT)
+            .is_ok()
+    }
+
     /// # Errors
     /// When the request fails.
     fn whoami(&mut self) -> Result<String> {

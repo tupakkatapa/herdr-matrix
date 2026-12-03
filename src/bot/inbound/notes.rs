@@ -139,7 +139,7 @@ impl Bot {
         let turn = self.turn(a);
         // A note to a turn under way leaves that turn as it is
         let aloud = !self.state.pending.contains_key(pane) && self.aloud(a, chat);
-        let mark = self.mark(kind, aloud);
+        let (mark, cut) = self.cut_mark(self.mark(kind, aloud), chat, pane);
         let herdr = self.deps.herdr.as_mut();
         match herdr::prompt(herdr, pane, &format!("{mark}\n{text}")) {
             Err(Error::Herdr(out)) => {
@@ -148,6 +148,9 @@ impl Bot {
                 return Ok(false);
             }
             other => other?,
+        }
+        if cut {
+            self.call_cut_told(chat);
         }
         self.log(&format!("{pane} {kind} {}", text.chars().count()));
         if !self.state.pending.contains_key(pane) {

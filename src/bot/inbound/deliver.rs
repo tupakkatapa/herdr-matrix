@@ -399,18 +399,24 @@ impl Bot {
         if text.starts_with('/') {
             return (text.to_owned(), false);
         }
-        let mut mark = self.mark(kind, self.aloud(a, chat));
-        let cut = Some(&mark)
-            .filter(|mark| mark.ends_with(CALL))
-            .and_then(|_| self.call_cut(chat, &a.pane_id));
-        if let Some(cut) = &cut {
-            mark = format!("{mark} {cut}");
-        }
+        let (mark, cut) = self.cut_mark(self.mark(kind, self.aloud(a, chat)), chat, &a.pane_id);
         let marked = match quote {
             Some(quote) => format!("{mark}\n{text}\n\n{quote}"),
             None => format!("{mark}\n{text}"),
         };
-        (marked, cut.is_some())
+        (marked, cut)
+    }
+
+    /// `mark`, and where a call cut the last answer of the agent in `pane`
+    /// after it when the mark ends with the call's; true with a cut.
+    pub(super) fn cut_mark(&self, mark: String, chat: Option<&Chat>, pane: &str) -> (String, bool) {
+        let cut = Some(&mark)
+            .filter(|mark| mark.ends_with(CALL))
+            .and_then(|_| self.call_cut(chat, pane));
+        match cut {
+            Some(cut) => (format!("{mark} {cut}"), true),
+            None => (mark, false),
+        }
     }
 
     /// What follows `message` that reached `a` as `kind`, while `a` waited

@@ -316,8 +316,13 @@ enum Over {
     /// It plays ducked
     Ducked,
     /// It hushed at `since`: all of `saying` is held, to say again or to
-    /// drop the `texts` it was saying then, as what he says decides
-    Hushed { since: f64, texts: Vec<u64> },
+    /// drop the `texts` it was saying then, as what he says in the
+    /// utterances after the job `after` decides
+    Hushed {
+        since: f64,
+        texts: Vec<u64>,
+        after: u64,
+    },
 }
 
 /// What a text that a call says is of.
@@ -568,9 +573,21 @@ fn filler(text: &str, playing: bool) -> bool {
     FILLERS.contains(&word.as_str()) || playing && NODS.contains(&word.as_str())
 }
 
-/// The words of `text`, in lower case, without punctuation.
+/// The words of `text`, in lower case, without punctuation and without
+/// the marks of pauses, `[… 12 s]`.
 fn words(text: &str) -> Vec<String> {
-    text.split(|c: char| !c.is_alphanumeric() && c != '\'')
+    text.split('[')
+        .enumerate()
+        .map(|(i, part)| {
+            match part
+                .strip_prefix('\u{2026}')
+                .and_then(|p| p.split_once(']'))
+            {
+                Some((_, rest)) if i > 0 => rest,
+                _ => part,
+            }
+        })
+        .flat_map(|part| part.split(|c: char| !c.is_alphanumeric() && c != '\''))
         .filter(|w| !w.is_empty())
         .map(str::to_lowercase)
         .collect()
@@ -1997,12 +2014,12 @@ impl Bot {
     /// transcript without words is dropped.
     fn heard_utterance(&mut self, room: &str, utterance: Utterance, (heard, took): Transcript) {
         let Utterance {
+            job,
             path,
             ms,
             end,
             wrote,
             read,
-            ..
         } = utterance;
         if let Err(err) = files::remove(&path) {
             self.log(&format!("error: {}: {err}", path.display()));
@@ -2040,11 +2057,13 @@ impl Bot {
         // What the helper hushed plays again when he meant no words to it
         let quiet = text
             .is_some_and(|text| no_words(text) || filler(text, playing) && !self.call_asks(room));
-        let hushed = self
-            .rtc
-            .joined
-            .get(room)
-            .is_some_and(|j| matches!(j.over, Over::Hushed { .. }));
+        let after = self.rtc.joined.get(room).and_then(|j| match j.over {
+            Over::Hushed { after, .. } => Some(after),
+            _ => None,
+        });
+        // An utterance that ended before the hush does not decide it
+        let before = after.is_some_and(|after| job <= after);
+        let hushed = after.is_some() && !before;
         // One word is its own voice only of the sentence that the helper
         // hushed: an answer to a choice that it reads out is one word too
         let own = |bot: &Self, text: &str| {
@@ -2055,12 +2074,17 @@ impl Bot {
             }
         };
         let own_heard = text.is_some_and(|text| own(self, text));
-        let keep = quiet || own_heard && self.first_echo(room);
+        // What he meant no words to waits for what he still says
+        let waits =
+            before || hushed && (quiet || own_heard) && after.is_some_and(|a| self.speaks(room, a));
+        let keep = !waits && (quiet || own_heard && self.first_echo(room));
         if stop {
             self.tell_helper(room, &Command::Hush);
             self.barged_in(room, None, true);
         }
-        self.barge_in_over(room, keep);
+        if !waits {
+            self.barge_in_over(room, keep);
+        }
         match heard {
             Err(err) => {
                 if self.call_failed(chat.as_ref(), "hear", "I could not hear that.") {
@@ -2185,6 +2209,15 @@ impl Bot {
             .is_some_and(|joined| !joined.saying.is_empty())
     }
 
+    /// True while the owner speaks in the call in `room`, or whisper hears
+    /// an utterance of his after the job `after`.
+    fn speaks(&self, room: &str, after: u64) -> bool {
+        self.rtc
+            .joined
+            .get(room)
+            .is_some_and(|j| j.speaking.is_some() || j.hearing_now.iter().any(|u| u.job > after))
+    }
+
     /// True while the agent of the call in `room` waits on a choice.
     fn call_asks(&self, room: &str) -> bool {
         let pane = match self.rtc.joined.get(room).map(|j| j.pane.clone()) {
@@ -2236,11 +2269,15 @@ impl Bot {
     /// what it was to say waits for what he says, with what it hushed
     /// before he was heard.
     fn hushed(&mut self, room: &str) {
-        let now = self.now();
+        let (now, jobs) = (self.now(), self.rtc.jobs);
         if let Some(joined) = self.rtc.joined.get_mut(room) {
-            let (since, mut texts) = match std::mem::replace(&mut joined.over, Over::No) {
-                Over::Hushed { since, texts } => (since, texts),
-                _ => (now, Vec::new()),
+            let (since, mut texts, after) = match std::mem::replace(&mut joined.over, Over::No) {
+                Over::Hushed {
+                    since,
+                    texts,
+                    after,
+                } => (since, texts, after),
+                _ => (now, Vec::new(), jobs),
             };
             texts.extend(
                 joined
@@ -2250,7 +2287,11 @@ impl Bot {
                     .map(|s| s.text),
             );
             texts.dedup();
-            joined.over = Over::Hushed { since, texts };
+            joined.over = Over::Hushed {
+                since,
+                texts,
+                after,
+            };
             joined.held = joined.saying.iter().map(|s| s.file.clone()).collect();
         }
     }
@@ -2397,8 +2438,7 @@ impl Bot {
 
     /// The voice made the sentence of the file `file` of the call in
     /// `room`, as `spoken` holds it, or failed. A sentence that waits in
-    /// `held` is written; a failure is logged, and its answer goes to the
-    /// chat. Another goes to the helper unless someone beside the owner is
+    /// `held` is written; a failure is logged. Another goes to the helper unless someone beside the owner is
     /// in the call, the owner speaks, a hush waits, or a file waits before
     /// it: then it waits too. A failure drops the rest of its text.
     fn made(&mut self, room: &str, file: &Path, (spoken, took): Spoken) {
@@ -2416,7 +2456,7 @@ impl Bot {
                 Err(err) => {
                     let at = self.call_at(room);
                     self.log(&format!("error: {at} call say: {err}"));
-                    self.not_said(room, file);
+                    self.drop_text(room, file);
                 }
             }
             return;
@@ -3221,6 +3261,15 @@ impl Bot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::voice::pause_mark;
+
+    #[test]
+    fn pause_mark_in_what_was_heard_is_no_word_of_it() {
+        let said = ["First, the build is green.".to_owned()];
+        let heard = format!("First, the build {} is green.", pause_mark(4000));
+        assert!(echoes(&heard, &said));
+        assert_eq!(words(&heard), words(&said[0]));
+    }
 
     #[test]
     fn text_without_a_full_stop_is_unfinished() {

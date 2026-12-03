@@ -320,7 +320,26 @@ impl Bot {
         let Some(synced) = synced else {
             return self.sync_own_chats();
         };
-        let mut resp = synced?;
+        // The thread's failure may be as old as the wait after the last
+        // failure: when the homeserver answers now, the next sync on the
+        // thread brings what it has, as one that did not come yet. A sync
+        // that fails after it answered fails the tick
+        let mut resp = match synced {
+            Ok(resp) => {
+                self.homeserver_answered = false;
+                resp
+            }
+            Err(err) => match (self.matrix.answers(), self.homeserver_answered) {
+                (true, false) => {
+                    self.homeserver_answered = true;
+                    return self.sync_own_chats();
+                }
+                (answers, _) => {
+                    self.homeserver_answered = answers;
+                    return Err(err);
+                }
+            },
+        };
         let cut = match (self.state.control.clone(), self.state.since.clone()) {
             (Some(room), Some(since)) => self.fill_gap(&mut resp, &room, As::Bot, &since),
             _ => false,

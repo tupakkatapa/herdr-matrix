@@ -1235,7 +1235,7 @@ fn lost_membership_that_cannot_be_put_back_ends_the_call() {
 #[test]
 fn leave_is_put_off_while_the_homeserver_does_not_sync() {
     let (mut t, _) = joined_main();
-    t.matrix.0.borrow_mut().refuse = vec!["/sync".into()];
+    t.matrix.0.borrow_mut().refuse = vec!["/sync".into(), "/versions".into()];
     t.advance(RESTART_EVERY.as_secs_f64());
     assert!(t.bot.sync().is_err());
     assert_eq!(restarts(&t.matrix), 1);
@@ -1953,6 +1953,34 @@ fn answer_hushed_while_the_voice_makes_it_goes_on_in_order_after_a_filler() {
     step(&mut t, 0.4);
     assert_eq!(says(&rtc), [say(1), say(1), say(2), say(3)]);
     assert!(t.new_msgs().is_empty());
+}
+
+#[test]
+fn answer_that_waited_out_a_hush_drops_its_rest_when_the_voice_fails() {
+    let (mut t, rtc) = in_call();
+    let said = Rc::new(RefCell::new(Vec::new()));
+    let kept = Rc::clone(&said);
+    t.speak_by(Box::new(move |text, _| {
+        kept.borrow_mut().push(text.to_owned());
+        if text.starts_with("Then") {
+            return Err(Error::Tool("the voice server failed".into()));
+        }
+        Ok((b"wav".to_vec(), 1500))
+    }));
+    heard(&mut t, &rtc, 1, "run the tests");
+    rtc.borrow_mut()
+        .lines
+        .extend([fixture("barge_in"), fixture("hushed")]);
+    t.sync();
+    answers(&mut t, &[("u2", SENTENCES)]);
+    assert!(says(&rtc).is_empty());
+    hear(&mut t, &rtc, 2, "Mm-hm.");
+    assert_eq!(says(&rtc).len(), 1);
+    assert_eq!(
+        *said.borrow(),
+        ["First, the build is green.", "Then the tests pass too!"]
+    );
+    assert_eq!(t.new_msgs(), [SENTENCES]);
 }
 
 #[test]
@@ -3641,6 +3669,67 @@ fn second_hush_on_its_own_voice_drops_the_answer() {
 }
 
 #[test]
+fn utterance_before_the_hush_does_not_decide_it() {
+    // An utterance ends before the hush, and whisper hears it after: the
+    // utterance over the hush decides, as when whisper heard the first
+    // before the hush
+    for (first, over) in [
+        ("Mm-hm.", "no, the other one"),
+        ("no, the other one", "Mm-hm."),
+    ] {
+        let (mut t, rtc) = in_call();
+        voice(&mut t);
+        let wavs = answer_plays(&mut t, &rtc);
+        let mut sent = rtc.borrow().sent.clone();
+        t.hearing_takes(1.0);
+        rtc.borrow_mut().lines.push(said_line(&wavs[0]));
+        hear(&mut t, &rtc, 2, first);
+        let lines = [fixture("speaking"), fixture("barge_in"), fixture("hushed")];
+        rtc.borrow_mut().lines.extend(lines);
+        t.sync();
+        hear(&mut t, &rtc, 3, over);
+        t.advance(1.0);
+        t.sync();
+        assert_eq!(rtc.borrow().sent, sent, "{first}");
+        assert!(t.new_msgs().is_empty(), "{first}");
+        t.advance(1.0);
+        t.sync();
+        if over == "Mm-hm." {
+            sent.extend(wavs[1..].iter().map(|wav| json!({"say": wav})));
+            assert!(t.new_msgs().is_empty(), "{first}");
+        } else {
+            assert_eq!(t.new_msgs(), [SENTENCES], "{first}");
+        }
+        assert_eq!(rtc.borrow().sent, sent, "{first}");
+    }
+}
+
+#[test]
+fn hush_waits_for_each_utterance_after_it() {
+    // A nod over the hush, then words while whisper hears it: the words
+    // decide
+    let (mut t, rtc) = in_call();
+    voice(&mut t);
+    let wavs = answer_plays(&mut t, &rtc);
+    let sent = rtc.borrow().sent.clone();
+    t.hearing_takes(1.0);
+    let lines = [said_line(&wavs[0]), fixture("barge_in"), fixture("hushed")];
+    rtc.borrow_mut().lines.extend(lines);
+    t.sync();
+    hear(&mut t, &rtc, 2, "Mm-hm.");
+    rtc.borrow_mut().lines.push(fixture("speaking"));
+    t.sync();
+    t.advance(1.0);
+    t.sync();
+    assert_eq!(rtc.borrow().sent, sent);
+    hear(&mut t, &rtc, 3, "no, the other one");
+    t.advance(1.0);
+    t.sync();
+    assert_eq!(rtc.borrow().sent, sent);
+    assert_eq!(t.new_msgs(), [SENTENCES]);
+}
+
+#[test]
 fn hush_over_a_filler_silence_or_its_own_voice_says_the_answer_again() {
     for spoken in ["Okay.", "[BLANK_AUDIO]", "Then the tests pass, too."] {
         let (mut t, rtc) = in_call();
@@ -3925,6 +4014,19 @@ fn cut_is_dropped_once_another_answer_plays_from_silence() {
     heard(&mut t, &rtc, 2, "and the docs");
     let last = t.herdr.raw_prompts().pop().expect("a prompt");
     assert_eq!(last, "[Matrix] [voice] [call]\nand the docs");
+}
+
+#[test]
+fn reaction_after_a_cut_tells_it() {
+    let (mut t, rtc) = cut_after(1);
+    rtc.borrow_mut().lines.push(fixture("lost"));
+    t.sync();
+    let answer = t.matrix.last_id();
+    t.react(&answer, "👍");
+    let last = t.herdr.raw_prompts().pop().expect("a prompt");
+    let cut = "[Matrix] [call] [cut: heard up to \"First, the build is green.\"; 2 sentences \
+               not heard]\nI reacted 👍";
+    assert!(last.starts_with(cut), "{last}");
 }
 
 #[test]

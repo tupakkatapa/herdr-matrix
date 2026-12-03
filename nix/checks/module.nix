@@ -328,10 +328,18 @@ in
       grep -qF -- "restart --no-block herdr-matrix-hear.service" ${fetch calls}
       if grep -qF herdr-matrix-hear ${fetch cold}; then exit 1; fi
       # The pre-start makes the directories and writes the inode of the
-      # network namespace it runs in: the host's
-      ${lib.removePrefix "+" (lib.head (lib.splitString " " (unit calls).Service.ExecStartPre))} "$PWD/run/herdr-matrix/hear"
+      # network namespace it runs in: the host's. A symlink that the server
+      # left in its directory goes, and its target stays as it was
+      pre=${lib.removePrefix "+" (lib.head (lib.splitString " " (unit calls).Service.ExecStartPre))}
+      "$pre" "$PWD/run/herdr-matrix/hear"
       test "$(stat -c %a run/herdr-matrix run/herdr-matrix/hear)" = "$(printf '700\n700')"
       here=$(stat -Lc %i /proc/self/ns/net)
+      test "$(cat run/herdr-matrix/hear/host-net)" = "$here"
+      echo kept > planted
+      ln -sf "$PWD/planted" run/herdr-matrix/hear/host-net
+      "$pre" "$PWD/run/herdr-matrix/hear"
+      test "$(cat planted)" = kept
+      test ! -L run/herdr-matrix/hear/host-net
       test "$(cat run/herdr-matrix/hear/host-net)" = "$here"
       # The socat of a run is left listening; the next one takes its socket
       hear() {

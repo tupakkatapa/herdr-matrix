@@ -489,6 +489,9 @@ pub struct Bot {
     user_id: Option<String>,
     /// True once the name and picture are set
     profiled: bool,
+    /// True when the homeserver answered after the bot's sync failed, and
+    /// no sync came since: the next failure is not an old one
+    homeserver_answered: bool,
     /// Transaction ids of messages not yet out whole, by what they send
     txns: IndexMap<String, String>,
     /// The sha256 of each own chat picture read in this run, by its path
@@ -616,6 +619,7 @@ impl Bot {
             typing: BTreeMap::new(),
             user_id: None,
             profiled: false,
+            homeserver_answered: false,
             txns: IndexMap::new(),
             digests: HashMap::new(),
             held_files: Vec::new(),

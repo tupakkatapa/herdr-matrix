@@ -24,7 +24,7 @@ The detailed rules of the bot. [README.md](../README.md) explains the model and 
 ## Messages and answers
 
 - The bot puts `[Matrix]` before each message, so that the agent answers for a phone. The [agent guide](#agent-guide) tells the agent what the prefix means. A message that starts with `/` goes without it, as a Claude Code slash command.
-- The prefix is the first line of the prompt, and only the bot writes it. Your text starts on the next line. So a mark that you write, or say, stays in your text.
+- The prefix is the whole first line of the prompt. Your text starts on the next line. So a mark that you write, or say, stays in your text. A prompt without a prefix, such as a slash command or a prompt from the machine outside a call, starts with its own text.
 - Marks after `[Matrix]` tell the agent two facts, each by its own mark. `[voice]` says how the words came: as a transcript of a voice message, or of what you said in a call. `[spoken]` or `[call]` says how the answer goes:
 
   | Prefix | The words | The answer |
@@ -506,8 +506,8 @@ programs.herdr.matrix.call = {
 - The call says that answer after "From a timer:", in the main chat after "From a timer of <agent>:". The chat shows its text as a quiet notice. When the speech leaves out some of it, the text shows as a message that notifies. When you speak over the bot, the bot drops that answer too. While you cannot hear the call, the call says that answer, and the chat shows it again, after "From a timer:", as a message that notifies.
 - When the call ends before the turn, the answer follows `!speak`: a voice message after `!speak on` or `!speak voice`, else text only.
 - When you speak while the bot speaks, the helper lowers the volume once your speech starts, after about 0.3 s, and the bot holds the sentences that it still makes. How long you speak decides, not your words:
-  - Speech of more than 0.6 s, the pauses not counted: the helper stops at once, and the bot holds what the voice makes, and starts the voice on no new answer. What you said decides, once whisper heard it:
-    - No words, a word that only shows that you listen, or the bot's own voice: the bot says the answer again from the sentence that the helper stopped. A text that the helper stops a second time on the bot's own voice goes to the chat as a quiet notice. That tells the agent of no cut, and the rest of the turn is still said.
+  - Speech of more than 0.6 s, the pauses not counted: the helper stops at once, and the bot holds what the voice makes, and starts the voice on no new answer. What you said from the stop on decides, once whisper heard it. What you said before the stop does not decide:
+    - No words, a word that only shows that you listen, or the bot's own voice, in all you said from the stop on: the bot says the answer again from the sentence that the helper stopped. It waits while you speak and while whisper hears the rest. A text that the helper stops a second time on the bot's own voice goes to the chat as a quiet notice. That tells the agent of no cut, and the rest of the turn is still said.
     - Else the bot drops the rest of what it was to say. It goes to the chat as a quiet notice. What the bot came to say after the stop, such as a choice, it says then. The agent goes on: say "stop" to stop it. The later messages of that turn also go to the chat as quiet notices, and the call does not say them. The next prompt to that agent ends this, and so does a new turn of it, such as of a prompt typed at the desk.
     - When whisper cannot hear it, or no `heard` line comes within the longest utterance and 2 s, the bot drops the rest as for words.
   - Shorter speech, such as "mm", "okay" or a cough: the answer goes on at full volume when your speech ends.
@@ -519,7 +519,7 @@ programs.herdr.matrix.call = {
   - `<n>` counts the sentences of that answer that the helper did not play to their end, the one it stopped too, and those the bot did not make yet.
   - Without such a sentence, the mark is `[cut: heard nothing]`.
   - A line of the bot, an answer to a prompt from the machine and an answer of a turn that started outside the bot get no mark.
-  - Only the next prompt to that agent that reaches it carries the mark. Another answer that the call starts to say from silence, a new helper and the end of the call drop it.
+  - Only the next prompt to that agent that reaches it carries the mark. A correction or a reaction carries it too. A slash command stays bare and carries none. Another answer that the call starts to say from silence, a new helper and the end of the call drop it.
 - An answer that comes while you speak waits until the helper heard you.
 - The helper says when you cannot hear the call: the media server rates the connection of each of your devices in the call as lost.
   - Then the call goes on as before, and the answers go to the chat too, as messages that notify: those that the call did not say whole yet, and the next answers. The chat does not show them a second time.
@@ -928,7 +928,8 @@ Files:
   - It moves a file: up to 1 minute.
   - It hears a voice message: up to 1 minute to fetch the recording, and up to 2 minutes for all runs of `ffmpeg` and whisper together. whisper runs once for each stretch of speech.
   - It makes a voice message: up to 1 minute for the voice server and `ffmpeg` together.
-- A voice message during a call is heard and spoken beside the call: two runs of `whisper-cli`, or two requests to the voice server, can run at the same time and share the GPU. When the voice server timed out for one, the other leaves it alone too. The whisper server hears one run at a time: the other run waits.
+  - The sync of the bot failed: it asks the homeserver for its versions, up to 2 s, once in each wait after a failure. When the homeserver answers, the next sync starts on its thread at once. When that sync fails too, the wait grows, as in an outage.
+- A voice message during a call is heard and spoken beside the call: two runs of `whisper-cli`, or two requests to the voice server, can run at the same time and share the GPU. When the voice server timed out for one, the other leaves it alone too. The whisper server hears one run at a time: `whisper-cli` hears the other run at once.
 - Pictures from the agent post without a thumbnail. The homeserver makes one.
 - The last message of a turn comes 0.5 s to 1 s after herdr reports the agent idle. herdr's own idle detection and the homeserver add to it.
 - While a turn is under way, the bot polls herdr every 0.5 s. While a call waits for the answer of a turn, it also polls every 0.1 s for that turn alone. Otherwise it polls every 3 s, which is also the delay of an away notice and of a prompt from the machine.

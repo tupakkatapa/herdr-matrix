@@ -595,8 +595,8 @@ impl Matrix for FakeMatrix {
                 json!({"membership": "join", "avatar_url": "mxc://a/b", "displayname": "Claude"}),
             );
         }
-        if path == "/account/whoami" {
-            return Ok(json!({"user_id": BOT}));
+        if let Some(answer) = fixed(path) {
+            return Ok(answer);
         }
         if path.starts_with("/rooms/") && path.ends_with("/state") && method == "GET" {
             let room = unquote(path.split('/').nth(2).unwrap_or_default());
@@ -659,6 +659,15 @@ impl Matrix for FakeMatrix {
         let mut s = self.0.borrow_mut();
         s.txn += 1;
         s.txn.to_string()
+    }
+}
+
+/// The answer of the homeserver to `path` that is always the same.
+fn fixed(path: &str) -> Option<Value> {
+    match path {
+        "/_matrix/client/versions" => Some(json!({"versions": ["v1.11"]})),
+        "/account/whoami" => Some(json!({"user_id": BOT})),
+        _ => None,
     }
 }
 
@@ -730,12 +739,24 @@ impl FakeSyncs {
 }
 
 impl Syncs for FakeSyncs {
+    /// A sync that the homeserver refuses fails at once, as a refused
+    /// connection does, and its failure waits to be taken.
     fn start(&mut self, job: SyncJob) {
-        let mut log = self.log.borrow_mut();
-        if !log.running.contains_key(&job.user) && !self.came.contains_key(&job.user) {
-            let at = self.clock.get();
-            log.running.insert(job.user.clone(), (job, at));
+        if self.log.borrow().running.contains_key(&job.user) || self.came.contains_key(&job.user) {
+            return;
         }
+        if self.matrix.0.borrow().refused("/sync").is_some() {
+            let by = job.user.as_deref().map_or(As::Bot, As::User);
+            let synced = self.matrix.sync(job.since.as_deref(), by, job.wait);
+            self.came.insert(job.user.clone(), ((job, synced), 0.0));
+            self.log.borrow_mut().ended += 1;
+            return;
+        }
+        let at = self.clock.get();
+        self.log
+            .borrow_mut()
+            .running
+            .insert(job.user.clone(), (job, at));
     }
 
     fn take(&mut self, user: Option<&str>) -> Option<Synced> {

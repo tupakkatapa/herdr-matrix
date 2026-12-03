@@ -233,15 +233,22 @@ fn sync_of_an_own_chat_that_ended_goes_and_does_not_keep_the_ticks_fast() {
 fn failed_sync_starts_again_from_the_old_since_and_prompts_once_after_the_repair() {
     let mut t = T::new();
     t.set("wA:p1", "idle");
-    let syncs = t.sync_threads(0.0);
+    t.sync_threads(0.0);
     t.queue(msg(&t.room, "hi", OWNER, t.ts(), &json!({})));
-    t.matrix.0.borrow_mut().refuse.push("/sync".into());
+    t.matrix.0.borrow_mut().refuse = vec!["/sync".into(), "/versions".into()];
     let err = t.bot.sync().expect_err("the sync failed").to_string();
     assert_eq!(err, "cannot reach the homeserver: /sync failed");
     assert_eq!(t.bot.state().since.as_deref(), Some("n"));
-    assert_eq!(running_since(&syncs).as_deref(), Some("n"));
+    // The next sync failed at once, before the repair
+    let calls = t.matrix.0.borrow().calls.clone();
+    let (_, _, _, query) = calls.iter().rfind(|c| c.1 == "/sync").expect("a sync");
+    assert!(query.contains(&("since".into(), "n".into())), "{query:?}");
     assert!(t.herdr.did("prompt").is_empty());
     t.matrix.0.borrow_mut().refuse.clear();
+    // The homeserver answers: the old failure goes, and the sync it
+    // starts brings the message
+    t.sync();
+    assert!(t.herdr.did("prompt").is_empty());
     t.sync();
     assert_eq!(t.bot.state().since.as_deref(), Some("n2"));
     t.sync();
@@ -249,4 +256,49 @@ fn failed_sync_starts_again_from_the_old_since_and_prompts_once_after_the_repair
         t.herdr.did("prompt"),
         vec![c(&["agent", "prompt", "wA:p1", "hi"])]
     );
+}
+
+#[test]
+fn failed_sync_asks_only_whether_the_homeserver_answers() {
+    let mut t = T::new();
+    t.set("wA:p1", "idle");
+    t.sync_threads(0.0);
+    t.sync();
+    t.matrix.0.borrow_mut().calls.clear();
+    t.matrix.0.borrow_mut().refuse = vec!["/sync".into()];
+    assert!(t.bot.sync().is_ok());
+    let calls = t.matrix.0.borrow().calls.clone();
+    let wait = SYNC_WAIT.as_millis().to_string();
+    let syncs: Vec<_> = calls.iter().filter(|c| c.1 == "/sync").collect();
+    assert!(!syncs.is_empty());
+    // Each sync is a sync thread's, which waits
+    for (_, _, _, query) in syncs {
+        assert!(
+            query.contains(&("timeout".into(), wait.clone())),
+            "{query:?}"
+        );
+    }
+    let probes = calls.iter().filter(|c| c.1 == "/_matrix/client/versions");
+    assert_eq!(probes.count(), 1);
+}
+
+#[test]
+fn sync_that_fails_while_the_homeserver_answers_fails_the_tick() {
+    // Such as a token that the homeserver no longer takes: the tick fails,
+    // so the wait grows, until a sync comes
+    let mut t = T::new();
+    t.set("wA:p1", "idle");
+    t.sync_threads(0.0);
+    t.sync();
+    t.matrix.0.borrow_mut().refuse = vec!["/sync".into()];
+    assert!(t.bot.sync().is_ok());
+    assert!(t.bot.sync().is_err());
+    assert!(t.bot.sync().is_err());
+    // The sync that failed before the repair still counts; one that comes
+    // ends it
+    t.matrix.0.borrow_mut().refuse.clear();
+    assert!(t.bot.sync().is_err());
+    t.sync();
+    t.matrix.0.borrow_mut().refuse = vec!["/sync".into()];
+    assert!(t.bot.sync().is_ok());
 }

@@ -442,10 +442,12 @@ let
   hearDir = "herdr-matrix/hear";
   hearSocket = "${hearDir}/hear.sock";
   # Outside the unit's namespaces: its directories, and the inode of the
-  # host's network namespace in its directory, $1
+  # host's network namespace in its directory, $1. The server can write
+  # there: what it left at that name goes, so no symlink is followed
   hearPre = pkgs.writeShellScript "herdr-matrix-hear-pre" ''
     set -eu
     ${lib.getExe' pkgs.coreutils "mkdir"} -p -m 0700 "''${1%/*}" "$1"
+    ${lib.getExe' pkgs.coreutils "rm"} -f "$1/host-net"
     ${lib.getExe' pkgs.coreutils "stat"} -Lc %i /proc/self/ns/net > "$1/host-net"
   '';
   # whisper-server listens on TCP only: in the unit's own network
