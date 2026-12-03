@@ -145,6 +145,16 @@ pub enum Event {
     /// The media server lost the helper, which joins again
     Reconnecting,
     Reconnected,
+    /// The owner may hear the call again
+    Listening,
+    /// The owner cannot hear the call: each connection of his is lost
+    NotListening,
+    /// The media server rates the connection of this participant of the
+    /// owner anew
+    Quality {
+        participant: String,
+        quality: String,
+    },
     /// It left the room
     Left,
 }
@@ -468,6 +478,15 @@ mod tests {
             ),
             ("reconnecting", Event::Reconnecting),
             ("reconnected", Event::Reconnected),
+            ("not_listening", Event::NotListening),
+            ("listening", Event::Listening),
+            (
+                "quality",
+                Event::Quality {
+                    participant: "@alice:example.org:PHONE".into(),
+                    quality: "lost".into(),
+                },
+            ),
             ("left", Event::Left),
         ];
         for (name, event) in events {

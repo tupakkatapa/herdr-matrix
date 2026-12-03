@@ -6,6 +6,8 @@ All notable changes to this project are in this file. The format follows [Keep a
 
 ### Changed
 
+- When the media server rates the connection of each of your devices in a call as lost, the call helper says so (`not_listening`, then `listening`). The call goes on, and the answers go to the chat too, as messages that notify. Once a call, the chat says `I may have lost you in the call. My answers come here too. Open the call screen, or check your connection.`
+- The journal shows each change of the connection quality of your devices in a call: `call helper: {"event":"quality","participant":"<identity>","quality":"poor"}`.
 - `transcribe.keepLoaded` keeps the whisper model loaded in the confined user service `herdr-matrix-hear`, so a call utterance or a voice message is heard without loading the model and the GPU first. It is on by default with `call.enable`. When the server is down, busy with another recording or answers with an error, `whisper-cli` hears, as before. When it times out, the recording fails. The `call turn` line shows no `load` for a run of the server.
 - The voice server's socket is `$XDG_RUNTIME_DIR/herdr-matrix/speak/speak.sock`, in a directory of its own. The voice server no longer sees the sockets of `allow.ports`. The module sets the new path for the bot.
 

@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -197,6 +197,16 @@ enum Event {
     },
     Reconnecting,
     Reconnected,
+    /// The owner may hear the bot again
+    Listening,
+    /// The owner cannot hear the bot: each connection of his is lost
+    NotListening,
+    /// The media server rates the connection of this participant of the
+    /// owner anew: `excellent`, `good`, `poor` or `lost`
+    Quality {
+        participant: String,
+        quality: String,
+    },
     Left,
 }
 
@@ -812,6 +822,10 @@ struct Ear {
     over: Option<(u32, u32, f64)>,
     /// How far below what plays its echo can be heard, in dB
     coupling: f64,
+    /// Whether the owner may hear the bot, as the last line said
+    listening: bool,
+    /// The last connection quality of each participant of the owner
+    qualities: HashMap<String, ConnectionQuality>,
 }
 
 impl Ear {
@@ -821,6 +835,54 @@ impl Ear {
 
     fn owns(&self, participant: &RemoteParticipant) -> bool {
         self.owner_identity(participant.identity().as_str())
+    }
+
+    /// Whether the owner may hear the bot, from the connection quality of
+    /// each participant, by identity: not while each of his is lost. The
+    /// line that says so when that changed; none without a participant of
+    /// his.
+    fn listen<'a>(
+        &mut self,
+        ratings: impl IntoIterator<Item = (&'a str, ConnectionQuality)>,
+    ) -> Option<Event> {
+        let mut qualities = ratings
+            .into_iter()
+            .filter(|(identity, _)| self.owner_identity(identity))
+            .map(|(_, quality)| quality)
+            .peekable();
+        qualities.peek()?;
+        let listening = qualities.any(|quality| quality != ConnectionQuality::Lost);
+        if listening == self.listening {
+            return None;
+        }
+        self.listening = listening;
+        Some(if listening {
+            Event::Listening
+        } else {
+            Event::NotListening
+        })
+    }
+
+    /// The line of `quality`, the connection quality of the participant
+    /// `identity`, when he is the owner and it changed.
+    fn rate(&mut self, identity: &str, quality: ConnectionQuality) -> Option<Event> {
+        if !self.owner_identity(identity)
+            || self.qualities.insert(identity.to_owned(), quality) == Some(quality)
+        {
+            return None;
+        }
+        Some(Event::Quality {
+            participant: identity.to_owned(),
+            quality: format!("{quality:?}").to_lowercase(),
+        })
+    }
+
+    /// Forgets the quality of each participant whose identity is not one of
+    /// `identities`, those in the room.
+    fn present<'a>(&mut self, identities: impl IntoIterator<Item = &'a str>) {
+        let identities: Vec<&str> = identities.into_iter().collect();
+        self.qualities
+            .retain(|identity, _| identities.contains(&identity.as_str()));
     }
 
     /// Subscribes to `publication` when it is audio of the owner.
@@ -981,10 +1043,14 @@ async fn run() -> Result<()> {
         strangers: 0,
         over: None,
         coupling: join.echo_coupling,
+        listening: true,
+        qualities: HashMap::new(),
     };
     permit(&room, &ear).await?;
     let (mut player, mut finished) = Player::new(publish(&room).await?);
-    emit(&participants(&room, &mut ear, &mut player));
+    participants(&room, &mut ear, &mut player)
+        .iter()
+        .for_each(emit);
 
     loop {
         tokio::select! {
@@ -1014,11 +1080,12 @@ async fn run() -> Result<()> {
                 }
                 Some(RoomEvent::ParticipantConnected(_)) => {
                     permit(&room, &ear).await?;
-                    emit(&participants(&room, &mut ear, &mut player));
+                    participants(&room, &mut ear, &mut player).iter().for_each(emit);
                 }
                 Some(RoomEvent::ParticipantDisconnected(_)) => {
-                    emit(&participants(&room, &mut ear, &mut player));
+                    participants(&room, &mut ear, &mut player).iter().for_each(emit);
                 }
+                Some(RoomEvent::ConnectionQualityChanged { participant, quality }) => rated(&room, &mut ear, &participant, quality).iter().for_each(emit),
                 Some(RoomEvent::TrackPublished { publication, participant }) => {
                     ear.offer(&participant, &publication);
                 }
@@ -1051,9 +1118,10 @@ async fn run() -> Result<()> {
     Ok(())
 }
 
-/// How many others are in `room`, and how many of them are not the owner.
-/// While one is not, nothing plays.
-fn participants<S: Sink>(room: &Room, ear: &mut Ear, player: &mut Player<S>) -> Event {
+/// How many others are in `room`, and how many of them are not the owner;
+/// then whether he may hear the bot, when that changed. While one is not
+/// the owner, nothing plays.
+fn participants<S: Sink>(room: &Room, ear: &mut Ear, player: &mut Player<S>) -> Vec<Event> {
     let identities: Vec<ParticipantIdentity> = room.remote_participants().into_keys().collect();
     ear.strangers = identities
         .iter()
@@ -1062,10 +1130,36 @@ fn participants<S: Sink>(room: &Room, ear: &mut Ear, player: &mut Player<S>) -> 
     if ear.strangers > 0 {
         player.hush();
     }
-    Event::Participants {
+    ear.present(identities.iter().map(ParticipantIdentity::as_str));
+    let count = Event::Participants {
         count: identities.len(),
         strangers: ear.strangers,
-    }
+    };
+    std::iter::once(count).chain(listen(room, ear)).collect()
+}
+
+/// Whether the owner's participants in `room` may hear the bot: the line
+/// that says so when that changed.
+fn listen(room: &Room, ear: &mut Ear) -> Option<Event> {
+    let ratings: Vec<(ParticipantIdentity, ConnectionQuality)> = room
+        .remote_participants()
+        .into_iter()
+        .map(|(identity, participant)| (identity, participant.connection_quality()))
+        .collect();
+    ear.listen(ratings.iter().map(|(id, quality)| (id.as_str(), *quality)))
+}
+
+/// The media server rated the connection of `participant` in `room` as
+/// `quality`: the line of a change for the owner, then whether he may
+/// hear the bot, when that changed.
+fn rated(
+    room: &Room,
+    ear: &mut Ear,
+    participant: &Participant,
+    quality: ConnectionQuality,
+) -> Vec<Event> {
+    let rate = ear.rate(participant.identity().as_str(), quality);
+    rate.into_iter().chain(listen(room, ear)).collect()
 }
 
 /// Lets only the owner's participants in `room` receive the bot's track.
@@ -1214,6 +1308,15 @@ mod tests {
             ),
             (fixture!("reconnecting"), Event::Reconnecting),
             (fixture!("reconnected"), Event::Reconnected),
+            (fixture!("not_listening"), Event::NotListening),
+            (fixture!("listening"), Event::Listening),
+            (
+                fixture!("quality"),
+                Event::Quality {
+                    participant: "@alice:example.org:PHONE".into(),
+                    quality: "lost".into(),
+                },
+            ),
             (fixture!("left"), Event::Left),
         ];
         for (line, event) in events {
@@ -1586,7 +1689,71 @@ mod tests {
             strangers: 0,
             over: None,
             coupling: ECHO_COUPLING_DB,
+            listening: true,
+            qualities: HashMap::new(),
         }
+    }
+
+    #[test]
+    fn owner_listens_until_each_connection_of_his_is_lost() {
+        use ConnectionQuality::{Excellent, Good, Lost, Poor};
+        let mut ear = ear(Path::new("/d"));
+        let (phone, laptop) = (PHONE, "@alice:example.org:LAPTOP");
+        let bob = "@bob:example.org:PHONE";
+        assert_eq!(ear.listen([]), None);
+        assert_eq!(ear.listen([(phone, Good)]), None);
+        assert_eq!(ear.listen([(phone, Lost), (laptop, Poor)]), None);
+        assert_eq!(ear.listen([(bob, Good)]), None);
+        assert_eq!(
+            ear.listen([(phone, Lost), (bob, Good)]),
+            Some(Event::NotListening)
+        );
+        assert_eq!(ear.listen([(phone, Lost), (laptop, Lost)]), None);
+        assert_eq!(ear.listen([]), None);
+        assert_eq!(
+            ear.listen([(phone, Excellent), (laptop, Lost)]),
+            Some(Event::Listening)
+        );
+        assert_eq!(ear.listen([(phone, Good)]), None);
+    }
+
+    const PHONE: &str = "@alice:example.org:PHONE";
+
+    /// The quality line of `quality` for the owner's phone.
+    fn rated_line(quality: &str) -> Event {
+        Event::Quality {
+            participant: PHONE.into(),
+            quality: quality.into(),
+        }
+    }
+
+    #[test]
+    fn each_change_of_the_quality_of_a_connection_of_the_owner_is_a_line() {
+        use ConnectionQuality::{Good, Lost};
+        let mut ear = ear(Path::new("/d"));
+        assert_eq!(ear.rate(PHONE, Good), Some(rated_line("good")));
+        assert_eq!(ear.rate(PHONE, Good), None);
+        let laptop = "@alice:example.org:LAPTOP";
+        assert_eq!(
+            ear.rate(laptop, Good),
+            Some(Event::Quality {
+                participant: laptop.into(),
+                quality: "good".into(),
+            })
+        );
+        assert_eq!(ear.rate(PHONE, Lost), Some(rated_line("lost")));
+        assert_eq!(ear.rate("@bob:example.org:PHONE", Lost), None);
+    }
+
+    #[test]
+    fn device_that_left_and_comes_back_gets_its_quality_line_again() {
+        use ConnectionQuality::Good;
+        let mut ear = ear(Path::new("/d"));
+        assert_eq!(ear.rate(PHONE, Good), Some(rated_line("good")));
+        ear.present([PHONE]);
+        assert_eq!(ear.rate(PHONE, Good), None);
+        ear.present([]);
+        assert_eq!(ear.rate(PHONE, Good), Some(rated_line("good")));
     }
 
     /// The lines that `audio` gives, in frames of 10 ms.

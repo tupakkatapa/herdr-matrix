@@ -198,6 +198,8 @@ struct Joined {
     ending: Option<u64>,
     /// The utterances that whisper hears, in order
     hearing_now: VecDeque<Utterance>,
+    /// The owner cannot hear the call, as the helper last said
+    unheard: bool,
 }
 
 /// An utterance of the owner that whisper hears: its job, its wav, its
@@ -359,6 +361,9 @@ const READY_EVERY: Duration = Duration::from_secs(10);
 /// Ends the join notice when all works in the call: a phone may play
 /// the call on another output than the one at the owner's ear
 const CHECK_OUTPUT: &str = "If you hear nothing, check the audio output of the call.";
+/// What the chat says once a call when the owner cannot hear it
+const UNHEARD: &str = "I may have lost you in the call. My answers come here too. Open the call \
+                       screen, or check your connection.";
 
 /// When the stages of a call turn ended, in seconds on the bot's clock;
 /// none for one that did not come. The journal says them in ms.
@@ -1246,6 +1251,7 @@ impl Bot {
                 cut: None,
                 ending: None,
                 hearing_now: VecDeque::new(),
+                unheard: false,
             },
         );
         Ok(())
@@ -1329,9 +1335,43 @@ impl Bot {
         joined.helper = helper;
         (joined.started, joined.ready, joined.error) = (now, false, None);
         joined.last_error = None;
-        (joined.down, joined.respawned) = (None, true);
+        (joined.down, joined.respawned, joined.unheard) = (None, true, false);
         joined.unread.clear();
         true
+    }
+
+    /// Whether the owner hears the call in `room`, as its helper says.
+    /// When he stops, the answers it did not say whole go to the chat, to
+    /// notify, and it says them on.
+    fn hears(&mut self, room: &str, hears: bool) {
+        let Some(joined) = self.rtc.joined.get_mut(room) else {
+            return;
+        };
+        let was = std::mem::replace(&mut joined.unheard, !hears);
+        if hears || was || joined.unsaid.is_empty() {
+            return;
+        }
+        let unsaid = std::mem::take(&mut joined.unsaid);
+        let pane = joined.pane.clone();
+        self.unheard_hint(room);
+        self.post_unsaid(room, pane.as_deref(), unsaid, false);
+        self.save_calls();
+    }
+
+    /// Says in the chat of the call in `room`, once a call, that the owner
+    /// may not hear it.
+    fn unheard_hint(&mut self, room: &str) {
+        let Some(joined) = self.rtc.joined.get_mut(room) else {
+            return;
+        };
+        if !joined.told.insert("unheard") {
+            return;
+        }
+        let pane = joined.pane.clone();
+        let chat = self.call_chat(pane.as_deref());
+        let here = std::mem::replace(&mut self.here, Here::Main);
+        self.notice(UNHEARD, To::chat(chat.as_ref()));
+        self.here = here;
     }
 
     /// The helper of the call in `room` stopped: what it was to say goes,
@@ -1803,17 +1843,16 @@ impl Bot {
                         (joined.speaking, joined.rising) = (Some(now), None);
                     }
                 }
-                Some(Event::Rising) => {
+                Some(event @ (Event::Rising | Event::Fizzled)) => {
                     if let Some(joined) = self.rtc.joined.get_mut(room) {
-                        joined.rising = Some(now);
-                    }
-                }
-                Some(Event::Fizzled) => {
-                    if let Some(joined) = self.rtc.joined.get_mut(room) {
-                        joined.rising = None;
+                        joined.rising = (event == Event::Rising).then_some(now);
                     }
                 }
                 Some(Event::Said { path }) => self.said(room, &path),
+                Some(event @ (Event::Listening | Event::NotListening)) => {
+                    self.log(&format!("{at} call helper: {line}"));
+                    self.hears(room, event == Event::Listening);
+                }
                 Some(Event::Failed { path }) => {
                     self.log(&format!("{at} call helper: {line}"));
                     self.not_said(room, &path);
@@ -2871,6 +2910,7 @@ impl Bot {
     /// call in `room`, while it is quiet there: the owner does not speak,
     /// the bot keeps nothing that he said, the helper has nothing to play,
     /// and no turn that the owner started in the call waits for its answer.
+    /// While he cannot hear the call, the chat gets it too, to notify.
     fn say_later(&mut self, room: &str) {
         let owner = self.state.pending.iter().any(|(pane, waiting)| {
             let chat = self
@@ -2894,14 +2934,16 @@ impl Bot {
             return;
         }
         let (later, pane) = (joined.later.remove(0), joined.pane.clone());
+        let unheard = joined.unheard;
         let chat = self.call_chat(pane.as_deref());
-        match later.unshown {
-            Some(of) => {
-                self.call_answer(chat.as_ref(), &of, &later.text, true, &Of::Later);
-            }
-            None => {
-                self.call_say(chat.as_ref(), &later.text, &Of::Later);
-            }
+        if let Some(of) = later.unshown {
+            self.call_answer(chat.as_ref(), &of, &later.text, true, &Of::Later);
+            return;
+        }
+        self.call_say(chat.as_ref(), &later.text, &Of::Later);
+        if unheard {
+            self.unheard_hint(room);
+            self.notice(&later.text, To::chat(chat.as_ref()));
         }
     }
 
@@ -2910,7 +2952,8 @@ impl Bot {
     /// message of that turn, in that call; false when the bot is in no
     /// call there. The chat gets the text once when the call does not
     /// carry all of it: at once, to notify, when the voice leaves some of
-    /// it out or fails; quietly when a barge-in or the end of the call
+    /// it out or fails, or while the owner cannot hear the call, after a
+    /// hint once a call; quietly when a barge-in or the end of the call
     /// comes before the helper said it. With `ends`, the text ends the
     /// turn, whose times the journal gets. The rest of a turn whose answer
     /// the owner's words dropped goes to the chat quietly.
@@ -2937,11 +2980,16 @@ impl Bot {
             pane: pane.to_owned(),
             files: told.files,
         };
-        match self
-            .call_room(chat)
-            .and_then(|room| self.rtc.joined.get_mut(&room))
-        {
-            Some(joined) if told.whole => joined.unsaid.push(unsaid),
+        let room = self.call_room(chat);
+        let unheard = room
+            .as_ref()
+            .and_then(|room| self.rtc.joined.get(room))
+            .is_some_and(|joined| joined.unheard);
+        if let Some(room) = room.as_deref().filter(|_| unheard) {
+            self.unheard_hint(room);
+        }
+        match room.and_then(|room| self.rtc.joined.get_mut(&room)) {
+            Some(joined) if told.whole && !unheard => joined.unsaid.push(unsaid),
             _ => self.notice(text, To::chat(chat).pane(pane)),
         }
         self.save_calls();

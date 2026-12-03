@@ -425,7 +425,7 @@ programs.herdr.matrix.call = {
 
 ### Hearing
 
-- The helper hears only you: a participant of the call whose identity starts with your user id and `:`. It does not receive the audio of the other participants. Only such a participant may receive the audio of the helper: the helper sets the subscription permissions of its track so, and updates them when a participant joins. While anyone else is in the room, the helper plays nothing, and gives `failed` for each Say line.
+- The helper hears only you: a participant of the call whose identity starts with your user id and `:`. It does not receive the audio of the other participants. Only such a participant may receive the audio of the helper: the helper sets the subscription permissions of its track so, and updates them when a participant joins. LiveKit sends them again after the helper reconnects. While anyone else is in the room, the helper plays nothing, and gives `failed` for each Say line.
 - It finds speech by its level above the background noise. Speech starts after about 0.3 s of sound. A shorter sound, such as a click, is ignored. An utterance ends after 0.7 s of silence, or at 60 s. At 60 s, the helper cuts it after the quietest 10 ms of its last second, so no word is split, and the rest starts the next utterance, with a new `speaking` line.
 - whisper hears each utterance when it ends, with the settings of [Voice model](#voice-model), the vocabulary too. It hears the wav of the helper whole: ffmpeg neither converts it nor cuts it at its pauses, as the helper already did. The bot refuses a recording larger than 64 MiB, a voice message too, and copies no more of it. Without transcription, the bot hears nothing in the call, and the journal says `<room or pane> call: no transcriber; nothing said in it is heard` once a call.
 - The bot drops these utterances without a notice:
@@ -492,6 +492,7 @@ programs.herdr.matrix.call = {
 - The chat shows that last message once when the call did not say all of it. It shows as a message that notifies in these cases:
   - The message holds code, a link or an address, or the bot cut it for length.
   - The voice server failed, or the helper could not play the message.
+  - The helper said that you cannot hear the call. The chat then shows the message also when the call says all of it. See below.
   - `speak.enable` is not set.
 - It shows as a quiet notice in these cases:
   - You spoke over the bot before it said all of the message.
@@ -502,7 +503,7 @@ programs.herdr.matrix.call = {
   - You do not speak, and the bot keeps nothing that you said.
   - The call has nothing to play.
   - No turn that you started in the call waits for its answer.
-- The call says that answer after "From a timer:", in the main chat after "From a timer of <agent>:". The chat shows its text as a quiet notice. When the speech leaves out some of it, the text shows as a message that notifies. When you speak over the bot, the bot drops that answer too.
+- The call says that answer after "From a timer:", in the main chat after "From a timer of <agent>:". The chat shows its text as a quiet notice. When the speech leaves out some of it, the text shows as a message that notifies. When you speak over the bot, the bot drops that answer too. While you cannot hear the call, the call says that answer, and the chat shows it again, after "From a timer:", as a message that notifies.
 - When the call ends before the turn, the answer follows `!speak`: a voice message after `!speak on` or `!speak voice`, else text only.
 - When you speak while the bot speaks, the helper lowers the volume once your speech starts, after about 0.3 s, and the bot holds the sentences that it still makes. How long you speak decides, not your words:
   - Speech of more than 0.6 s, the pauses not counted: the helper stops at once, and the bot holds what the voice makes, and starts the voice on no new answer. What you said decides, once whisper heard it:
@@ -520,6 +521,11 @@ programs.herdr.matrix.call = {
   - A line of the bot, an answer to a prompt from the machine and an answer of a turn that started outside the bot get no mark.
   - Only the next prompt to that agent that reaches it carries the mark. Another answer that the call starts to say from silence, a new helper and the end of the call drop it.
 - An answer that comes while you speak waits until the helper heard you.
+- The helper says when you cannot hear the call: the media server rates the connection of each of your devices in the call as lost.
+  - Then the call goes on as before, and the answers go to the chat too, as messages that notify: those that the call did not say whole yet, and the next answers. The chat does not show them a second time.
+  - Once a call, before such an answer, the chat says `I may have lost you in the call. My answers come here too. Open the call screen, or check your connection.`
+  - When a device of yours has a connection again, or joins, the next answers go only to the call.
+  - The call does not stop or hold the answers, because the media server may rate a connection as lost by mistake. A wrong rating then costs only a copy in the chat of answers that you heard.
 
 ### Choices in a call
 
@@ -607,11 +613,14 @@ The bot and the helper exchange JSON lines: the bot writes to the helper's stdin
 | `failed` | Helper to bot | `event`, `path`: a wav of a Say line | The helper cannot read or play the wav. The bot removes it, and posts the answer it is of as a message that notifies |
 | `error` | Helper to bot | `event`, `message` | The bot logs it. Before `joined`, the join failed, and the bot tries again. After a failure that ends the helper, the bot leaves the call |
 | `reconnecting`, `reconnected` | Helper to bot | `event` | The media server lost the helper, and the helper joins again on its own. The bot logs it |
+| `not_listening` | Helper to bot | `event` | The media server rates the connection of each participant of the owner as lost, so he may not hear the helper. The bot logs it, and posts the answers to the chat too. See [Speaking](#speaking) |
+| `listening` | Helper to bot | `event` | After `not_listening`: a participant of the owner has a connection that is not lost, or a new one joined. The bot logs it, and posts the next answers only when the call does not say them whole |
+| `quality` | Helper to bot | `event`, `participant`: the identity of a participant of the owner, `quality`: `excellent`, `good`, `poor` or `lost` | The media server rated the connection of that participant anew. The helper writes the line only when that rating changed, or for the first rating after the participant joined. The bot logs it |
 | `left` | Helper to bot | `event` | The helper left the room. The bot starts a new helper once, else leaves the call. See [Joining](#joining) |
 
 - The helper ignores a line that is not JSON, or that is none of Say, Cue, Hush and Quit, such as `{"cue": "other"}` or `{"quit": false}`. A Say line whose wav the helper cannot read or play gives an `error` line and a `failed` line.
 - A join line that the helper cannot read, one with an empty `owner`, or one whose `url` is not `wss://` and not `ws://` to this host, gives an `error` line, and the helper exits with code 1.
-- The bot logs each line of the helper that it does not act on as `<room or pane> call helper: <line>`: `joined`, `participant`, `error`, `reconnecting`, `reconnected`, `left`, `participants` of 1 or less, an unknown event, an event without a field it needs, and a line that is not JSON.
+- The bot logs each line of the helper that it does not act on as `<room or pane> call helper: <line>`: `joined`, `participant`, `error`, `reconnecting`, `reconnected`, `quality`, `left`, `participants` of 1 or less, an unknown event, an event without a field it needs, and a line that is not JSON.
 - The bot ignores a `said` line whose path it did not give the helper. It refuses a `heard` path that is not a regular file in `dir`. See [Files and journal](#files-and-journal).
 
 ## Record of the turns
@@ -906,6 +915,7 @@ Files:
 - The kinds of agent differ in what the chat shows: see [Agent kinds](#agent-kinds).
 - A one-word voice message such as "yes" answers a choice at once, a permission prompt too, and whisper may hear such a word in noise. What you say in a call does not answer a permission prompt. See [Calls](#calls).
 - In a call, the helper finds speech by its level alone: a loud noise near you can be an utterance, and soft speech in noise can be lost.
+- In a call, the bot sees only that your connection to the media server is lost. When your call app stays connected but stops its audio output, or sends it to another device, the bot cannot see it, and the call plays to no one. Element X may do this when the call screen leaves the foreground. The join notice says to check the audio output. LiveKit tells the helper of no device that stops receiving its track.
 - Without `speak.enable`, after `!transcript off`, the chat shows no progress of a turn that you start in a call: only its last message.
 - Speech leaves out a bare address and keeps the words around it: "See <https://example.org>." is said as "See .", then "The link is in the chat."
 - The leave notice of a call shows the last error of the helper as the helper wrote it, in the words of LiveKit.

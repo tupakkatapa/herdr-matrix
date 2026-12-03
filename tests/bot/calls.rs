@@ -5281,6 +5281,129 @@ fn call_that_ends_before_the_answer_is_said_posts_it() {
     assert_eq!(last_msgtype(&t), "m.text");
 }
 
+const UNHEARD: &str = "I may have lost you in the call. My answers come here too. Open the call screen, or check your connection.";
+
+/// The helper writes the protocol line `name`, and the bot reads it.
+fn helper_writes(t: &mut T, rtc: &Rc<RefCell<Rtc>>, name: &str) {
+    rtc.borrow_mut().lines.push(fixture(name));
+    t.sync();
+}
+
+#[test]
+fn answer_while_the_owner_cannot_hear_is_said_and_goes_to_the_chat() {
+    let (mut t, rtc) = in_call();
+    let said = voice(&mut t);
+    helper_writes(&mut t, &rtc, "not_listening");
+    assert_eq!(t.new_msgs(), Vec::<String>::new());
+    heard(&mut t, &rtc, 1, "run the tests");
+    answers(&mut t, &[("u2", "All tests pass.")]);
+    assert_eq!(texts(&said.borrow()), ["All tests pass."]);
+    assert_eq!(says(&rtc).len(), 1);
+    assert_eq!(t.new_msgs(), [UNHEARD, "All tests pass."]);
+    assert_eq!(last_msgtype(&t), "m.text");
+    assert!(t.log_lines().contains(&format!(
+        "{} call helper: {}",
+        t.room,
+        fixture("not_listening")
+    )));
+    rtc.borrow_mut().lines.push(fixture("barge_in"));
+    t.sync();
+    t.event_in(None, member("PHONE", &json!({})));
+    assert_eq!(t.new_msgs(), [UNHEARD, "All tests pass."]);
+}
+
+#[test]
+fn answer_after_the_owner_hears_again_is_said() {
+    let (mut t, rtc) = in_call();
+    let said = voice(&mut t);
+    helper_writes(&mut t, &rtc, "not_listening");
+    heard(&mut t, &rtc, 1, "run the tests");
+    answers(&mut t, &[("u2", "All tests pass.")]);
+    helper_writes(&mut t, &rtc, "listening");
+    t.start = t.matrix.sent().len();
+    heard(&mut t, &rtc, 2, "and the lints");
+    answers(&mut t, &[("u3", "The lints pass.")]);
+    assert_eq!(
+        texts(&said.borrow()),
+        ["All tests pass.", "The lints pass."]
+    );
+    assert_eq!(t.new_msgs(), Vec::<String>::new());
+}
+
+#[test]
+fn answer_from_the_machine_while_the_owner_cannot_hear_is_said_and_notifies() {
+    let (mut t, rtc) = in_call();
+    let said = voice(&mut t);
+    helper_writes(&mut t, &rtc, "not_listening");
+    from_the_machine(&mut t, "Check the mail.");
+    answers(&mut t, &[("u2", "Two new mails.")]);
+    t.sync();
+    let timer = "From a timer of repo-wA: Two new mails.";
+    assert_eq!(
+        texts(&said.borrow()),
+        ["From a timer of repo-wA. Two new mails."]
+    );
+    assert_eq!(t.new_msgs(), ["Two new mails.", UNHEARD, timer]);
+    assert_eq!(last_msgtype(&t), "m.text");
+}
+
+#[test]
+fn new_helper_after_the_owner_could_not_hear_sends_the_answers_to_the_call_only() {
+    let (mut t, rtc) = in_call();
+    let said = voice(&mut t);
+    helper_writes(&mut t, &rtc, "not_listening");
+    rtc.borrow_mut().running = false;
+    t.sync();
+    t.advance(3.0);
+    t.sync();
+    assert_eq!(rtc.borrow().started.len(), 2);
+    heard(&mut t, &rtc, 1, "run the tests");
+    answers(&mut t, &[("u2", "All tests pass.")]);
+    assert_eq!(texts(&said.borrow()), ["All tests pass."]);
+    assert_eq!(t.new_msgs(), Vec::<String>::new());
+}
+
+#[test]
+fn answer_under_way_when_the_owner_stops_hearing_plays_on_and_goes_to_the_chat() {
+    let (mut t, rtc) = in_call();
+    voice(&mut t);
+    heard(&mut t, &rtc, 1, "run the tests");
+    answers(&mut t, &[("u2", SENTENCES)]);
+    assert_eq!(t.new_msgs(), Vec::<String>::new());
+    let sent = rtc.borrow().sent.len();
+    helper_writes(&mut t, &rtc, "not_listening");
+    assert_eq!(rtc.borrow().sent.len(), sent);
+    assert_eq!(t.new_msgs(), [UNHEARD, SENTENCES]);
+    assert_eq!(last_msgtype(&t), "m.text");
+    rtc.borrow_mut().lines.push(fixture("barge_in"));
+    t.sync();
+    t.event_in(None, member("PHONE", &json!({})));
+    assert_eq!(t.new_msgs(), [UNHEARD, SENTENCES]);
+}
+
+#[test]
+fn hint_that_the_owner_may_not_hear_comes_once_a_call() {
+    let (mut t, rtc) = in_call();
+    voice(&mut t);
+    let hints = |t: &T| t.matrix.sent().iter().filter(|m| *m == UNHEARD).count();
+    for (n, id, line) in [
+        (1, "u2", "not_listening"),
+        (2, "u3", "listening"),
+        (3, "u4", "not_listening"),
+    ] {
+        helper_writes(&mut t, &rtc, line);
+        heard(&mut t, &rtc, n, "run the tests");
+        answers(&mut t, &[(id, "All tests pass.")]);
+    }
+    assert_eq!(hints(&t), 1);
+    t.event_in(None, member("PHONE", &json!({})));
+    t.event_in(None, member("PHONE", &element()));
+    helper_writes(&mut t, &rtc, "not_listening");
+    heard(&mut t, &rtc, 4, "run the tests");
+    answers(&mut t, &[("u5", "All tests pass.")]);
+    assert_eq!(hints(&t), 2);
+}
+
 /// A record of the spoken exchanges in `dir`, kept `keep_days`.
 fn record(t: &mut T, dir: &Path, keep_days: Option<u32>) {
     t.bot.deps_mut().record = Some(Record {
