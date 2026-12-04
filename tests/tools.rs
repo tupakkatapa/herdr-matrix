@@ -1842,6 +1842,197 @@ fn failed_encoding_is_the_error_of_speak() {
     assert!(!dir.path().join("reply.wav").exists());
 }
 
+/// `body` as one chunk of a chunked reply.
+fn chunk(body: &[u8]) -> Vec<u8> {
+    let mut chunk = format!("{:x}\r\n", body.len()).into_bytes();
+    chunk.extend_from_slice(body);
+    chunk.extend(b"\r\n");
+    chunk
+}
+
+/// The event of the voice server that carries `pcm`, as one chunk.
+fn delta(pcm: &[u8]) -> Vec<u8> {
+    use base64::Engine as _;
+    let audio = base64::engine::general_purpose::STANDARD.encode(pcm);
+    chunk(format!(r#"data: {{"type":"speech.audio.delta","audio":"{audio}"}}"#).as_bytes())
+        .into_iter()
+        .chain(chunk(b"\n\n"))
+        .collect()
+}
+
+/// The head of a stream of the voice server.
+const STREAM_HEAD: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n\
+    Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+
+/// The end of a stream of the voice server that made all its audio.
+fn stream_end() -> Vec<u8> {
+    [
+        chunk(b"data: {\"type\":\"speech.audio.done\",\"timing\":{\"ttft_ms\":30}}\n\n"),
+        chunk(b"data: [DONE]\n\n"),
+        b"0\r\n\r\n".to_vec(),
+    ]
+    .concat()
+}
+
+/// A voice server on `socket` that streams `first`, then `rest` once
+/// `gate` opens; the request it got.
+fn stream_server(
+    socket: &Path,
+    first: Vec<u8>,
+    rest: Vec<u8>,
+    gate: std::sync::mpsc::Receiver<()>,
+) -> thread::JoinHandle<String> {
+    let listener = UnixListener::bind(socket).expect("bind");
+    thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let request = request_of(&mut stream);
+        stream.write_all(&first).expect("write");
+        let _ = gate.recv();
+        let _ = stream.write_all(&rest);
+        request
+    })
+}
+
+/// The data size in the header of the wav `file`, and its audio.
+fn grown(file: &Path) -> (u32, Vec<u8>) {
+    let wav = fs::read(file).expect("the wav");
+    let size = u32::from_le_bytes(wav[40..44].try_into().expect("a header"));
+    (size, wav[44..].to_vec())
+}
+
+#[test]
+fn voice_streams_into_a_wav_that_grows_and_the_first_audio_goes_before_the_rest() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    let socket = dir.path().join("speak.sock");
+    let (first, rest) = (vec![1; 4800], vec![2; 9600]);
+    let (open, gate) = std::sync::mpsc::channel();
+    let server = stream_server(
+        &socket,
+        [STREAM_HEAD.to_vec(), delta(&first)].concat(),
+        [delta(&rest), stream_end()].concat(),
+        gate,
+    );
+    let file = dir.path().join("say-1.wav");
+    let mut seen = None;
+    let ms = voice::speak_into(&speaking(dir.path()), &socket, "Hi.", &file, || {
+        seen = Some(grown(&file));
+        open.send(()).expect("the server waits");
+    })
+    .expect("spoken");
+    assert_eq!(seen, Some((voice::GROWING, first.clone())));
+    assert_eq!(ms, 300);
+    assert_eq!(grown(&file), (14_400, [first, rest].concat()));
+    let wav = fs::read(&file).expect("the wav");
+    assert_eq!(&wav[..4], b"RIFF");
+    assert_eq!(
+        u32::from_le_bytes(wav[4..8].try_into().expect("size")),
+        14_436
+    );
+    assert_eq!(
+        u32::from_le_bytes(wav[24..28].try_into().expect("rate")),
+        24_000
+    );
+    let request = server.join().expect("server");
+    assert!(
+        request.ends_with(
+            r#"{"model":"phonon-stream","input":"Hi.","response_format":"pcm","stream_format":"sse"}"#
+        ),
+        "{request}"
+    );
+}
+
+#[test]
+fn stream_that_fails_midway_fails_and_its_wav_ends_with_what_came() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    let socket = dir.path().join("speak.sock");
+    let failed = chunk(b"data: {\"type\":\"error\",\"error\":{\"message\":\"out of memory\"}}\n\n");
+    let ends = [
+        [failed, b"0\r\n\r\n".to_vec()].concat(),
+        b"0\r\n\r\n".to_vec(),
+        Vec::new(),
+    ];
+    for end in ends {
+        let (open, gate) = std::sync::mpsc::channel();
+        let server = stream_server(
+            &socket,
+            [STREAM_HEAD.to_vec(), delta(&[7; 480])].concat(),
+            end.clone(),
+            gate,
+        );
+        let file = dir.path().join("say-1.wav");
+        let mut begun = false;
+        let err = voice::speak_into(&speaking(dir.path()), &socket, "Hi.", &file, || {
+            begun = true;
+            open.send(()).expect("the server waits");
+        })
+        .expect_err("fails");
+        server.join().expect("server");
+        assert!(begun);
+        let why = err.to_string();
+        assert!(
+            why.contains("out of memory") || why.contains("ends"),
+            "{why}"
+        );
+        assert_eq!(grown(&file), (480, vec![7; 480]));
+        fs::remove_file(&file).expect("remove");
+        fs::remove_file(&socket).expect("remove");
+    }
+}
+
+#[test]
+fn voice_server_that_cannot_stream_makes_the_whole_wav_into_the_file() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    let socket = dir.path().join("speak.sock");
+    let wav = speech_wav(500);
+    let refused = br#"{"error":{"message":"unknown model id: phonon-stream"}}"#;
+    let refused = http(
+        "500 Internal Server Error",
+        &format!("Content-Length: {}\r\n", refused.len()),
+        refused,
+    );
+    let whole = http(
+        "200 OK",
+        &format!("Content-Length: {}\r\n", wav.len()),
+        &wav,
+    );
+    let server = server_each(&socket, vec![refused, whole]);
+    let file = dir.path().join("say-1.wav");
+    let mut begun = 0;
+    let ms = voice::speak_into(&speaking(dir.path()), &socket, "Hi.", &file, || begun += 1)
+        .expect("spoken");
+    assert_eq!((ms, begun), (500, 1));
+    assert_eq!(fs::read(&file).expect("the wav"), wav);
+    let requests = server.join().expect("server");
+    assert!(requests[0].contains(r#""model":"phonon-stream""#));
+    assert!(requests[1].ends_with(r#"{"model":"phonon","input":"Hi."}"#));
+}
+
+#[test]
+fn stream_does_not_write_through_a_link_in_place_of_its_file() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    let socket = dir.path().join("speak.sock");
+    let (open, gate) = std::sync::mpsc::channel();
+    let server = stream_server(
+        &socket,
+        [STREAM_HEAD.to_vec(), delta(&[7; 480]), stream_end()].concat(),
+        Vec::new(),
+        gate,
+    );
+    let target = dir.path().join("target");
+    fs::write(&target, "kept").expect("write");
+    let file = dir.path().join("say-1.wav");
+    std::os::unix::fs::symlink(&target, &file).expect("link");
+    let spoken = voice::speak_into(&speaking(dir.path()), &socket, "Hi.", &file, || {});
+    open.send(()).expect("the server waits");
+    server.join().expect("server");
+    assert!(spoken.is_err());
+    assert_eq!(fs::read_to_string(&target).expect("read"), "kept");
+}
+
 #[test]
 fn failed_ffmpeg_is_the_error_of_whisper() {
     let _serial = serial();
@@ -2096,6 +2287,22 @@ fn real_voice_server_speaks() {
     assert!(ms > 1000 && rms > 300.0, "{ms} ms, RMS {rms}");
     let (ogg, ogg_ms) = speak(&speaking, Path::new(&socket), text, &out, Audio::Ogg).expect("ogg");
     assert!(ogg.starts_with(b"OggS") && ogg_ms > 1000, "{ogg_ms}");
+    let file = dir.path().join("say-1.wav");
+    let started = Instant::now();
+    let mut first = None;
+    let ms = voice::speak_into(&speaking, Path::new(&socket), text, &file, || {
+        first = Some(started.elapsed());
+    })
+    .expect("stream");
+    let first = first.expect("begun");
+    let level = crate::rms(&fs::read(&file).expect("the wav"));
+    eprintln!(
+        "real stream: first audio in {} ms, {ms} ms of audio in {} ms, RMS {level:.0}",
+        first.as_millis(),
+        started.elapsed().as_millis()
+    );
+    assert!(ms > 1000 && level > 300.0, "{ms} ms, RMS {level}");
+    assert_ne!(grown(&file).0, voice::GROWING);
 }
 
 /// The binary, with `XDG_CACHE_HOME` alone set, so it can start no bot;

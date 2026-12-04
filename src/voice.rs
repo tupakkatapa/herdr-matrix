@@ -2,6 +2,8 @@
 
 use std::cell::RefCell;
 use std::fs;
+use std::io::Write as _;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
@@ -492,6 +494,25 @@ impl Speaker {
     /// [`Error::Refused`] while the voice server is left alone; when the
     /// directory of the files cannot be made; else as [`speak`].
     pub fn speak(&self, text: &str, audio: Audio) -> Result<(Vec<u8>, u64)> {
+        self.rested(|| {
+            files::private_dir(self.out.parent().unwrap_or(&self.out))?;
+            speak(&self.speaking, &self.socket, text, &self.out, audio)
+        })
+    }
+
+    /// `text` into the new wav `file` as [`speak_into`] says it, left alone
+    /// as `speak` says.
+    ///
+    /// # Errors
+    /// [`Error::Refused`] while the voice server is left alone; else as
+    /// [`speak_into`].
+    pub fn speak_into(&self, text: &str, file: &Path, begun: impl FnOnce()) -> Result<u64> {
+        self.rested(|| speak_into(&self.speaking, &self.socket, text, file, begun))
+    }
+
+    /// What `run` does with the voice server, unless it is left alone; a
+    /// run that times out leaves it alone.
+    fn rested<T>(&self, run: impl FnOnce() -> Result<T>) -> Result<T> {
         let rest = *self.rest();
         if let Some(left) = rest.left(Instant::now()) {
             return Err(Error::Refused(format!(
@@ -499,9 +520,8 @@ impl Speaker {
                 left.as_secs_f64().ceil()
             )));
         }
-        files::private_dir(self.out.parent().unwrap_or(&self.out))?;
         let started = Instant::now();
-        let spoken = speak(&self.speaking, &self.socket, text, &self.out, audio);
+        let spoken = run();
         let timed_out = spoken.is_err() && started.elapsed() >= self.speaking.timeout;
         let mut rest = self.rest();
         *rest = rest.after(Instant::now(), timed_out);
@@ -1597,7 +1617,7 @@ const READY_TIMEOUT: Duration = Duration::from_millis(300);
 #[must_use]
 pub fn ready(socket: &Path) -> bool {
     let request = "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
-    std::os::unix::net::UnixStream::connect(socket)
+    UnixStream::connect(socket)
         .map_err(Error::from)
         .and_then(|stream| {
             exchange(
@@ -1610,12 +1630,11 @@ pub fn ready(socket: &Path) -> bool {
         .is_ok_and(|(status, _)| (200..300).contains(&status))
 }
 
-/// The wav that the voice server on `socket` makes of `text`, by `POST
-/// /v1/audio/speech`.
-fn synthesize(socket: &Path, text: &str, deadline: Instant) -> Result<Vec<u8>> {
+/// A connection to the voice server on `socket`.
+fn connect(socket: &Path) -> Result<UnixStream> {
     use std::io::ErrorKind;
 
-    let stream = std::os::unix::net::UnixStream::connect(socket).map_err(|err| {
+    UnixStream::connect(socket).map_err(|err| {
         if matches!(
             err.kind(),
             ErrorKind::NotFound | ErrorKind::ConnectionRefused
@@ -1624,14 +1643,25 @@ fn synthesize(socket: &Path, text: &str, deadline: Instant) -> Result<Vec<u8>> {
         } else {
             err.into()
         }
-    })?;
-    let body = serde_json::json!({"model": SPEAK_MODEL, "input": text}).to_string();
-    let request = format!(
+    })
+}
+
+/// The request `POST /v1/audio/speech` of the JSON `body`.
+fn speech_request(body: &serde_json::Value) -> String {
+    let body = body.to_string();
+    format!(
         "POST /v1/audio/speech HTTP/1.1\r\nHost: localhost\r\n\
          Content-Type: application/json\r\nContent-Length: {}\r\n\
          Connection: close\r\n\r\n{body}",
         body.len()
-    );
+    )
+}
+
+/// The wav that the voice server on `socket` makes of `text`, by `POST
+/// /v1/audio/speech`.
+fn synthesize(socket: &Path, text: &str, deadline: Instant) -> Result<Vec<u8>> {
+    let stream = connect(socket)?;
+    let request = speech_request(&serde_json::json!({"model": SPEAK_MODEL, "input": text}));
     let (status, body) = exchange(stream, request.as_bytes(), deadline, VOICE_SERVER)?;
     if !(200..300).contains(&status) {
         return Err(Error::Tool(format!(
@@ -1656,43 +1686,306 @@ fn is_wav(data: &[u8]) -> bool {
 /// The status and body of the reply of `server` on `stream` to `request`,
 /// by `deadline`.
 fn exchange(
-    mut stream: std::os::unix::net::UnixStream,
+    mut stream: UnixStream,
     request: &[u8],
     deadline: Instant,
     server: &str,
 ) -> Result<(u16, Vec<u8>)> {
-    use std::io::{ErrorKind, Read as _, Write as _};
-
-    let timed_out = || {
-        Error::Io(std::io::Error::new(
-            ErrorKind::TimedOut,
-            format!("{server} timed out"),
-        ))
-    };
-    let left =
-        || Some(deadline.saturating_duration_since(Instant::now())).filter(|left| !left.is_zero());
-    stream.set_write_timeout(Some(left().ok_or_else(timed_out)?))?;
-    match stream.write_all(request) {
-        Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-            return Err(timed_out());
-        }
-        written => written?,
-    }
+    send(&mut stream, request, deadline, server)?;
     let mut data = Vec::new();
-    let mut chunk = vec![0; 64 * 1024];
     loop {
-        stream.set_read_timeout(Some(left().ok_or_else(timed_out)?))?;
-        let n = match stream.read(&mut chunk) {
-            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                return Err(timed_out());
-            }
-            n => n?,
-        };
-        data.extend_from_slice(&chunk[..n]);
+        let n = receive(&mut stream, &mut data, deadline, server)?;
         let reply = reply(&data, n == 0).map_err(|err| Error::Tool(format!("{server}: {err}")));
         if let Some(reply) = reply? {
             return Ok(reply);
         }
+    }
+}
+
+/// The error of `server` that did not answer by its deadline.
+fn timed_out(server: &str) -> Error {
+    Error::Io(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        format!("{server} timed out"),
+    ))
+}
+
+/// The time left until `deadline` for `server`.
+fn left(deadline: Instant, server: &str) -> Result<Duration> {
+    Some(deadline.saturating_duration_since(Instant::now()))
+        .filter(|left| !left.is_zero())
+        .ok_or_else(|| timed_out(server))
+}
+
+/// Writes `request` to `server` on `stream` by `deadline`.
+fn send(stream: &mut UnixStream, request: &[u8], deadline: Instant, server: &str) -> Result<()> {
+    use std::io::{ErrorKind, Write as _};
+
+    stream.set_write_timeout(Some(left(deadline, server)?))?;
+    match stream.write_all(request) {
+        Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+            Err(timed_out(server))
+        }
+        written => Ok(written?),
+    }
+}
+
+/// Adds to `data` what `server` sends next on `stream`, by `deadline`: the
+/// number of bytes, 0 once it closed the connection.
+fn receive(
+    stream: &mut UnixStream,
+    data: &mut Vec<u8>,
+    deadline: Instant,
+    server: &str,
+) -> Result<usize> {
+    use std::io::{ErrorKind, Read as _};
+
+    let mut chunk = vec![0; 64 * 1024];
+    stream.set_read_timeout(Some(left(deadline, server)?))?;
+    let n = match stream.read(&mut chunk) {
+        Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+            return Err(timed_out(server));
+        }
+        n => n?,
+    };
+    data.extend_from_slice(&chunk[..n]);
+    Ok(n)
+}
+
+/// The id of the model in the config of the voice server that streams
+pub const STREAM_MODEL: &str = "phonon-stream";
+/// The sample rate of the audio of `STREAM_MODEL`, which its stream does
+/// not say
+const STREAM_RATE: u32 = 24_000;
+/// The data size in the header of a wav that the voice still writes
+pub const GROWING: u32 = u32::MAX;
+
+/// `text` spoken into the new wav file `file` as the audio.cpp server on
+/// `socket` makes it, by `STREAM_MODEL`: `begun` runs once the file holds
+/// the first audio. While the voice writes it, the sizes in its header are
+/// `GROWING`; they are set once it stops, also when it fails. A server
+/// that answers the stream with an HTTP error, as one without
+/// `STREAM_MODEL` does, makes the whole wav by `SPEAK_MODEL`, which goes
+/// into the file at once. Its length in ms.
+///
+/// # Errors
+/// [`Error::Refused`] while no server listens on `socket`; else when the
+/// file cannot be made or written, the server fails, or it takes longer
+/// than `speaking.timeout`.
+pub fn speak_into(
+    speaking: &Speaking,
+    socket: &Path,
+    text: &str,
+    file: &Path,
+    begun: impl FnOnce(),
+) -> Result<u64> {
+    let deadline = Instant::now() + speaking.timeout;
+    let mut out = Growing {
+        path: file,
+        file: None,
+        bytes: 0,
+        begun: Some(begun),
+    };
+    let streamed = stream(socket, text, deadline, &mut out);
+    let closed = out.close();
+    if let Some(length) = streamed? {
+        closed?;
+        return Ok(length);
+    }
+    let wav = synthesize(socket, text, deadline)?;
+    let length = wav_length(&wav)?;
+    out.create()?.write_all(&wav)?;
+    out.begin();
+    Ok(length)
+}
+
+/// The wav file that the voice writes as it makes the audio, and how many
+/// bytes of audio it holds; `begun` runs once it holds some.
+struct Growing<'a, F: FnOnce()> {
+    path: &'a Path,
+    file: Option<fs::File>,
+    bytes: u64,
+    begun: Option<F>,
+}
+
+impl<F: FnOnce()> Growing<'_, F> {
+    /// The new file: the helper can write in its directory, and a symlink
+    /// it left there may point anywhere.
+    fn create(&mut self) -> Result<&mut fs::File> {
+        let file = match self.file.take() {
+            Some(file) => file,
+            None => fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(self.path)?,
+        };
+        Ok(self.file.insert(file))
+    }
+
+    fn begin(&mut self) {
+        if let Some(begun) = self.begun.take() {
+            begun();
+        }
+    }
+
+    /// Adds `pcm` to the audio of the file, which starts with a header of
+    /// `GROWING` sizes.
+    fn write(&mut self, pcm: &[u8]) -> Result<()> {
+        if pcm.is_empty() {
+            return Ok(());
+        }
+        let first = self.file.is_none();
+        let file = self.create()?;
+        if first {
+            file.write_all(&wav_head(STREAM_RATE, GROWING))?;
+        }
+        file.write_all(pcm)?;
+        self.bytes += pcm.len() as u64;
+        self.begin();
+        Ok(())
+    }
+
+    /// Sets the sizes in the header of the file it streamed into.
+    fn close(&mut self) -> Result<()> {
+        use std::os::unix::fs::FileExt as _;
+
+        let Some(file) = self.file.take() else {
+            return Ok(());
+        };
+        let bytes = u32::try_from(self.bytes).unwrap_or(GROWING - 1);
+        file.write_all_at(&wav_head(STREAM_RATE, bytes), 0)?;
+        Ok(())
+    }
+}
+
+/// The 44 bytes of the header of a 16-bit mono wav at `rate` with `data`
+/// bytes of audio.
+fn wav_head(rate: u32, data: u32) -> [u8; 44] {
+    let mut head = [0; 44];
+    let parts: [&[u8]; 12] = [
+        b"RIFF",
+        &data.saturating_add(36).to_le_bytes(),
+        b"WAVEfmt ",
+        &16_u32.to_le_bytes(),
+        &1_u16.to_le_bytes(),
+        &1_u16.to_le_bytes(),
+        &rate.to_le_bytes(),
+        &(rate * 2).to_le_bytes(),
+        &2_u16.to_le_bytes(),
+        &16_u16.to_le_bytes(),
+        b"data",
+        &data.to_le_bytes(),
+    ];
+    let mut at = 0;
+    for part in parts {
+        head[at..at + part.len()].copy_from_slice(part);
+        at += part.len();
+    }
+    head
+}
+
+/// Streams `text` by `STREAM_MODEL` of the voice server on `socket` into
+/// `out`, as server-sent events of 16-bit PCM in base64: its length in ms,
+/// none when the server answers with an HTTP error.
+fn stream(
+    socket: &Path,
+    text: &str,
+    deadline: Instant,
+    out: &mut Growing<'_, impl FnOnce()>,
+) -> Result<Option<u64>> {
+    let bad = |why: &str| Error::Tool(format!("{VOICE_SERVER}: {why}"));
+    let mut stream = connect(socket)?;
+    let request = speech_request(&serde_json::json!({
+        "model": STREAM_MODEL,
+        "input": text,
+        "response_format": "pcm",
+        "stream_format": "sse",
+    }));
+    send(&mut stream, request.as_bytes(), deadline, VOICE_SERVER)?;
+    let mut data = Vec::new();
+    let mut received = 0;
+    let mut more = |data: &mut Vec<u8>| -> Result<bool> {
+        let n = receive(&mut stream, data, deadline, VOICE_SERVER)?;
+        received += n;
+        if received > REPLY_MAX {
+            return Err(bad("the reply is too long"));
+        }
+        Ok(n > 0)
+    };
+    let end = loop {
+        if let Some(end) = find(&data, b"\r\n\r\n") {
+            break end;
+        }
+        if !more(&mut data)? {
+            return Err(bad("no reply"));
+        }
+    };
+    let (status, _, chunked) = head(&data[..end])?;
+    if !(200..300).contains(&status) {
+        return Ok(None);
+    }
+    if !chunked {
+        return Err(bad("the stream is not chunked"));
+    }
+    let mut body = data.split_off(end + 4);
+    let mut events = Vec::new();
+    let mut done = false;
+    loop {
+        let mut ended = false;
+        while let Some((chunk, used)) = next_chunk(&body)? {
+            ended = chunk.is_empty();
+            events.extend_from_slice(chunk);
+            body.drain(..used);
+            if ended {
+                break;
+            }
+        }
+        while let Some(at) = find(&events, b"\n\n") {
+            let event: Vec<u8> = events.drain(..at + 2).collect();
+            done |= stream_event(&event, out)?;
+        }
+        if ended {
+            break;
+        }
+        if !more(&mut body)? {
+            return Err(bad("the stream ends early"));
+        }
+    }
+    if !done || out.file.is_none() {
+        return Err(bad("the stream ends without its audio"));
+    }
+    Ok(Some(out.bytes * 1000 / u64::from(STREAM_RATE * 2)))
+}
+
+/// Acts on the server-sent `event` of a stream: its audio goes to `out`.
+/// True for the event that ends the audio.
+fn stream_event(event: &[u8], out: &mut Growing<'_, impl FnOnce()>) -> Result<bool> {
+    use base64::Engine as _;
+
+    let bad = |why: &str| Error::Tool(format!("{VOICE_SERVER}: {why}"));
+    let text = String::from_utf8_lossy(event);
+    let data: String = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("data:"))
+        .map(str::trim_start)
+        .collect();
+    if data.is_empty() || data == "[DONE]" {
+        return Ok(false);
+    }
+    let json: serde_json::Value =
+        serde_json::from_str(&data).map_err(|_| bad("an event is no JSON"))?;
+    match json["type"].as_str() {
+        Some("speech.audio.delta") => {
+            let audio = json["audio"].as_str().unwrap_or_default();
+            let pcm = base64::engine::general_purpose::STANDARD
+                .decode(audio)
+                .map_err(|_| bad("the audio is no base64"))?;
+            out.write(&pcm)?;
+            Ok(false)
+        }
+        Some("speech.audio.done") => Ok(true),
+        Some("error") => Err(bad(&message(data.as_bytes()))),
+        _ => Ok(false),
     }
 }
 
@@ -1718,7 +2011,27 @@ fn reply(data: &[u8], closed: bool) -> Result<Option<(u16, Vec<u8>)>> {
             Ok(None)
         };
     };
-    let head = String::from_utf8_lossy(&data[..end]);
+    let (status, length, chunked) = head(&data[..end])?;
+    let rest = &data[end + 4..];
+    let body = if chunked {
+        dechunk(rest)?
+    } else if let Some(length) = length {
+        rest.get(..length).map(<[u8]>::to_vec)
+    } else {
+        closed.then(|| rest.to_vec())
+    };
+    match body {
+        Some(body) => Ok(Some((status, body))),
+        None if closed => Err(bad("the reply ends early")),
+        None => Ok(None),
+    }
+}
+
+/// The status of the HTTP reply with the head `head`, the length of its
+/// body, and whether the body is chunked.
+fn head(head: &[u8]) -> Result<(u16, Option<usize>, bool)> {
+    let bad = |why: &str| Error::Tool(why.into());
+    let head = String::from_utf8_lossy(head);
     let mut lines = head.split("\r\n");
     let status = lines
         .next()
@@ -1738,19 +2051,7 @@ fn reply(data: &[u8], closed: bool) -> Result<Option<(u16, Vec<u8>)>> {
             chunked = value.trim().eq_ignore_ascii_case("chunked");
         }
     }
-    let rest = &data[end + 4..];
-    let body = if chunked {
-        dechunk(rest)?
-    } else if let Some(length) = length {
-        rest.get(..length).map(<[u8]>::to_vec)
-    } else {
-        closed.then(|| rest.to_vec())
-    };
-    match body {
-        Some(body) => Ok(Some((status, body))),
-        None if closed => Err(bad("the reply ends early")),
-        None => Ok(None),
-    }
+    Ok((status, length, chunked))
 }
 
 /// The body of the chunked `data` once its last chunk is there, else
@@ -1759,30 +2060,45 @@ fn reply(data: &[u8], closed: bool) -> Result<Option<(u16, Vec<u8>)>> {
 /// # Errors
 /// When `data` is no chunked body.
 fn dechunk(data: &[u8]) -> Result<Option<Vec<u8>>> {
-    let bad = || Error::Tool("bad chunk".into());
     let mut chunks = Vec::new();
     let mut at = 0;
     loop {
-        let Some(eol) = find(&data[at..], b"\r\n") else {
+        let Some((chunk, used)) = next_chunk(&data[at..])? else {
             return Ok(None);
         };
-        let size = std::str::from_utf8(&data[at..at + eol]).map_err(|_| bad())?;
-        let size = size.split(';').next().unwrap_or_default().trim();
-        let size = usize::from_str_radix(size, 16).map_err(|_| bad())?;
-        at += eol + 2;
-        if size == 0 {
+        if chunk.is_empty() {
             return Ok(Some(chunks.concat()));
         }
-        let end = at.checked_add(size).ok_or_else(bad)?;
-        let Some(eol) = data.get(end..).and_then(|rest| rest.get(..2)) else {
-            return Ok(None);
-        };
-        if eol != b"\r\n" {
-            return Err(bad());
-        }
-        chunks.push(&data[at..end]);
-        at = end + 2;
+        chunks.push(chunk);
+        at += used;
     }
+}
+
+/// The first chunk of the chunked `data`, once it is whole, and the bytes
+/// up to its end; the last chunk is empty.
+///
+/// # Errors
+/// When `data` is no chunked body.
+fn next_chunk(data: &[u8]) -> Result<Option<(&[u8], usize)>> {
+    let bad = || Error::Tool("bad chunk".into());
+    let Some(eol) = find(data, b"\r\n") else {
+        return Ok(None);
+    };
+    let size = std::str::from_utf8(&data[..eol]).map_err(|_| bad())?;
+    let size = size.split(';').next().unwrap_or_default().trim();
+    let size = usize::from_str_radix(size, 16).map_err(|_| bad())?;
+    let at = eol + 2;
+    if size == 0 {
+        return Ok(Some((&[], at)));
+    }
+    let end = at.checked_add(size).ok_or_else(bad)?;
+    let Some(eol) = data.get(end..).and_then(|rest| rest.get(..2)) else {
+        return Ok(None);
+    };
+    if eol != b"\r\n" {
+        return Err(bad());
+    }
+    Ok(Some((&data[at..end], end + 2)))
 }
 
 /// What the server said in `body`: the message of its JSON error, else
