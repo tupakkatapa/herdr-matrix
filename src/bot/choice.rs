@@ -13,7 +13,7 @@ use crate::herdr::{Agent, Choice, Status, choice, pointed_choice};
 use crate::kind::{Questions, Turn};
 use crate::matrix::{Api as _, As};
 use crate::render::render;
-use crate::state::{Asked, Chat, fingerprint};
+use crate::state::{Asked, Chat, Pending, fingerprint};
 
 /// The line under a choice on the screen, which takes a key only
 const KEY_TAP_HINT: &str = "Tap a number, or write y, n or esc.";
@@ -150,10 +150,12 @@ impl Bot {
     }
 
     /// True when the bot delivered the turn of the agent in `pane`: one
-    /// under way, or one that stopped on a choice. Only such a turn's
-    /// choice comes into a call.
+    /// under way, not one that a prompt of the bot waits behind, or one
+    /// that stopped on a choice. Only such a turn's choice comes into a
+    /// call.
     pub(super) fn bot_turn(&self, pane: &str) -> bool {
-        self.state.pending.contains_key(pane) || self.choice_turns.contains_key(pane)
+        self.state.pending.get(pane).is_some_and(Pending::bot_turn)
+            || self.choice_turns.contains_key(pane)
     }
 
     /// The question an agent waits on, or its screen for any other choice;

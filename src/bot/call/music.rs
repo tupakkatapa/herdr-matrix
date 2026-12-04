@@ -205,7 +205,7 @@ impl Bot {
         // A helper that takes no input plays nothing, the music before too
         if !self.tell_helper(&room, &Command::Music(Music::Play(file.clone()))) {
             self.remove_music(&file);
-            self.music_gone(&room);
+            self.music_gone(&room, false);
             self.log(&format!("{at} call music failed"));
             let said = format!("Could not play {name}: the call could not play it");
             self.music_notice(&said, chat.as_ref());
@@ -263,7 +263,7 @@ impl Bot {
         let pane = joined.pane.clone();
         let at = place(pane.as_deref(), room);
         let chat = self.call_chat(pane.as_deref());
-        self.music_gone(room);
+        self.music_gone(room, false);
         if let Some(reason) = failed {
             self.log(&format!("{at} call music failed"));
             let why = match reason {
@@ -283,15 +283,16 @@ impl Bot {
             return;
         };
         let chat = self.call_chat(joined.pane.clone().as_deref());
-        self.music_gone(room);
+        self.music_gone(room, false);
         self.music_notice(
             "The music stopped: my audio connection started again.",
             chat.as_ref(),
         );
     }
 
-    /// The music of the call in `room` is gone.
-    pub(super) fn music_gone(&mut self, room: &str) {
+    /// The music of the call in `room` is gone: `by_owner` when he stopped
+    /// it.
+    pub(super) fn music_gone(&mut self, room: &str, by_owner: bool) {
         let now = self.now();
         let Some(joined) = self.rtc.joined.get_mut(room) else {
             return;
@@ -301,15 +302,17 @@ impl Bot {
         };
         if !song.paused {
             joined.music_until = now + ECHO_AFTER.as_secs_f64();
-            joined.played.push((song.since, joined.music_until, true));
+            joined
+                .played
+                .push((song.since, joined.music_until, !by_owner));
         }
         self.remove_music(&song.file);
     }
 
-    /// Pauses the music of the call in `room`, or with `held`, while its
-    /// agent waits on a choice; with `paused` false, plays it on.
-    fn pause_music(&mut self, room: &str, paused: bool, held: bool) {
-        let now = self.now();
+    /// Pauses the music of the call in `room` for the owner, or with
+    /// `held`, while its agent waits on a choice; with `paused` false, plays
+    /// it on. `now` is when.
+    fn pause_music(&mut self, room: &str, paused: bool, held: bool, now: f64) {
         let Some(joined) = self.rtc.joined.get_mut(room) else {
             return;
         };
@@ -318,7 +321,7 @@ impl Bot {
         };
         if paused && !song.paused {
             joined.music_until = now + ECHO_AFTER.as_secs_f64();
-            joined.played.push((song.since, joined.music_until, false));
+            joined.played.push((song.since, joined.music_until, held));
         } else if !paused && song.paused {
             song.since = now;
         }
@@ -327,17 +330,17 @@ impl Bot {
         self.tell_helper(room, &Command::Music(music));
     }
 
-    /// The helper of the call in `room` paused the music that played.
-    pub(super) fn music_quieted(&mut self, room: &str) {
+    /// The helper of the call in `room` paused the music that played, `at`.
+    pub(super) fn music_quieted(&mut self, room: &str, at: f64) {
         let Some(joined) = self.rtc.joined.get(room) else {
             return;
         };
         if joined.music.as_ref().is_none_or(|song| song.paused) {
             return;
         }
-        let at = place(joined.pane.as_deref(), room);
-        self.pause_music(room, true, false);
-        self.log(&format!("{at} call music paused"));
+        let place = place(joined.pane.as_deref(), room);
+        self.pause_music(room, true, false, at);
+        self.log(&format!("{place} call music paused"));
     }
 
     /// Stops the music of each call that talks to another agent than the
@@ -358,7 +361,7 @@ impl Bot {
             let at = place(joined.pane.as_deref(), &room);
             if agent.as_deref() != Some(song.pane.as_str()) {
                 let chat = self.call_chat(joined.pane.clone().as_deref());
-                self.music_gone(&room);
+                self.music_gone(&room, false);
                 self.tell_helper(&room, &Command::Music(Music::Stop));
                 self.log(&format!(
                     "{at} call music stopped: the agent of the call changed"
@@ -368,10 +371,12 @@ impl Bot {
                     chat.as_ref(),
                 );
             } else if asks && !song.paused {
-                self.pause_music(&room, true, true);
+                let now = self.now();
+                self.pause_music(&room, true, true, now);
                 self.log(&format!("{at} call music paused for a choice"));
             } else if !asks && song.held {
-                self.pause_music(&room, false, false);
+                let now = self.now();
+                self.pause_music(&room, false, false, now);
                 self.log(&format!("{at} call music resumed after a choice"));
             }
         }
@@ -393,7 +398,7 @@ impl Bot {
         let pane = joined.pane.clone();
         let at = place(pane.as_deref(), room);
         if self.typed(text).0 == "!stop" {
-            self.music_gone(room);
+            self.music_gone(room, true);
             self.tell_helper(room, &Command::Music(Music::Stop));
             self.log(&format!("{at} call music stopped"));
             return false;
@@ -421,12 +426,13 @@ impl Bot {
             return true;
         }
         self.tell_helper(room, &Command::Cue(Tone::Notice));
+        let now = self.now();
         match music {
             Music::Stop => {
-                self.music_gone(room);
+                self.music_gone(room, true);
                 self.tell_helper(room, &Command::Music(music));
             }
-            _ => self.pause_music(room, music == Music::Pause, false),
+            _ => self.pause_music(room, music == Music::Pause, false, now),
         }
         self.log(&format!("{at} call music {logged}"));
         let here = std::mem::replace(&mut self.here, Here::Main);

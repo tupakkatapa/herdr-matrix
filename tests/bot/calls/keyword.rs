@@ -1102,6 +1102,39 @@ fn wake_right_after_he_quieted_the_call_is_heard() {
 }
 
 #[test]
+fn wake_right_after_he_quieted_the_call_is_heard_when_read_late_with_it() {
+    for music in [false, true] {
+        let (mut t, rtc) = in_keyword_call();
+        rtc.borrow_mut().sent.clear();
+        if music {
+            super::music::playing(&mut t, &rtc);
+        }
+        voice(&mut t);
+        t.tell("and the docs");
+        t.advance(10.0);
+        t.sync();
+        answers(&mut t, &[("u2", "Done. Ask Nora.")]);
+        assert_eq!(says(&rtc), 1, "{music}: the call says the answer");
+        t.advance(0.5);
+        let quieted = t.now();
+        let mut line = fixture_value("quieted");
+        line["at"] = json!(quieted * 1000.0);
+        // The bot reads the cut and the wake in one look, 1 s later
+        t.advance(1.0);
+        rtc.borrow_mut()
+            .lines
+            .extend([line.to_string(), woke_at(quieted + 0.8)]);
+        heard(&mut t, &rtc, 1, "Hey Nora, run the tests.");
+        assert!(
+            !rtc.borrow().sent.contains(&fixture_value("sleep")),
+            "{music}"
+        );
+        let last = t.prompts().last().cloned().unwrap_or_default();
+        assert!(last.ends_with(" run the tests."), "{music}: {last}");
+    }
+}
+
+#[test]
 fn wake_after_the_late_echo_of_a_sentence_is_heard() {
     let (mut t, rtc) = in_keyword_call();
     let stopped = said_answer(&mut t, &rtc);
@@ -1158,6 +1191,25 @@ fn wake_2_s_after_the_call_stopped_is_heard() {
     );
     let woke = format!("{} call woke", t.room);
     assert!(t.log_lines().contains(&woke), "{:?}", t.log_lines());
+}
+
+#[test]
+fn wake_soon_after_a_choice_paused_the_music_sleeps_at_once() {
+    let (mut t, rtc) = in_keyword_call();
+    rtc.borrow_mut().sent.clear();
+    super::music::playing(&mut t, &rtc);
+    t.advance(30.0);
+    // A choice of the desk turn: nothing is read out after the pause
+    t.go_away();
+    super::asks(&mut t, Some(crate::fakes::fruit()));
+    assert_eq!(rtc.borrow().sent, [json!({"music": "pause"})]);
+    let paused = t.now();
+    t.advance(1.2);
+    rtc.borrow_mut().lines.push(woke_at(paused + 1.2));
+    t.sync();
+    assert!(rtc.borrow().sent.contains(&fixture_value("sleep")));
+    let logged = format!("{} call woke on its own output", t.room);
+    assert!(t.log_lines().contains(&logged), "{:?}", t.log_lines());
 }
 
 #[test]

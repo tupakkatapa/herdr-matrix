@@ -75,6 +75,16 @@ impl<'de> Deserialize<'de> for Listen {
     }
 }
 
+/// Whose turn a prompt that waits for its turn comes after: another's,
+/// or one that the bot delivered.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum After {
+    #[default]
+    Other,
+    Own,
+}
+
 /// The call that says the last message of a turn, besides the chat. The
 /// file holds `true` and `"aloud"`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -226,6 +236,9 @@ pub struct Pending {
     /// turn comes after, empty for none
     #[serde(skip_serializing_if = "Option::is_none")]
     pub before: Option<String>,
+    /// While it waits: whose turn it comes after
+    #[serde(skip_serializing_if = "is_default")]
+    pub after: After,
     /// From the machine: progress is held, since the turn may end silent
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub local: bool,
@@ -247,11 +260,22 @@ pub struct Pending {
     /// the chat shows the turn
     #[serde(skip_serializing_if = "Option::is_none")]
     pub heard: Option<String>,
-    /// True once the call got the last message, whose post failed
+    /// True once the call got the last message or the note of its end,
+    /// whose post failed
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub called: bool,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+impl Pending {
+    /// True when the turn under way is one the bot delivered: that of this
+    /// prompt, or the one it waits behind. A prompt that waits behind no
+    /// prompt of the record waits behind none.
+    #[must_use]
+    pub fn bot_turn(&self) -> bool {
+        self.before.as_deref().is_none_or(str::is_empty) || self.after == After::Own
+    }
 }
 
 /// A thread a turn posts in: its first message, and the owner's message of

@@ -523,15 +523,20 @@ impl Bot {
     }
 
     /// True when `a` waits on a choice that the owner's voice in a call must
-    /// not answer: any but a question of the agent that the chat showed, such
-    /// as a permission prompt or the screen of a slash command. A question
-    /// while another tool call waits can sit behind a permission prompt.
+    /// not answer: any but a question of the agent that the chat showed, in
+    /// a turn that the bot delivered. Such as a permission prompt, the
+    /// screen of a slash command, or a question of a prompt typed at the
+    /// desk. A question while another tool call waits can sit behind a
+    /// permission prompt.
     fn not_by_voice(&self, a: &Agent, turn: &Turn) -> bool {
         if self.on_its_screen(a) {
             return true;
         }
         if a.status != Status::Blocked {
             return false;
+        }
+        if !self.bot_turn(&a.pane_id) {
+            return true;
         }
         let Some(question) = turn.question.as_ref().filter(|q| !q.list.is_empty()) else {
             return true;

@@ -230,7 +230,7 @@ struct Joined {
     /// Since when the helper plays a sentence, a cue or a tone of the bot,
     /// and until when it did last, none while it does not; and when it and
     /// the music played before, each span to the end of its echo, and true
-    /// for one that played to its end, not stopped for his speech
+    /// for one that the owner did not stop, by his speech or his words
     playing: Option<(f64, f64)>,
     played: Vec<(f64, f64, bool)>,
 }
@@ -2564,11 +2564,17 @@ impl Bot {
 
     /// The helper of the call in `room`, `at`, stopped what it played as
     /// the owner spoke over it, as `event`, a `hushed` or `quieted` line,
-    /// says: the journal says so, with the levels.
+    /// says: the journal says so, with the levels. What it played ends when
+    /// the helper stopped it, else when the bot read the line.
     fn spoken_over(&mut self, room: &str, at: &str, event: &Event) {
-        let now = self.now();
+        let read = self.now();
+        let stamped = match *event {
+            Event::Hushed { at, .. } | Event::Quieted { at, .. } => at,
+            _ => None,
+        };
+        let cut = stamp(stamped, read).unwrap_or(read);
         if let Some(joined) = self.rtc.joined.get_mut(room) {
-            joined.stopped(now);
+            joined.stopped(cut);
         }
         match *event {
             Event::Hushed {
@@ -2578,6 +2584,7 @@ impl Bot {
                 level,
                 margin,
                 now,
+                ..
             } => {
                 let db = |db: Option<f64>| db.map_or_else(|| "-".into(), |db| format!("{db:.1}"));
                 let line = hushed_line(at, "hushed", voiced, [coupling, gate, level]);
@@ -2590,9 +2597,10 @@ impl Bot {
                 coupling,
                 gate,
                 level,
+                ..
             } => {
                 self.log(&hushed_line(at, "quieted", voiced, [coupling, gate, level]));
-                self.quieted(room);
+                self.quieted(room, cut);
             }
             _ => {}
         }
@@ -2602,13 +2610,13 @@ impl Bot {
     /// what it played and paused the music as the owner spoke over it, and
     /// kept nothing of what he said: no transcript comes. The rest of the
     /// answers goes to the chat quietly at once, the next prompt has no cut
-    /// note, and the music is paused.
-    fn quieted(&mut self, room: &str) {
+    /// note, and the music is paused, `at`.
+    fn quieted(&mut self, room: &str, at: f64) {
         self.barged_in(room, None, true);
         if let Some(joined) = self.rtc.joined.get_mut(room) {
             joined.cut = None;
         }
-        self.music_quieted(room);
+        self.music_quieted(room, at);
     }
 
     /// Stops waiting for the utterance of the owner in the call in `room`

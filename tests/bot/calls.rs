@@ -3076,6 +3076,38 @@ fn turn_that_ends_on_the_progress_the_call_said_says_nothing_more() {
 }
 
 #[test]
+fn done_note_plays_once_when_the_end_is_posted_again() {
+    let (mut t, rtc) = in_call();
+    voice(&mut t);
+    t.tell("run the tests");
+    t.set("wA:p1", "working");
+    t.poll();
+    let first = [("u1", "old answer"), ("u2", "Let me run them.")];
+    t.said("wA:p1", &first, None);
+    t.answers
+        .borrow_mut()
+        .get_mut("wA:p1")
+        .expect("a turn")
+        .tool_waits = true;
+    t.poll();
+    t.answers
+        .borrow_mut()
+        .get_mut("wA:p1")
+        .expect("a turn")
+        .tool_waits = false;
+    t.set("wA:p1", "idle");
+    t.matrix.0.borrow_mut().fail_send = 1;
+    for _ in 0..4 {
+        t.poll();
+    }
+    assert!(t.log_lines().iter().any(|l| l.contains("send failed")));
+    assert!(t.bot.state().pending.is_empty());
+    let done = json!({"cue": "done"});
+    let notes = rtc.borrow().sent.iter().filter(|l| **l == done).count();
+    assert_eq!(notes, 1, "{:?}", rtc.borrow().sent);
+}
+
+#[test]
 fn message_said_after_the_hold_that_ends_the_turn_is_said_once() {
     let (mut t, rtc) = in_call();
     let said = voice(&mut t);
@@ -4506,6 +4538,48 @@ fn choice_of_a_turn_the_bot_did_not_deliver_is_not_read_out() {
 }
 
 #[test]
+fn choice_of_a_desk_turn_that_his_prompt_waits_behind_is_not_read_out() {
+    let (mut t, rtc) = in_call();
+    let said = voice(&mut t);
+    t.set("wA:p1", "working");
+    t.poll();
+    heard(&mut t, &rtc, 1, "then run the tests");
+    t.said_after(0, "wA:p1", &[("u1", "old answer")], Some(fruit()));
+    t.set("wA:p1", "blocked");
+    t.poll();
+    assert!(
+        t.matrix.sent().iter().any(|m| m.contains("Pick a fruit")),
+        "{:?}",
+        t.matrix.sent()
+    );
+    assert!(
+        !texts(&said.borrow())
+            .iter()
+            .any(|s| s.contains("Pick a fruit")),
+        "{:?}",
+        texts(&said.borrow())
+    );
+    // Behind a turn of his own, the choice is of his turn
+    let (mut t, rtc) = in_call();
+    let said = voice(&mut t);
+    heard(&mut t, &rtc, 1, "run the tests");
+    t.set("wA:p1", "working");
+    t.poll();
+    let first = [("u1", "old answer"), ("u2", "Running them.")];
+    t.said("wA:p1", &first, None);
+    t.poll();
+    heard(&mut t, &rtc, 2, "then the lints");
+    t.said_after(1, "wA:p1", &first, Some(fruit()));
+    t.set("wA:p1", "blocked");
+    t.poll();
+    assert!(
+        texts(&said.borrow()).contains(&"Pick a fruit? One. Apple. Two. Pear."),
+        "{:?}",
+        texts(&said.borrow())
+    );
+}
+
+#[test]
 fn choice_of_a_call_turn_is_read_out() {
     let (mut t, rtc) = in_call();
     let said = voice(&mut t);
@@ -4877,6 +4951,51 @@ fn voice_message_during_a_call_still_answers_a_permission_prompt() {
     asks(&mut t, None);
     t.speak("Yes.");
     assert_eq!(t.herdr.last(), c(&["agent", "send-keys", "wA:p1", "y"]));
+}
+
+#[test]
+fn question_of_a_turn_the_bot_did_not_deliver_refuses_a_spoken_answer() {
+    // Shown while away, or as his prompt waits behind that turn
+    for queued in [false, true] {
+        let (mut t, rtc) = in_call();
+        let said = voice(&mut t);
+        if queued {
+            t.set("wA:p1", "working");
+            t.poll();
+            heard(&mut t, &rtc, 1, "then run the tests");
+            t.said_after(0, "wA:p1", &[("u1", "old answer")], Some(fruit()));
+            t.set("wA:p1", "blocked");
+            t.poll();
+        } else {
+            t.go_away();
+            asks(&mut t, Some(fruit()));
+        }
+        assert!(
+            t.matrix.sent().iter().any(|m| m.contains("Pick a fruit")),
+            "{queued}"
+        );
+        let before = t.herdr.calls().len();
+        heard(&mut t, &rtc, 2, "Two.");
+        assert_eq!(
+            t.last_msg(),
+            "Not sent: answer this choice in the chat.",
+            "{queued}"
+        );
+        assert!(
+            t.herdr.calls()[before..]
+                .iter()
+                .all(|call| !matches!(call[1].as_str(), "send-keys" | "send-text" | "prompt")),
+            "{queued}: {:?}",
+            t.herdr.calls()
+        );
+        assert_eq!(
+            texts(&said.borrow()),
+            ["Not sent. Answer this choice in the chat."],
+            "{queued}"
+        );
+        t.tell("2");
+        assert_eq!(t.herdr.last(), c(&["agent", "send-keys", "wA:p1", "2"]));
+    }
 }
 
 /// One message of the agent runs a tool and asks a question: the

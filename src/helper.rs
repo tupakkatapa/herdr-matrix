@@ -182,6 +182,9 @@ pub enum Event {
         /// While it played ducked, the gate of what it played then, in dB
         #[serde(default, skip_serializing_if = "Option::is_none")]
         now: Option<f64>,
+        /// When it stopped, in ms since 1970
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<f64>,
     },
     /// In keyword mode, asleep, he spoke over it long enough that it
     /// stopped what it played, dropped what waited and paused the music, as
@@ -195,6 +198,8 @@ pub enum Event {
         gate: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         level: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<f64>,
     },
     /// It played this wav of a Say line to its end
     Said {
@@ -652,6 +657,7 @@ mod tests {
             level: Some(-12.0),
             margin: Some(5.0),
             now: Some(-29.0),
+            at: Some(1_700_000_000_000.0),
         };
         let read: Event = serde_json::from_str(&fixture("hushed")).expect("hushed");
         assert_eq!(read, hushed);
@@ -675,6 +681,7 @@ mod tests {
             coupling: Some(-15.0),
             gate: Some(-17.0),
             level: Some(-12.0),
+            at: Some(1_700_000_000_000.0),
         };
         for (name, event) in [
             ("woke", woke),

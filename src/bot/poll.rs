@@ -20,7 +20,7 @@ use crate::herdr::{Agent, Status};
 use crate::kind::Turn;
 use crate::matrix::{Api as _, TYPING_TIMEOUT};
 use crate::render::speech;
-use crate::state::{Chat, InCall, Origin, Pending, Speaking};
+use crate::state::{After, Chat, InCall, Origin, Pending, Speaking};
 use crate::voice::Audio;
 
 /// Polls and time a pane is missing before its own chat ends
@@ -798,7 +798,7 @@ impl Bot {
                 }
                 Call::Now | Call::Never => {}
             }
-            if said {
+            if said && !waiting.called {
                 let window = bot.window_follows(pane);
                 bot.answer_heard(pane);
                 if waiting.progress.announced && !window {
@@ -1142,6 +1142,11 @@ impl Bot {
         } else {
             Some(turn.prompt.clone().unwrap_or_default())
         };
+        let after = if before.is_some() && under_way.is_some_and(Pending::bot_turn) {
+            After::Own
+        } else {
+            After::Other
+        };
         let stopped = self.choice_turns.remove(pane).unwrap_or_default();
         let record = record.map(|(turn, medium)| (turn, medium.to_owned()));
         let (call, record) = match reached {
@@ -1165,6 +1170,7 @@ impl Bot {
             seen,
             progress,
             before,
+            after,
             held,
             origin,
             at: self.now(),

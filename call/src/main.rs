@@ -73,9 +73,13 @@ const WAKE_NOTES: [(u32, u32); 2] = [(988, 90), (1319, 110)];
 const SLEEP_NOTES: [(u32, u32); 1] = [(247, 260)];
 /// The note of a window that an answer opens: one, soft
 const FOLLOW_NOTES: [(u32, u32); 1] = [(784, 140)];
+/// The note of a step that is done: one, soft, between the sleep and the
+/// follow-up, and longer than the follow-up
+const DONE_NOTES: [(u32, u32); 1] = [(523, 220)];
 /// The peak of the cue, of full scale
 const CUE_PEAK: i64 = 4000;
-/// The peak of the sleep and of the follow-up, below the failed tone
+/// The peak of the sleep, the follow-up and the done note, below the
+/// failed tone
 const SOFT_PEAK: i64 = 2000;
 /// The fade at each end of a note, in ms
 const CUE_FADE_MS: u32 = 10;
@@ -190,6 +194,7 @@ enum Tone {
     Wake,
     Sleep,
     Follow,
+    Done,
 }
 
 /// What the bot asks of the music.
@@ -247,7 +252,7 @@ fn parse_command(line: &str) -> Command {
             "working" => Command::Cue(Tone::Working),
             "failed" => Command::Cue(Tone::Failed),
             "notice" => Command::Cue(Tone::Notice),
-            "done" => Command::Cue(Tone::Follow),
+            "done" => Command::Cue(Tone::Done),
             _ => Command::Other,
         }
     } else if let Some(music) = text("music") {
@@ -305,6 +310,8 @@ enum Event {
         margin: f64,
         #[serde(skip_serializing_if = "Option::is_none")]
         now: Option<f64>,
+        /// When it stopped them, in ms since 1970
+        at: u64,
     },
     /// In keyword mode, asleep, the owner spoke over what plays long
     /// enough to stop the clips and pause the music, as for `Hushed`:
@@ -314,6 +321,7 @@ enum Event {
         coupling: f64,
         gate: f64,
         level: f64,
+        at: u64,
     },
     Said {
         path: PathBuf,
@@ -702,10 +710,11 @@ impl Detector {
 
     /// A step at `level`, of `power`, as it counts toward the hush, by its
     /// margin over the gate, or over the gate of what plays now when it is
-    /// `CLEAR_DB` over that; nothing under the gate.
+    /// `CLEAR_DB` over that; nothing under the gate, which holds the echo
+    /// of what played before the duck.
     fn loud_step(&self, level: f64, power: f64) -> Loud {
         let margin = match self.ducked_gate {
-            Some(now) if level - now >= CLEAR_DB => level - now,
+            Some(now) if level - now >= CLEAR_DB && level >= self.gate => level - now,
             _ => level - self.gate,
         };
         if margin.is_nan() || margin < 0.0 {
@@ -844,6 +853,7 @@ fn cue(tone: Tone) -> Vec<i16> {
         Tone::Wake => (&WAKE_NOTES, CUE_PEAK),
         Tone::Sleep => (&SLEEP_NOTES, SOFT_PEAK),
         Tone::Follow => (&FOLLOW_NOTES, SOFT_PEAK),
+        Tone::Done => (&DONE_NOTES, SOFT_PEAK),
     };
     let rate = i64::from(PLAY_RATE);
     let fade = i64::try_from(samples(CUE_FADE_MS, PLAY_RATE)).unwrap_or(1);
@@ -1505,7 +1515,8 @@ impl Ear {
     }
 
     /// Closes the window at `now`, for `why`: what the owner said under way
-    /// ends, and the sleep plays. The lines of that.
+    /// ends, unwritten when the bot closes it, and the sleep plays. The
+    /// lines of that.
     fn sleep<S: Sink>(
         &mut self,
         why: &'static str,
@@ -1515,7 +1526,12 @@ impl Ear {
         if self.wake.as_ref().is_none_or(|w| w.window.is_none()) {
             return Vec::new();
         }
-        let mut events: Vec<Event> = self.end(player).into_iter().collect();
+        let ended = if why == "bot" {
+            self.lose(player)
+        } else {
+            self.end(player)
+        };
+        let mut events: Vec<Event> = ended.into_iter().collect();
         if let Some(wake) = &mut self.wake {
             wake.spent = wake.open_for(now);
             wake.window = None;
@@ -1696,6 +1712,7 @@ impl Ear {
             coupling: self.coupling,
             gate: tenths(gate),
             level: tenths(level),
+            at: unix_ms(),
         })
     }
 
@@ -1743,6 +1760,7 @@ impl Ear {
                     level: tenths(db(loud.power / steps)),
                     margin: tenths(loud.margin / steps),
                     now: self.detector.ducked_gate.map(tenths),
+                    at: unix_ms(),
                 });
             }
         }
@@ -1805,6 +1823,22 @@ impl Ear {
     fn end<S: Sink>(&mut self, player: &Player<S>) -> Option<Event> {
         match self.detector.end()? {
             Heard::Utterance(samples, quiet) => Some(self.utterance(&samples, quiet, player)),
+            Heard::Fizzled => Some(Event::Fizzled),
+            Heard::Rising | Heard::Started => None,
+        }
+    }
+
+    /// The owner's speech under way, dropped unwritten: the line that the
+    /// utterance is lost, or that the sound fizzled out.
+    fn lose<S: Sink>(&mut self, player: &Player<S>) -> Option<Event> {
+        match self.detector.end()? {
+            Heard::Utterance(..) => {
+                if self.over.take().is_some() {
+                    player.resume();
+                }
+                player.bed.duck(false);
+                Some(Event::Lost)
+            }
             Heard::Fizzled => Some(Event::Fizzled),
             Heard::Rising | Heard::Started => None,
         }
@@ -2162,6 +2196,7 @@ mod tests {
                     level: -12.0,
                     margin: 5.0,
                     now: Some(-29.0),
+                    at: 1_700_000_000_000,
                 },
             ),
             (
@@ -2239,6 +2274,7 @@ mod tests {
             coupling: -15.0,
             gate: -17.0,
             level: -12.0,
+            at: 1_700_000_000_000,
         };
         assert_eq!(
             serde_json::to_string(&quieted).unwrap(),
@@ -2331,7 +2367,7 @@ mod tests {
             (fixture!("cue"), Command::Cue(Tone::Working)),
             (fixture!("cue_failed"), Command::Cue(Tone::Failed)),
             (fixture!("cue_notice"), Command::Cue(Tone::Notice)),
-            (fixture!("cue_done"), Command::Cue(Tone::Follow)),
+            (fixture!("cue_done"), Command::Cue(Tone::Done)),
             (r#"{"cue":"other"}"#, Command::Other),
             (fixture!("hush"), Command::Hush),
             (
@@ -2922,6 +2958,14 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn echo_of_the_clip_before_the_duck_does_not_pass_the_ducked_gate() {
+        let (mut ear, mut player) = over_a_clip(2000, false).await;
+        // 1 dB under the gate before the duck, 11 dB over it after
+        let heard = hear(&mut ear, &tone(650, 1002), &mut player);
+        assert!(!hushed(&heard), "{heard:?}");
+    }
+
+    #[tokio::test]
     async fn echo_5_db_under_the_gate_never_hushes() {
         let (mut ear, mut player) = over_a_clip(2000, false).await;
         let heard = hear(&mut ear, &tone(2000, 632), &mut player);
@@ -3270,7 +3314,11 @@ mod tests {
         assert!(millis(wake.len(), PLAY_RATE) <= 250);
         let peak = |clip: &[i16]| clip.iter().map(|s| s.unsigned_abs()).max().unwrap();
         // One soft note each, the sleep below every note of the failed tone
-        for (tone, notes) in [(Tone::Sleep, &SLEEP_NOTES), (Tone::Follow, &FOLLOW_NOTES)] {
+        for (tone, notes) in [
+            (Tone::Sleep, &SLEEP_NOTES),
+            (Tone::Follow, &FOLLOW_NOTES),
+            (Tone::Done, &DONE_NOTES),
+        ] {
             let soft = cue(tone);
             assert_eq!(notes.len(), 1);
             assert!(peak(&soft) < peak(&cue(Tone::Failed)));
@@ -3278,6 +3326,9 @@ mod tests {
         }
         assert!(SLEEP_NOTES[0].0 < FAILED_NOTES[1].0);
         assert_ne!(cue(Tone::Follow), cue(Tone::Sleep));
+        // The done note is lower and longer than the follow-up
+        assert!(DONE_NOTES[0].0 < FOLLOW_NOTES[0].0 && DONE_NOTES[0].1 > FOLLOW_NOTES[0].1);
+        assert!(DONE_NOTES[0].0 > SLEEP_NOTES[0].0);
     }
 
     /// A spotter that hears its keyword as sample `at` comes, the keyword
@@ -3713,6 +3764,26 @@ mod tests {
         deaf.follow(Instant::now(), &mut player);
         assert!(deaf.wake.as_ref().unwrap().window.is_none());
         assert_eq!(hear(&mut deaf, &tone(1000, 8000), &mut player), []);
+    }
+
+    #[tokio::test]
+    async fn sleep_of_the_bot_drops_what_he_says_unwritten() {
+        let dir = scratch("dropped");
+        let (mut player, _finished) = Player::new(Track::default());
+        let mut ear = keyword_ear(&dir, 500, 400);
+        let mut audio = vec![0; samples(100, HEAR_RATE)];
+        audio.extend(tone(1000, 8000));
+        let (heard, _) = hear_from(&mut ear, &audio, &mut player, Instant::now());
+        assert!(
+            matches!(heard[..], [Event::Woke { .. }, .., Event::Speaking]),
+            "{heard:?}"
+        );
+        assert_eq!(
+            ear.sleep("bot", &mut player, Instant::now()),
+            [Event::Lost, Event::Slept { why: "bot" }]
+        );
+        assert_eq!(files(&dir), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]

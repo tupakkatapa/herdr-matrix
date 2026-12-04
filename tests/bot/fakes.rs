@@ -1262,7 +1262,9 @@ impl T {
             .count()
     }
 
-    fn said_after(
+    /// `messages` and `question` after the prompt `pane` got as its
+    /// `prompt`th, 0 for the one before the bot's first.
+    pub fn said_after(
         &self,
         prompt: usize,
         pane: &str,
