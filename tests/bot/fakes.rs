@@ -77,6 +77,8 @@ pub struct HerdrState {
     pub kinds: HashMap<String, String>,
     /// Runs before each call, with its words
     pub hook: Option<Hook>,
+    /// The pane of the next workspace it creates, when not `wN:p1`
+    pub created: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -189,10 +191,13 @@ impl Herdr for FakeHerdr {
                         .to_string(),
                 )
             }
-            ("workspace", "create") => (
-                0,
-                json!({"result": {"root_pane": {"pane_id": "wN:p1"}}}).to_string(),
-            ),
+            ("workspace", "create") => {
+                let pane = s.created.clone().unwrap_or_else(|| "wN:p1".into());
+                (
+                    0,
+                    json!({"result": {"root_pane": {"pane_id": pane}}}).to_string(),
+                )
+            }
             ("workspace", "list") => {
                 let ids: HashSet<&str> = s
                     .agents

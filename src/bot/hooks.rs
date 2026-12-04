@@ -71,9 +71,9 @@ impl Bot {
     /// Takes the events the hooks queued, for the turns that take them; the
     /// others are dropped, and so is an event older than the prompt of its
     /// turn. An event of a confined agent's own queue is of the one pane
-    /// that the bot started for that agent in this run, at the time the bot
-    /// reads it; while there is no such pane, its queue is emptied unread.
-    /// A queue that cannot be read holds nothing.
+    /// that the bot started for that agent in this run and herdr lists, at
+    /// the time the bot reads it; while there is no such pane, its queue is
+    /// emptied unread. A queue that cannot be read holds nothing.
     pub(super) fn take_hooks(&mut self) {
         let now = self.now();
         let shared = self
@@ -84,10 +84,9 @@ impl Bot {
         let confined = self.deps.agents.iter().filter_map(|s| {
             let sandbox = s.sandbox.as_ref()?;
             let dir = sandbox.events.clone()?;
-            let mut started = self
-                .started_for
-                .iter()
-                .filter(|(_, started)| started.sandbox.as_ref() == Some(&sandbox.id));
+            let mut started = self.started_for.iter().filter(|(_, started)| {
+                started.missing.is_none() && started.sandbox.as_ref() == Some(&sandbox.id)
+            });
             let pane = started
                 .next()
                 .filter(|_| started.next().is_none())

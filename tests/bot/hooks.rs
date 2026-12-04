@@ -521,6 +521,27 @@ fn confined_agent_cannot_end_the_turn_of_another_confined_agent_of_its_folder() 
 }
 
 #[test]
+fn confined_agent_started_again_reports_while_its_old_pane_is_missing() {
+    let mut t = T::new();
+    let (cwd, own) = confine(&mut t);
+    start_nora(&mut t, &cwd);
+    t.herdr.remove("wN:p1");
+    t.poll();
+    t.herdr.0.borrow_mut().created = Some("wN:p2".into());
+    t.tell("!new a");
+    works_in(&t, "wN:p2", &cwd);
+    t.set("wN:p2", "idle");
+    t.poll();
+    t.poll();
+    t.tell("Hi");
+    let typed = t.herdr.raw_prompts().pop().expect("a prompt");
+    queue(&own, "UserPromptSubmit", "p-1", &typed, t.now());
+    queue(&own, "Stop", "p-1", "Confined answer.", t.now());
+    t.poll();
+    assert_eq!(t.last_msg(), "Confined answer.");
+}
+
+#[test]
 fn confined_queue_is_emptied_while_the_bot_started_no_agent_for_it() {
     let mut t = T::new();
     let (cwd, own) = confine(&mut t);
