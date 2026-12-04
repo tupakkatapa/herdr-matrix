@@ -831,17 +831,153 @@ fn resample(samples: &[i16], from: u32, to: u32) -> Vec<i16> {
     }
     let (from, to) = (u64::from(from), u64::from(to));
     let n = u64::try_from(samples.len()).unwrap_or(u64::MAX) * to / from;
-    (0..n)
-        .map(|i| {
-            let at = i * from;
-            let j = usize::try_from(at / to).unwrap_or(usize::MAX);
-            let a = i64::from(samples[j.min(samples.len() - 1)]);
-            let b = samples.get(j + 1).map_or(a, |&b| i64::from(b));
-            let frac = i64::try_from(at % to).unwrap_or_default();
-            let to = i64::try_from(to).unwrap_or(1);
-            i16::try_from(a + (b - a) * frac / to).unwrap_or_default()
-        })
-        .collect()
+    (0..n).map(|i| sample_at(samples, from, to, i)).collect()
+}
+
+/// The sample `i` of `samples` at `from` Hz as `to` Hz, by a straight line
+/// between the two samples around it; `samples` is not empty.
+fn sample_at(samples: &[i16], from: u64, to: u64, i: u64) -> i16 {
+    let at = i * from;
+    let j = usize::try_from(at / to).unwrap_or(usize::MAX);
+    let a = i64::from(samples[j.min(samples.len() - 1)]);
+    let b = samples.get(j + 1).map_or(a, |&b| i64::from(b));
+    let frac = i64::try_from(at % to).unwrap_or_default();
+    let to = i64::try_from(to).unwrap_or(1);
+    i16::try_from(a + (b - a) * frac / to).unwrap_or_default()
+}
+
+/// The data size in the header of a wav that the bot still writes
+const GROWING: u32 = u32::MAX;
+
+/// What a clip plays: its samples at `PLAY_RATE` so far, and the wav that
+/// the bot still writes, which adds the rest.
+struct Clip {
+    samples: Vec<i16>,
+    growing: Option<Growing>,
+}
+
+impl From<Vec<i16>> for Clip {
+    fn from(samples: Vec<i16>) -> Self {
+        Self {
+            samples,
+            growing: None,
+        }
+    }
+}
+
+impl Clip {
+    /// Adds what the bot wrote to the wav since the last look, once fewer
+    /// than `n` samples are there; once the bot set its sizes and all of it
+    /// is here, it grows no more. A wav that cannot be read ends there.
+    fn grow(&mut self, n: usize) {
+        if self.samples.len() >= n {
+            return;
+        }
+        let Some(growing) = self.growing.as_mut() else {
+            return;
+        };
+        match growing.read(&mut self.samples) {
+            Ok(true) => {}
+            Ok(false) => self.growing = None,
+            Err(error) => {
+                report(&error);
+                self.growing = None;
+            }
+        }
+    }
+}
+
+/// A 16-bit mono wav that the bot still writes: the file, its rate, the
+/// bytes of audio read, those of a sample read in part, its samples at its
+/// rate, and how many of them `PLAY_RATE` took.
+struct Growing {
+    file: std::fs::File,
+    rate: u32,
+    read: u64,
+    part: Vec<u8>,
+    samples: Vec<i16>,
+    made: u64,
+}
+
+impl Growing {
+    /// Adds the audio the bot wrote since the last look to `out`, at
+    /// `PLAY_RATE`; false once all of it is there.
+    fn read(&mut self, out: &mut Vec<i16>) -> Result<bool> {
+        use std::io::Read as _;
+        use std::os::unix::fs::FileExt as _;
+
+        // The bot sets the sizes after the audio: the sizes first
+        let mut size = [0; 4];
+        self.file.read_exact_at(&mut size, 40)?;
+        let size = u32::from_le_bytes(size);
+        let mut bytes = Vec::new();
+        (&self.file).read_to_end(&mut bytes)?;
+        let grows = size == GROWING;
+        let left = if grows {
+            bytes.len()
+        } else {
+            usize::try_from(u64::from(size).saturating_sub(self.read)).unwrap_or(usize::MAX)
+        };
+        bytes.truncate(left);
+        self.read += bytes.len() as u64;
+        self.part.extend(bytes);
+        let whole = self.part.len() / 2 * 2;
+        self.samples.extend(
+            self.part
+                .drain(..whole)
+                .collect::<Vec<u8>>()
+                .chunks_exact(2)
+                .map(|b| i16::from_le_bytes([b[0], b[1]])),
+        );
+        if self.samples.is_empty() {
+            return Ok(grows);
+        }
+        let (from, to) = (u64::from(self.rate), u64::from(PLAY_RATE));
+        let len = self.samples.len() as u64;
+        // Each sample needs the one after it, until the last
+        let n = if grows {
+            (len - 1) * to / from
+        } else {
+            len * to / from
+        };
+        out.extend((self.made..n).map(|i| sample_at(&self.samples, from, to, i)));
+        self.made = self.made.max(n);
+        Ok(grows)
+    }
+}
+
+/// The clip of the wav `path`: one whose data size is `GROWING` grows as
+/// the bot writes it, as a 16-bit mono wav with a header of 44 bytes.
+fn open_clip(path: &Path) -> Result<Clip> {
+    use std::io::Read as _;
+
+    let mut file = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut head = [0; 44];
+    let whole = file.read_exact(&mut head).is_err()
+        || u32::from_le_bytes([head[40], head[41], head[42], head[43]]) != GROWING;
+    if whole {
+        return read_wav(path).map(Clip::from);
+    }
+    let le16 = |at: usize| u16::from_le_bytes([head[at], head[at + 1]]);
+    let rate = u32::from_le_bytes([head[24], head[25], head[26], head[27]]);
+    let mono = &head[..4] == b"RIFF"
+        && &head[8..16] == b"WAVEfmt "
+        && &head[36..40] == b"data"
+        && (le16(20), le16(22), le16(34)) == (1, 1, 16);
+    if !mono || rate == 0 {
+        bail!("{} is not 16-bit mono PCM", path.display());
+    }
+    Ok(Clip {
+        samples: Vec::new(),
+        growing: Some(Growing {
+            file,
+            rate,
+            read: 0,
+            part: Vec::new(),
+            samples: Vec::new(),
+            made: 0,
+        }),
+    })
 }
 
 /// The cue of `tone`: soft notes at `PLAY_RATE`.
@@ -973,7 +1109,7 @@ impl Bed {
 /// under it; without a clip, the music alone, until it ends, pauses or
 /// stops. Each step goes to `played`.
 struct Steps {
-    clip: Option<Vec<i16>>,
+    clip: Option<Clip>,
     at: usize,
     ducked: Arc<AtomicBool>,
     bed: Bed,
@@ -986,15 +1122,24 @@ impl Iterator for Steps {
     fn next(&mut self) -> Option<Vec<i16>> {
         let n = samples(STEP_MS, PLAY_RATE);
         let ducked = self.ducked.load(Ordering::Relaxed);
-        let step = match &self.clip {
+        let step = match &mut self.clip {
             None => self.bed.step(n, false)?,
-            Some(clip) if self.at < clip.len() => {
-                let end = (self.at + n).min(clip.len());
+            Some(clip) => {
+                clip.grow(self.at + n);
+                let end = (self.at + n).min(clip.samples.len());
+                if end == self.at && clip.growing.is_none() {
+                    return None;
+                }
                 let percent = if ducked { DUCK_PERCENT } else { 100 };
-                let mut step: Vec<i16> = clip[self.at..end]
-                    .iter()
-                    .map(|&s| scaled(s, percent))
-                    .collect();
+                // While the bot writes the wav slower than it plays: silence
+                let mut step: Vec<i16> = if end == self.at {
+                    vec![0; n]
+                } else {
+                    clip.samples[self.at..end]
+                        .iter()
+                        .map(|&s| scaled(s, percent))
+                        .collect()
+                };
                 self.at = end;
                 if let Some(music) = self.bed.step(step.len(), true) {
                     for (sample, under) in step.iter_mut().zip(music) {
@@ -1003,7 +1148,6 @@ impl Iterator for Steps {
                 }
                 step
             }
-            Some(_) => return None,
         };
         self.played.push(power(&step), ducked);
         Some(step)
@@ -1095,7 +1239,7 @@ impl Played {
 /// gave or none for the cue, and the music under them.
 struct Player<S> {
     sink: S,
-    queue: VecDeque<(Option<PathBuf>, Vec<i16>)>,
+    queue: VecDeque<(Option<PathBuf>, Clip)>,
     playing: Option<Playing>,
     /// What it pushed to the track lately
     played: Played,
@@ -1143,14 +1287,14 @@ impl<S: Sink> Player<S> {
     }
 
     /// Queues a clip; the music alone makes way for it at once.
-    fn add(&mut self, path: Option<PathBuf>, samples: Vec<i16>) {
-        self.queue.push_back((path, samples));
+    fn add(&mut self, path: Option<PathBuf>, clip: impl Into<Clip>) {
+        self.queue.push_back((path, clip.into()));
         self.make_way();
     }
 
     /// Plays the cue `samples` next, before what waits.
     fn add_now(&mut self, samples: Vec<i16>) {
-        self.queue.push_front((None, samples));
+        self.queue.push_front((None, samples.into()));
         self.make_way();
     }
 
@@ -1170,7 +1314,7 @@ impl<S: Sink> Player<S> {
             return;
         }
         let (path, clip) = match self.queue.pop_front() {
-            Some((path, samples)) => (path, Some(samples)),
+            Some((path, clip)) => (path, Some(clip)),
             None if self.bed.plays() => (None, None),
             None => return,
         };
@@ -1767,13 +1911,13 @@ impl Ear {
         events
     }
 
-    /// Plays `samples`, the wav `path` of the bot; while the owner speaks,
+    /// Plays `clip`, of the wav `path` of the bot; while the owner speaks,
     /// the bot spoke over him, and that is a barge-in: it plays ducked.
     /// While someone else is in the room, it plays nothing.
     fn say<S: Sink>(
         &mut self,
         path: PathBuf,
-        samples: Vec<i16>,
+        clip: impl Into<Clip>,
         player: &mut Player<S>,
     ) -> Vec<Event> {
         if self.strangers > 0 {
@@ -1784,7 +1928,7 @@ impl Ear {
             player.duck();
             self.over = Some((self.detector.voiced, self.detector.loud));
         }
-        player.add(Some(path), samples);
+        player.add(Some(path), clip);
         if over {
             vec![Event::BargeIn]
         } else {
@@ -1978,8 +2122,8 @@ async fn run() -> Result<()> {
 fn obey<S: Sink>(command: Command, ear: &mut Ear, player: &mut Player<S>) -> bool {
     match command {
         Command::Quit => return false,
-        Command::Say(path) => match read_wav(&path) {
-            Ok(samples) => ear.say(path, samples, player).iter().for_each(emit),
+        Command::Say(path) => match open_clip(&path) {
+            Ok(clip) => ear.say(path, clip, player).iter().for_each(emit),
             Err(error) => {
                 report(&error);
                 emit(&Event::Failed { path });
@@ -2608,13 +2752,18 @@ mod tests {
         endless: bool,
         /// A clip of this length fails
         fails: Option<usize>,
+        /// Each step lets the other tasks run
+        paced: bool,
     }
 
     impl Sink for Track {
         async fn play(&self, steps: Steps) -> Result<()> {
-            let len = steps.clip.as_ref().map(Vec::len);
+            let len = steps.clip.as_ref().map(|clip| clip.samples.len());
             for step in steps {
                 self.pushed.lock().unwrap().extend(step);
+                if self.paced {
+                    tokio::task::yield_now().await;
+                }
             }
             self.played.lock().unwrap().extend(len);
             if len.is_some() && self.fails == len {
@@ -2677,6 +2826,142 @@ mod tests {
         assert_eq!(played(&track), [1]);
         assert_eq!(*track.cleared.lock().unwrap(), 1);
         assert!(finished.try_recv().is_err());
+    }
+
+    /// The header of a 16-bit mono wav at 24 kHz with `size` bytes of
+    /// audio, as the bot writes it.
+    fn head_of(size: u32) -> Vec<u8> {
+        let mut head = b"RIFF".to_vec();
+        head.extend(size.saturating_add(36).to_le_bytes());
+        head.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+        head.extend(24_000_u32.to_le_bytes());
+        head.extend(48_000_u32.to_le_bytes());
+        head.extend(b"\x02\0\x10\0data");
+        head.extend(size.to_le_bytes());
+        head
+    }
+
+    /// Adds `samples` to the wav that grows at `path`.
+    fn append(path: &Path, samples: &[i16]) {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+        file.write_all(&bytes).unwrap();
+    }
+
+    /// Sets the sizes of the wav at `path`, which holds `size` bytes of
+    /// audio, as the bot does once the voice stops.
+    fn close(path: &Path, size: u32) {
+        use std::os::unix::fs::FileExt as _;
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.write_all_at(&head_of(size), 0).unwrap();
+    }
+
+    #[test]
+    fn wav_that_grows_is_read_as_the_whole_wav_reads() {
+        let dir = scratch("grows");
+        let path = dir.join("say-1.wav");
+        let audio: Vec<i16> = (0..2401)
+            .map(|i| i16::try_from(i * 13 % 9000).unwrap())
+            .collect();
+        std::fs::write(&path, head_of(GROWING)).unwrap();
+        let mut clip = open_clip(&path).unwrap();
+        assert!(clip.growing.is_some());
+        // Parts of samples as the voice writes them, and a sample cut in two
+        let bytes: Vec<u8> = audio.iter().flat_map(|s| s.to_le_bytes()).collect();
+        for part in bytes[..4001].chunks(1000) {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
+            std::io::Write::write_all(&mut file, part).unwrap();
+            clip.grow(usize::MAX);
+        }
+        assert!(clip.growing.is_some());
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        std::io::Write::write_all(&mut file, &bytes[4001..]).unwrap();
+        // What comes after the size it set is no audio
+        std::io::Write::write_all(&mut file, &[9; 10]).unwrap();
+        close(&path, 4802);
+        clip.grow(usize::MAX);
+        assert!(clip.growing.is_none());
+        assert_eq!(clip.samples, resample(&audio, 24_000, PLAY_RATE));
+        // A wav with its sizes is read whole
+        let whole = open_clip(&path).unwrap();
+        assert!(whole.growing.is_none());
+        assert_eq!(whole.samples, read_wav(&path).unwrap());
+        // The bot writes only 16-bit mono
+        let mut stereo = head_of(GROWING);
+        stereo[22] = 2;
+        std::fs::write(&path, stereo).unwrap();
+        assert!(open_clip(&path).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn wav_that_grows_plays_as_the_bot_writes_it_and_is_said_once_its_sizes_are_set() {
+        let dir = scratch("plays");
+        let path = dir.join("say-1.wav");
+        std::fs::write(&path, head_of(GROWING)).unwrap();
+        append(&path, &[1000; 480]);
+        let track = Track {
+            paced: true,
+            ..Track::default()
+        };
+        let (mut player, mut finished) = Player::new(track.clone());
+        player.add(Some(path.clone()), open_clip(&path).unwrap());
+        let sound = |track: &Track| {
+            let pushed = track.pushed.lock().unwrap();
+            pushed.iter().filter(|&&s| s != 0).count()
+        };
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        // The first audio plays while the rest is not there
+        assert_eq!(sound(&track), 958);
+        assert!(player.busy());
+        append(&path, &[1000; 2400]);
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert!(player.busy());
+        close(&path, 5760);
+        let clip = finished.recv().await.unwrap();
+        assert_eq!(player.finished(clip), Some(Event::Said { path }));
+        assert_eq!(sound(&track), 5760);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn hush_stops_a_wav_that_grows() {
+        let dir = scratch("hush");
+        let path = dir.join("say-1.wav");
+        std::fs::write(&path, head_of(GROWING)).unwrap();
+        append(&path, &[1000; 480]);
+        let track = Track {
+            paced: true,
+            ..Track::default()
+        };
+        let (mut player, mut finished) = Player::new(track.clone());
+        player.add(Some(path.clone()), open_clip(&path).unwrap());
+        player.add(Some("/d/say-2.wav".into()), vec![0; 2]);
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        player.hush();
+        tokio::task::yield_now().await;
+        assert!(!player.busy());
+        assert!(finished.try_recv().is_err());
+        assert_eq!(*track.cleared.lock().unwrap(), 1);
+        let pushed = track.pushed.lock().unwrap().len();
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(track.pushed.lock().unwrap().len(), pushed);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// An ear of the owner that writes to `dir`.
