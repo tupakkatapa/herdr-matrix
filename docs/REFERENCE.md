@@ -245,6 +245,7 @@ programs.herdr.matrix.speak.enable = true;
 ```
 
 - The user service `herdr-matrix-speak` runs the audio.cpp server. The bot reaches it on the socket `$XDG_RUNTIME_DIR/herdr-matrix/speak/speak.sock`. The server is ready when it answers `GET /health` with a success within 300 ms.
+- The server has the model twice, of one file: `phonon` makes a whole wav, and `phonon-stream` streams the audio as it makes it. A voice message comes from `phonon`. In a call, the first sentence of an answer streams. See [Speaking](#speaking).
 - The service is confined: it has no network and only unix sockets, the file system is read-only, and the home holds only the model, the voice and the directory of the socket. Of the devices, it has `/dev/dri`, the GPU. See [SECURITY.md](SECURITY.md#calls).
 - `herdr-matrix-models` downloads the model (`speak.model`) and the voice (`speak.voice`) to `~/.config/herdr/models`. Each start of `herdr-matrix-speak` waits for that download.
 - When the model or the voice is still missing after the download, `herdr-matrix-speak` fails and does not start again by itself. A later download that succeeds starts it.
@@ -490,6 +491,9 @@ programs.herdr.matrix.call = {
   - A sentence ends after `.`, `!`, `?` or `:` before a space, and at each line end.
   - A piece shorter than 20 characters joins the next one. The last piece joins the one before.
   - A first piece longer than 80 characters is cut after its last comma, semicolon or dash in the first 80, so the call starts sooner.
+- The first sentence that the call is to say, when nothing of the bot plays or waits before it, plays as the voice makes it. The voice server streams its audio into its wav, and the helper plays the wav while it grows. The call starts about 250 ms sooner than with a whole wav. The voice makes the next sentences whole while the first plays.
+  - A voice server that answers the stream with an error, such as one without `phonon-stream`, makes the whole wav, as for the other sentences.
+  - When the stream fails after its first audio, the bot sends Hush: the helper stops that wav. Then the call plays the failure tone, and the chat gets the answer, as when the voice fails before.
 - Without `speak.enable`, the bot marks no prompt `[call]`: what you say has `[Matrix] [voice]` alone, and the answers come as text only. The journal says `<room or pane> call: no voice; answers come as text only` once a call.
 - A turn without text says "Done." in the call, except a turn of a prompt from the machine. A turn that ends on `NOOP` says nothing.
 - `!transcript` decides what the chat shows of a turn that you started by voice in the call:
@@ -650,8 +654,8 @@ The journal line of a turn is:
 | `first` | From the cue to the first message of the turn that the bot read |
 | `end` | From the cue to the end of the turn |
 | `sure` | From the poll that last saw the agent stop after it took the prompt to the end of the turn |
-| `voice` | The time of the voice server for the first sentence, and for all |
-| `sound` | From the cue to the first sentence of the turn sent to the helper: of the progress message that the call says, or of the answer. You hear the turn from here |
+| `voice` | The time of the voice server for the first sentence, and for all. For a first sentence that streams, the time to its first audio |
+| `sound` | From the cue to the first sentence of the turn sent to the helper: of the progress message that the call says, or of the answer. A sentence that streams goes once its wav holds its first audio. You hear the turn from here |
 | `answer` | From the cue to the first sentence of the answer sent to the helper. `-` when the answer is the progress message that the call said already |
 | `total` | From the end of your speech to the first sentence of the turn sent to the helper: `wait`, `deliver` and `sound` |
 
@@ -666,7 +670,7 @@ The bot and the helper exchange JSON lines: the bot writes to the helper's stdin
 | Line | Direction | Fields | What follows |
 |---|---|---|---|
 | Join | Bot to helper, the first line | `url`: the media server. `token`: the token of the media server. `owner`: the start of the owner's identity, `<user id>:`. `dir`: the directory of the call's audio. `echo_coupling`: `call.echoCoupling`, from −40 to 0; −15 without it. `listen`: `"open"` or `"keyword"`; open without it. `keyword`: the tokens of the keyword of the call's agent, or `null`. `keyword_model`: the directory of the keyword model, or `null`. `keyword_threshold`: `call.keywordThreshold`, from 0 to 1; 0.25 without it. `follow_ms`: `call.followUp` in ms, from 2000 to 60000; 8000 without it. `hush_ms`: `call.hush` in ms, from 100 to 600; 250 without it | The helper joins the room and hears only the owner. In keyword mode it starts asleep; without a keyword or a model that loads, it hears nothing |
-| Say | Bot to helper | `say`: the path of a wav in `dir` | The helper plays the files in order |
+| Say | Bot to helper | `say`: the path of a wav in `dir` | The helper plays the files in order. A wav whose data size is `0xFFFFFFFF` still grows: the bot writes it as the voice makes it, 16-bit mono with a header of 44 bytes. The helper plays what is there, and silence while more is to come. The wav ends once the bot set its sizes |
 | Cue | Bot to helper | `cue`: `"working"`, `"failed"`, `"notice"` or `"done"` | The helper plays the cue, the failure tone, the tone of a line of the bot, or the done note of a step: one soft note, lower and longer than the note of the follow-up |
 | Music | Bot to helper | `music`: the path of a wav in `dir` | The helper plays the wav as the music, under the Say wavs and the cues, in place of the music before. See [Music](#music) |
 | Music control | Bot to helper | `music`: `"pause"`, `"resume"` or `"stop"` | The helper pauses the music and keeps its place, plays it on from there, or drops it |
