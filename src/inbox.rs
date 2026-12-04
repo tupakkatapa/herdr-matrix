@@ -1,5 +1,6 @@
-//! Prompts, files and reactions from the machine for the running bot: one
-//! JSON file each in a private directory, taken in the order they came.
+//! Prompts, files, reactions and hook events from the machine for the
+//! running bot: one JSON file each in a private directory, taken in the
+//! order they came.
 
 use std::ffi::OsString;
 use std::fs;
@@ -9,9 +10,10 @@ use std::path::{Path, PathBuf};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-use crate::Result;
 use crate::files::{FILE_TTL, open_inside, private_dir, purge, random_name};
+use crate::{Error, Result};
 
 /// Bytes of an entry at most; the rest of a longer one is not read
 const ENTRY_MAX: u64 = 1 << 20;
@@ -23,6 +25,14 @@ const REACTIONS_TAKEN: usize = 5;
 const NAME_MAX: usize = 255;
 /// Entries of a queue at most; a queue with more is emptied
 const QUEUE_MAX: usize = 1000;
+/// Hook events taken from a queue at once; the rest wait for the next take
+const EVENTS_TAKEN: usize = 20;
+/// The hooks of Claude Code whose events the bot takes
+pub const HOOKS: [&str; 3] = ["UserPromptSubmit", "Stop", "StopFailure"];
+/// Characters of the id of a prompt at most
+const PROMPT_ID_MAX: usize = 64;
+/// Characters of the error type of a `StopFailure` at most
+const ERROR_MAX: usize = 64;
 
 /// A prompt for the agent `agent` names, or with `cwd`, for the agent
 /// working there; `at` is in seconds since the epoch.
@@ -62,6 +72,61 @@ pub struct Reaction {
     pub at: f64,
 }
 
+/// What a hook of Claude Code in `pane` reported: `event`, one of `HOOKS`;
+/// `prompt`, the id of the prompt of the turn; `text`, the prompt for
+/// `UserPromptSubmit`, else the last message of the turn. `at` is in
+/// seconds since the epoch.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HookEvent {
+    pub pane: String,
+    pub event: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    pub at: f64,
+}
+
+impl HookEvent {
+    /// The event of the hook whose JSON is `input`, in `pane` at `at`; none
+    /// for a hook the bot does not take. A `StopFailure` without its
+    /// message says its error type.
+    #[must_use]
+    pub fn of(input: &Value, pane: &str, at: f64) -> Option<Self> {
+        let field = |name: &str| input.get(name).and_then(Value::as_str);
+        let event = field("hook_event_name").filter(|e| HOOKS.contains(e))?;
+        let text = match event {
+            "UserPromptSubmit" => field("prompt").map(str::to_owned),
+            "StopFailure" => field("last_assistant_message")
+                .map(str::to_owned)
+                .or_else(|| {
+                    let error = field("error").filter(|e| e.chars().count() <= ERROR_MAX);
+                    Some(format!("API Error: {}", error.unwrap_or("unknown")))
+                }),
+            _ => field("last_assistant_message").map(str::to_owned),
+        };
+        let event = Self {
+            pane: pane.to_owned(),
+            event: event.to_owned(),
+            prompt: field("prompt_id").map(str::to_owned),
+            text,
+            at,
+        };
+        event.valid().then_some(event)
+    }
+
+    /// True for an event of one of `HOOKS`, whose prompt id, if any, is
+    /// letters, digits and `-`, `PROMPT_ID_MAX` at most.
+    fn valid(&self) -> bool {
+        HOOKS.contains(&self.event.as_str())
+            && self.prompt.as_ref().is_none_or(|id| {
+                !id.is_empty()
+                    && id.len() <= PROMPT_ID_MAX
+                    && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            })
+    }
+}
+
 /// Queues a prompt in `dir`, a private directory; the path of its file.
 ///
 /// # Errors
@@ -76,6 +141,22 @@ pub fn queue(dir: &Path, prompt: &Prompt) -> Result<PathBuf> {
 /// When `dir` is not private or the file cannot be written.
 pub fn queue_reaction(dir: &Path, reaction: &Reaction) -> Result<PathBuf> {
     enqueue(dir, reaction.at, reaction)
+}
+
+/// Queues a hook event in `dir`, a private directory; the path of its
+/// file.
+///
+/// # Errors
+/// When `dir` is not private, the entry is longer than a queue takes, or
+/// the file cannot be written.
+pub fn queue_event(dir: &Path, event: &HookEvent) -> Result<PathBuf> {
+    if serde_json::to_vec(event)?.len() as u64 > ENTRY_MAX {
+        return Err(Error::Refused(format!(
+            "the event is longer than {} KiB",
+            ENTRY_MAX >> 10
+        )));
+    }
+    enqueue(dir, event.at, event)
 }
 
 fn enqueue(dir: &Path, at: f64, entry: &impl Serialize) -> Result<PathBuf> {
@@ -182,6 +263,46 @@ pub fn take_reactions(dir: &Path, now: f64, log: &dyn Fn(&str)) -> Result<Vec<Re
             reaction
         })
         .collect())
+}
+
+/// The oldest `EVENTS_TAKEN` hook events queued in `dir`, oldest first,
+/// each with its time no later than `now`, and removed before it is
+/// returned. One that is not a valid event is removed and logged. `now` is
+/// in seconds since the epoch.
+///
+/// # Errors
+/// When `dir` is not private or cannot be read.
+pub fn take_events(dir: &Path, now: f64, log: &dyn Fn(&str)) -> Result<Vec<HookEvent>> {
+    let mut events = Vec::new();
+    for (mut event, path) in take_all::<HookEvent>(dir, "event", EVENTS_TAKEN, log)? {
+        if !event.valid() {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            log(&format!("error: event {name}: not an event of a hook"));
+            continue;
+        }
+        event.at = event.at.min(now);
+        events.push(event);
+    }
+    Ok(events)
+}
+
+/// Removes each entry queued in `dir`, unread.
+///
+/// # Errors
+/// When `dir` is not private or cannot be read.
+pub fn clear(dir: &Path) -> Result<()> {
+    match fs::symlink_metadata(dir) {
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        _ => private_dir(dir)?,
+    }
+    for entry in fs::read_dir(dir)?.filter_map(std::result::Result::ok) {
+        if entry.file_type().is_ok_and(|t| t.is_file())
+            && entry.file_name().to_string_lossy().ends_with(".json")
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    Ok(())
 }
 
 /// True when taking from `dir` is worth it: an entry is there, or `dir`
@@ -524,6 +645,130 @@ mod tests {
             )));
         }
         assert_eq!(lines.borrow().len(), 3, "{:?}", lines.borrow());
+    }
+
+    fn hook(event: &str, prompt: Option<&str>, text: Option<&str>, at: f64) -> HookEvent {
+        HookEvent {
+            pane: "w1:p1".into(),
+            event: event.into(),
+            prompt: prompt.map(str::to_owned),
+            text: text.map(str::to_owned),
+            at,
+        }
+    }
+
+    #[test]
+    fn hook_event_is_read_from_the_input_of_its_hook() {
+        let of = |input: Value| HookEvent::of(&input, "w1:p1", 5.0);
+        assert_eq!(
+            of(
+                serde_json::json!({"hook_event_name": "UserPromptSubmit", "session_id": "s",
+                "prompt_id": "550e8400-e29b-41d4-a716-446655440000", "prompt": "Hi"})
+            ),
+            Some(hook(
+                "UserPromptSubmit",
+                Some("550e8400-e29b-41d4-a716-446655440000"),
+                Some("Hi"),
+                5.0
+            ))
+        );
+        assert_eq!(
+            of(
+                serde_json::json!({"hook_event_name": "Stop", "prompt_id": "p1",
+                "last_assistant_message": "Done it.", "background_tasks": []})
+            ),
+            Some(hook("Stop", Some("p1"), Some("Done it."), 5.0))
+        );
+        assert_eq!(
+            of(serde_json::json!({"hook_event_name": "Stop"})),
+            Some(hook("Stop", None, None, 5.0))
+        );
+        assert_eq!(
+            of(
+                serde_json::json!({"hook_event_name": "StopFailure", "prompt_id": "p1",
+                "error": "rate_limit", "last_assistant_message": "API Error: Rate limit reached"})
+            ),
+            Some(hook(
+                "StopFailure",
+                Some("p1"),
+                Some("API Error: Rate limit reached"),
+                5.0
+            ))
+        );
+        let failed = |error: &str| {
+            of(serde_json::json!({"hook_event_name": "StopFailure", "error": error}))
+                .and_then(|e| e.text)
+        };
+        assert_eq!(
+            failed("rate_limit").as_deref(),
+            Some("API Error: rate_limit")
+        );
+        assert_eq!(
+            failed(&"x".repeat(65)).as_deref(),
+            Some("API Error: unknown")
+        );
+        for input in [
+            serde_json::json!({"hook_event_name": "PermissionRequest", "prompt_id": "p1"}),
+            serde_json::json!({"hook_event_name": "PreToolUse", "tool_name": "AskUserQuestion"}),
+            serde_json::json!({"prompt_id": "p1", "last_assistant_message": "x"}),
+            serde_json::json!({"hook_event_name": "Stop", "prompt_id": "a b"}),
+            serde_json::json!({"hook_event_name": "Stop", "prompt_id": ""}),
+            serde_json::json!({"hook_event_name": "Stop", "prompt_id": "a".repeat(65)}),
+            serde_json::json!(["Stop"]),
+        ] {
+            assert_eq!(of(input.clone()), None, "{input}");
+        }
+    }
+
+    #[test]
+    fn queued_events_are_taken_twenty_at_a_time_and_checked() {
+        let dir = TempDir::new();
+        let queue = dir.path().join("events");
+        for i in 0..22 {
+            let at = 1000.0 + f64::from(i);
+            queue_event(&queue, &hook("Stop", Some("p1"), Some("Done."), at)).expect("queue");
+        }
+        let forged = hook("PermissionRequest", Some("p1"), None, 1.0);
+        let odd = hook("Stop", Some("../x"), None, 1.0);
+        fs::write(
+            queue.join("0000000000001-a.json"),
+            serde_json::to_vec(&forged).expect("JSON"),
+        )
+        .expect("write");
+        fs::write(
+            queue.join("0000000000001-b.json"),
+            serde_json::to_vec(&odd).expect("JSON"),
+        )
+        .expect("write");
+        let lines = RefCell::new(Vec::new());
+        let log = |line: &str| lines.borrow_mut().push(line.to_owned());
+        let first = take_events(&queue, 1005.5, &log).expect("take");
+        assert_eq!(first.len(), 18);
+        assert_eq!(first[0], hook("Stop", Some("p1"), Some("Done."), 1000.0));
+        assert_eq!(first[17], hook("Stop", Some("p1"), Some("Done."), 1005.5));
+        assert_eq!(
+            lines.into_inner(),
+            [
+                "error: event 0000000000001-a.json: not an event of a hook",
+                "error: event 0000000000001-b.json: not an event of a hook"
+            ]
+        );
+        let rest = take_events(&queue, 2000.0, &|line| panic!("{line}")).expect("take");
+        assert_eq!(
+            rest.iter().map(|e| e.at).collect::<Vec<_>>(),
+            [1018.0, 1019.0, 1020.0, 1021.0]
+        );
+        assert_eq!(fs::read_dir(&queue).expect("list").count(), 0);
+    }
+
+    #[test]
+    fn event_longer_than_a_queue_takes_is_refused() {
+        let dir = TempDir::new();
+        let queue = dir.path().join("events");
+        let long = "x".repeat(usize::try_from(ENTRY_MAX).expect("a size"));
+        let err = queue_event(&queue, &hook("Stop", None, Some(&long), 1.0)).expect_err("refused");
+        assert_eq!(err.to_string(), "the event is longer than 1024 KiB");
+        assert!(!queue.exists());
     }
 
     #[test]

@@ -3,7 +3,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use herdr_matrix::app::{
-    Target, from_env, nap, queue_file, queue_play, queue_prompt, queue_reaction, serve,
+    Target, from_env, nap, queue_file, queue_hook, queue_play, queue_prompt, queue_reaction, serve,
 };
 use herdr_matrix::{chats, gate};
 
@@ -16,6 +16,7 @@ const USAGE: &str = "usage: herdr-matrix                                run the 
        herdr-matrix react --clear [--to <words>]   remove that reaction
        herdr-matrix chats rooms|read|search|send   the owner's bridged chats, through the gate
        herdr-matrix guide                          print how the chat works, for an agent
+       herdr-matrix hook                           report a turn to the bot, as a hook of Claude Code: its JSON on stdin; says nothing and exits 0
        herdr-matrix gate                           answer one request of the gate, on stdin and stdout
        herdr-matrix help                           this text";
 
@@ -46,6 +47,14 @@ fn help(arg: &str) -> bool {
     matches!(arg, "-h" | "--help")
 }
 
+/// Queues the event of the hook on stdin. A hook that fails would show in
+/// the agent's turn: it says nothing and exits 0, and the bot ends the turn
+/// as it does without hooks.
+fn hook(env: &dyn Fn(&str) -> Option<String>) -> ExitCode {
+    let _ = queue_hook(env, &mut std::io::stdin().lock());
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
@@ -73,7 +82,7 @@ fn run() -> anyhow::Result<ExitCode> {
             if help(arg)
                 && matches!(
                     command.as_str(),
-                    "send" | "play" | "prompt" | "react" | "guide"
+                    "send" | "play" | "prompt" | "react" | "guide" | "hook"
                 ) =>
         {
             println!("{USAGE}");
@@ -87,6 +96,7 @@ fn run() -> anyhow::Result<ExitCode> {
             print!("{GUIDE}");
             return Ok(ExitCode::SUCCESS);
         }
+        [command] if command == "hook" => return Ok(hook(&env)),
         [command, flag, dir, text @ ..]
             if command == "prompt" && flag == "--cwd" && !text.is_empty() =>
         {

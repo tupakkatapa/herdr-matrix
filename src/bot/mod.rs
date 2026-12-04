@@ -4,6 +4,7 @@
 mod call;
 mod choice;
 mod commands;
+mod hooks;
 mod inbound;
 mod onboard;
 mod own_chats;
@@ -126,6 +127,9 @@ pub struct AgentSettings {
     pub autostart: bool,
     /// What the owner says first in a call in keyword mode
     pub keyword: Option<Keyword>,
+    /// The settings of Claude Code with the hooks that report its turns,
+    /// which `!new` and the autostart pass it
+    pub hooks: Option<PathBuf>,
 }
 
 /// The keyword of an agent: as the owner says it, and the file of its
@@ -150,6 +154,9 @@ pub struct Sandbox {
     /// Its queue of `herdr-matrix react`, when it may react
     #[serde(default)]
     pub reactions: Option<PathBuf>,
+    /// Its queue of `herdr-matrix hook`, with hooks
+    #[serde(default)]
+    pub events: Option<PathBuf>,
 }
 
 /// What the bot works with; the tests swap each part.
@@ -194,6 +201,9 @@ pub struct Deps {
     pub uploads: Option<PathBuf>,
     /// Where `herdr-matrix react` queues reactions of the agents
     pub reactions: Option<PathBuf>,
+    /// Where `herdr-matrix hook` queues the events of the hooks of the
+    /// agents
+    pub events: Option<PathBuf>,
     pub agents: Vec<AgentSettings>,
     /// Calls the owner starts, which the bot joins; none leaves them alone
     pub calls: Option<crate::helper::Calls>,
@@ -236,6 +246,7 @@ impl Default for Deps {
             inbox: None,
             uploads: None,
             reactions: None,
+            events: None,
             agents: Vec::new(),
             calls: None,
             music: None,
@@ -608,6 +619,11 @@ pub struct Bot {
     /// event id → the thread
     threads: IndexMap<String, Thread>,
     rtc: call::Rtc,
+    /// What the hooks reported of the turns of the chat under way, by pane
+    hooked: HashMap<String, hooks::Hooked>,
+    /// The last message of a turn that its hooks gave before the record
+    /// had it, by pane, until the record shows it
+    hook_said: HashMap<String, String>,
 }
 
 impl Bot {
@@ -680,6 +696,8 @@ impl Bot {
             here: Here::Turn,
             threads: IndexMap::new(),
             rtc: call::Rtc::default(),
+            hooked: HashMap::new(),
+            hook_said: HashMap::new(),
             state,
         }
     }

@@ -26,6 +26,8 @@
       bare = nora { enable = true; allow = { network = false; sendFiles = false; }; } { };
       plain = nora { enable = true; } { };
       mute = nora { enable = true; allow.react = false; } { };
+      hooked = nora { enable = true; } { hooks = true; };
+      events = "/home/u/.cache/herdr-matrix/events/nora";
       pi = nora { enable = true; } { kind = "pi"; };
       ported = nora
         {
@@ -88,6 +90,7 @@
       && unconfined "sandbox.allow.sendFiles is set" (nora { allow.sendFiles = false; } { })
       && unconfined "sandbox.allow.react is set" (nora { allow.react = false; } { })
       && ok mute
+      && ok hooked
       && unconfined "sandbox.guide is set" (nora { guide = false; } { })
       && ok unguided
       && unconfined "sandbox.program is set" (nora { program = [ "x" ]; } { })
@@ -202,6 +205,22 @@
       grep -qF -- "--setenv HERDR_MATRIX_UPLOADS" "$mute"
       for absent in HERDR_MATRIX_REACTIONS /reactions/; do
         if grep -qF -- "$absent" "$mute"; then echo "present: $absent"; exit 1; fi
+      done
+      hooks=$(jq -er '.[0].hooks' ${file hooked})
+      jq -e '.[0].sandbox == ${builtins.toJSON (places // { inherit events; })}' ${file hooked}
+      hooked=${wrapper hooked}
+      for want in \
+        "${places.reactions} ${events})" \
+        "--bind ${events} ${events}" \
+        "--setenv HERDR_MATRIX_EVENTS ${events}" \
+        "-- claude --settings $hooks \"\$@\""
+      do
+        grep -qF -- "$want" "$hooked" || { echo "missing: $want"; exit 1; }
+      done
+      for launcher in "$full" "$bare" "$plain" "$mute"; do
+        for absent in HERDR_MATRIX_EVENTS /events/ --settings; do
+          if grep -qF -- "$absent" "$launcher"; then echo "present in $launcher: $absent"; exit 1; fi
+        done
       done
       pi=${wrapper pi}
       for want in \

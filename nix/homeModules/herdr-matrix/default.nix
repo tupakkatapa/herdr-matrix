@@ -201,6 +201,14 @@ let
           The bot does not start the agent again in the same run: not after the agent exits, and not after a start that fails. When herdr fails and lists again, the bot starts the agents that it did not start yet. When {option}`programs.herdr.matrix.agents.<name>.cwd` is missing, the bot logs it and does not start the agent.
         '';
       };
+      hooks = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = ''
+          Claude Code tells the bot when a turn begins and ends, with its last message, through the hooks `UserPromptSubmit`, `Stop` and `StopFailure`. Each runs `herdr-matrix hook`, in the background, and decides nothing. The bot then ends a turn as soon as herdr reports the agent idle, without the wait for the transcript. Without an event, the bot ends the turn from the transcript, as without hooks. Only for {option}`programs.herdr.matrix.agents.<name>.kind` `"claude"`.
+          The command `herdr-matrix-agent-<name>` of a confined agent, `!new` and {option}`programs.herdr.matrix.agents.<name>.autostart` start Claude Code with `--settings` and the file of the hooks. A confined agent gets its own queue of events, `$XDG_CACHE_HOME/herdr-matrix/events/<name>`. An agent that you start by hand needs the same hooks in its settings.
+        '';
+      };
       prompts = lib.mkOption {
         type = lib.types.attrsOf prompt;
         default = { };
@@ -239,6 +247,7 @@ let
     state = "${config.xdg.stateHome}/herdr-matrix/agents/${id}/${kind}";
     uploads = "${config.xdg.cacheHome}/herdr-matrix/uploads/${id}";
     reactions = "${config.xdg.cacheHome}/herdr-matrix/reactions/${id}";
+    events = "${config.xdg.cacheHome}/herdr-matrix/events/${id}";
     files = "${config.xdg.cacheHome}/herdr-matrix/agents/${id}";
     gate = "/run/herdr-matrix-gate/${config.home.username}.${id}";
   };
@@ -330,6 +339,7 @@ let
         ++ bind "--ro-bind" p.files
         ++ lib.optionals s.allow.sendFiles (bind "--bind" p.uploads)
         ++ lib.optionals s.allow.react (bind "--bind" p.reactions)
+        ++ lib.optionals a.hooks (bind "--bind" p.events)
         ++ lib.optionals (chats s) (bind "--bind" p.gate)
         ++ lib.concatMap (bind "--ro-bind") s.allow.readPaths
         ++ [ "--chdir" a.cwd ]
@@ -338,14 +348,16 @@ let
         ++ setenv "HERDR_AGENT" a.kind
         ++ lib.optionals (chats s) (setenv "HERDR_MATRIX_GATE_SOCKET" "${p.gate}/socket")
         ++ lib.optionals s.allow.sendFiles (setenv "HERDR_MATRIX_UPLOADS" p.uploads)
-        ++ lib.optionals s.allow.react (setenv "HERDR_MATRIX_REACTIONS" p.reactions);
+        ++ lib.optionals s.allow.react (setenv "HERDR_MATRIX_REACTIONS" p.reactions)
+        ++ lib.optionals a.hooks (setenv "HERDR_MATRIX_EVENTS" p.events);
+      program = s.program ++ lib.optionals a.hooks [ "--settings" "${hooksFile}" ];
       run = lib.optionalString ported ''--ro-bind "$ports" "$ports" ''
         + lib.escapeShellArgs (lib.concatLists (lib.mapAttrsToList setenv s.environment) ++ [ "--" ] ++ lib.optional ported "${listeners id s}")
         + lib.optionalString ported " \"$ports\""
-        + " ${lib.escapeShellArgs s.program}";
+        + " ${lib.escapeShellArgs program}";
     in
     pkgs.writeShellScriptBin "herdr-matrix-agent-${id}" (''
-      (umask 077 && mkdir -p -- ${lib.escapeShellArgs ([ p.state p.files ] ++ lib.optional s.allow.sendFiles p.uploads ++ lib.optional s.allow.react p.reactions)})
+      (umask 077 && mkdir -p -- ${lib.escapeShellArgs ([ p.state p.files ] ++ lib.optional s.allow.sendFiles p.uploads ++ lib.optional s.allow.react p.reactions ++ lib.optional a.hooks p.events)})
     '' + lib.optionalString ported ''
       if [ -z "''${XDG_RUNTIME_DIR-}" ]; then
         echo "herdr-matrix-agent-${id}: XDG_RUNTIME_DIR is not set; allow.ports needs it" >&2
@@ -378,6 +390,13 @@ let
   # makes the tokens of each keyword from it
   keywordModel = pkgs.callPackage ../../packages/keyword-model { };
   keywords = cfg.matrix.call.enable && lib.any (a: a.call.keyword != null) (lib.attrValues cfg.matrix.agents);
+  # The settings of Claude Code with the hooks of `agents.<name>.hooks`. In
+  # the background: a hook never holds up the turn
+  hooksFile = pkgs.writeText "herdr-matrix-hooks.json" (builtins.toJSON {
+    hooks = lib.genAttrs [ "UserPromptSubmit" "Stop" "StopFailure" ] (_: [{
+      hooks = [{ type = "command"; command = "${lib.getExe cfg.matrix.package} hook"; async = true; }];
+    }]);
+  });
   agentsFile = pkgs.writeText "herdr-matrix-agents.json" (builtins.toJSON (lib.mapAttrsToList
     (id: a: {
       inherit (a) cwd prefix chat kind;
@@ -387,9 +406,12 @@ let
       keyword = { text = a.call.keyword; tokens = "${keywordModel.tokens a.call.keyword}"; };
     } // lib.optionalAttrs a.autostart {
       inherit (a) autostart;
+    } // lib.optionalAttrs a.hooks {
+      hooks = "${hooksFile}";
     } // lib.optionalAttrs a.sandbox.enable {
       sandbox = { inherit id; inherit (confined id a.kind) state uploads files; }
-        // lib.optionalAttrs a.sandbox.allow.react { inherit (confined id a.kind) reactions; };
+        // lib.optionalAttrs a.sandbox.allow.react { inherit (confined id a.kind) reactions; }
+        // lib.optionalAttrs a.hooks { inherit (confined id a.kind) events; };
     })
     cfg.matrix.agents));
   prompts = lib.concatLists (lib.mapAttrsToList
@@ -997,6 +1019,10 @@ in
             {
               assertion = lib.hasPrefix "/" a.cwd;
               message = "${cwd}: the folder must be an absolute path, as herdr reports it. Use a path such as \"\${config.home.homeDirectory}/Workspace/${id}\".";
+            }
+            {
+              assertion = !a.hooks || a.kind == "claude";
+              message = "${agent}.hooks = true: the hooks are of Claude Code, and ${agent}.kind is ${show a.kind}. Set hooks = false, or remove it.";
             }
             {
               assertion = a.call.keyword == null || keywordText a.call.keyword;

@@ -168,6 +168,41 @@ fn new_starts_the_kind_of_the_folder() {
     );
 }
 
+#[test]
+fn new_passes_the_hooks_to_claude_code() {
+    let mut t = T::new();
+    let mut agents = Vec::new();
+    for name in ["kate", "olga", "nora"] {
+        let path = t.dir.path().join("ws").join(name);
+        fs::create_dir_all(&path).expect("mkdir");
+        agents.push(AgentSettings {
+            cwd: path.to_string_lossy().into_owned(),
+            kind: Kind::parse(if name == "nora" { "pi" } else { "claude" }),
+            hooks: (name != "olga").then(|| "/nix/store/x-hooks's.json".into()),
+            ..AgentSettings::default()
+        });
+    }
+    t.bot.deps_mut().agents = agents;
+    t.tell("!new kate");
+    t.tell("!new olga");
+    t.tell("!new nora");
+    let commands: Vec<String> = t
+        .herdr
+        .calls()
+        .into_iter()
+        .filter(|c| c[0] == "pane" && c[1] == "run")
+        .map(|c| c[3].clone())
+        .collect();
+    assert_eq!(
+        commands,
+        [
+            r"claude --settings '/nix/store/x-hooks'\''s.json'",
+            "claude",
+            "pi"
+        ]
+    );
+}
+
 /// `wA:p1` is the confined pi agent `nora` in `/w/a`; its state directory.
 fn confine(t: &mut T) -> PathBuf {
     t.herdr
@@ -186,6 +221,7 @@ fn confine(t: &mut T) -> PathBuf {
             uploads: t.uploads().join("nora"),
             files: t.files().join("agents/nora"),
             reactions: None,
+            events: None,
         }),
         ..AgentSettings::default()
     }];
@@ -460,6 +496,7 @@ fn confined_opencode_turn_comes_from_its_data_directory() {
             uploads: t.uploads().join("nora"),
             files: t.files().join("agents/nora"),
             reactions: None,
+            events: None,
         }),
         ..AgentSettings::default()
     }];

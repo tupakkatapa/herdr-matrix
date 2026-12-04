@@ -3,6 +3,7 @@
 
 use std::fmt;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -13,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::bot::{AgentSettings, Bot, Deps, MusicMade, Pace, RESTART_EVERY, Record};
 use crate::commands::emoji;
 use crate::helper::{self, Calls};
-use crate::inbox::{self, Prompt, Reaction, Upload};
+use crate::inbox::{self, HookEvent, Prompt, Reaction, Upload};
 use crate::matrix::{Api as _, As, Http, SyncThreads, post_json};
 use crate::state::Store;
 use crate::voice::{self, Hearing, Speaker, Speaking, Transcriber, Warm};
@@ -22,6 +23,8 @@ use crate::{Error, Result};
 
 /// The longest wait after failures in a row
 const BACKOFF_MAX: Duration = Duration::from_mins(1);
+/// Bytes of the input of a hook at most
+const HOOK_MAX: u64 = 512 * 1024;
 
 pub struct Settings {
     pub homeserver: String,
@@ -471,11 +474,13 @@ fn keyword(env: &dyn Fn(&str) -> Option<String>) -> Result<CallKeyword> {
 /// When a setting is missing or malformed, or the state cannot be read.
 pub fn from_env(env: &dyn Fn(&str) -> Option<String>, wake: &Sender<()>) -> Result<Bot> {
     let s = settings(env)?;
+    let calls = calls_by(&s, wake);
     let mut deps = Deps {
         owner: s.owner,
         inbox: Some(s.files.join("prompts")),
         uploads: Some(s.files.join("uploads")),
         reactions: Some(s.files.join("reactions")),
+        events: Some(s.files.join("events")),
         files: s.files,
         name: Some(s.name),
         avatar: s.avatar,
@@ -540,29 +545,9 @@ pub fn from_env(env: &dyn Fn(&str) -> Option<String>, wake: &Sender<()>) -> Resu
     if let Some(socket) = s.speak_socket {
         speak_by(&mut deps, socket, wake);
     }
-    if let (Some(program), Some(service)) = (s.call_helper, s.call_service) {
-        let (homeserver, token) = (s.homeserver.clone(), s.token.clone());
-        deps.music = Some(music_by(s.music_ffmpeg.clone(), wake));
-        let wake = wake.clone();
-        deps.calls = Some(Calls {
-            service,
-            post: Box::new(post_json),
-            start: Box::new(move |first| helper::spawn(&program, first, wake.clone())),
-            keep: Box::new(move |id, user| {
-                let mut http = Http::new(&homeserver, &token);
-                let (id, user) = (id.to_owned(), user.map(str::to_owned));
-                helper::keep_alive(RESTART_EVERY, move || {
-                    http.delayed(&id, user.as_deref().map_or(As::Bot, As::User), "restart")
-                })
-            }),
-            silence: s.call_silence,
-            unfinished_silence: s.call_unfinished_silence,
-            echo_coupling: s.call_echo_coupling,
-            hush: s.call_hush,
-            keyword_model: s.call_keyword.model,
-            keyword_threshold: s.call_keyword.threshold,
-            follow_up: s.call_keyword.follow_up,
-        });
+    if let Some((calls, music)) = calls {
+        deps.calls = Some(calls);
+        deps.music = Some(music);
     }
     let store = Store::new(s.state_path);
     let state = store.load(&*deps.log)?;
@@ -573,6 +558,38 @@ pub fn from_env(env: &dyn Fn(&str) -> Option<String>, wake: &Sender<()>) -> Resu
         state,
         deps,
     ))
+}
+
+/// The calls the owner starts, as the settings `s` set them, with the
+/// music of a call; none without a call's helper and authorization
+/// service. The lines of a helper and the music send `wake`.
+fn calls_by(s: &Settings, wake: &Sender<()>) -> Option<(Calls, Box<dyn Jobs<PathBuf, MusicMade>>)> {
+    let (Some(program), Some(service)) = (s.call_helper.clone(), s.call_service.clone()) else {
+        return None;
+    };
+    let (homeserver, token) = (s.homeserver.clone(), s.token.clone());
+    let music = music_by(s.music_ffmpeg.clone(), wake);
+    let wake = wake.clone();
+    let calls = Calls {
+        service,
+        post: Box::new(post_json),
+        start: Box::new(move |first| helper::spawn(&program, first, wake.clone())),
+        keep: Box::new(move |id, user| {
+            let mut http = Http::new(&homeserver, &token);
+            let (id, user) = (id.to_owned(), user.map(str::to_owned));
+            helper::keep_alive(RESTART_EVERY, move || {
+                http.delayed(&id, user.as_deref().map_or(As::Bot, As::User), "restart")
+            })
+        }),
+        silence: s.call_silence,
+        unfinished_silence: s.call_unfinished_silence,
+        echo_coupling: s.call_echo_coupling,
+        hush: s.call_hush,
+        keyword_model: s.call_keyword.model.clone(),
+        keyword_threshold: s.call_keyword.threshold,
+        follow_up: s.call_keyword.follow_up,
+    };
+    Some((calls, music))
 }
 
 /// Speaks by the voice server on `socket`: a voice message in the step,
@@ -782,6 +799,43 @@ pub fn queue_reaction(
             at,
         },
     )
+}
+
+/// Queues the event of a hook of Claude Code for the running bot, from
+/// the hook's JSON in `input`; the path of its entry, none for a hook the
+/// bot does not take. The event is of the pane `HERDR_PANE_ID` names; in a
+/// confined agent's sandbox, `HERDR_MATRIX_EVENTS` is the agent's own
+/// queue, which names the agent.
+///
+/// # Errors
+/// When `input` is longer than `HOOK_MAX` or not JSON, when neither
+/// `HERDR_MATRIX_EVENTS` nor `HERDR_PANE_ID` is set, when neither
+/// `XDG_CACHE_HOME` nor `HOME` is set, or when the entry cannot be written.
+pub fn queue_hook(
+    env: &dyn Fn(&str) -> Option<String>,
+    input: &mut impl Read,
+) -> Result<Option<PathBuf>> {
+    let mut data = Vec::new();
+    input.take(HOOK_MAX + 1).read_to_end(&mut data)?;
+    if data.len() as u64 > HOOK_MAX {
+        return Err(Error::Refused(format!(
+            "the input of the hook is longer than {} KiB",
+            HOOK_MAX >> 10
+        )));
+    }
+    let input: serde_json::Value = serde_json::from_slice(&data)?;
+    let (own, pane) = queue_owner(env, "HERDR_MATRIX_EVENTS", "hook")?;
+    let at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64());
+    let Some(event) = HookEvent::of(&input, &pane, at) else {
+        return Ok(None);
+    };
+    let dir = match own {
+        Some(dir) => dir,
+        None => need_files_dir(env)?.join("events"),
+    };
+    inbox::queue_event(&dir, &event).map(Some)
 }
 
 /// The agent's own queue that `variable` names, in a confined agent's
@@ -1448,7 +1502,10 @@ mod tests {
             &file,
             r#"[{"cwd": "/w/n", "name": null, "prefix": null, "avatar": null, "kind": "pi",
                  "sandbox": {"id": "nora", "state": "/s/pi", "uploads": "/c/uploads/nora",
-                             "files": "/c/agents/nora"}}]"#,
+                             "files": "/c/agents/nora"}},
+                {"cwd": "/w/k", "hooks": "/h.json",
+                 "sandbox": {"id": "kate", "state": "/s/claude", "uploads": "/c/uploads/kate",
+                             "files": "/c/agents/kate", "events": "/c/events/kate"}}]"#,
         )
         .expect("write");
         let env = env(
@@ -1465,7 +1522,17 @@ mod tests {
                 uploads: "/c/uploads/nora".into(),
                 files: "/c/agents/nora".into(),
                 reactions: None,
+                events: None,
             })
+        );
+        assert_eq!(s.agents[0].hooks, None);
+        assert_eq!(s.agents[1].hooks.as_deref(), Some(Path::new("/h.json")));
+        assert_eq!(
+            s.agents[1]
+                .sandbox
+                .as_ref()
+                .and_then(|s| s.events.as_deref()),
+            Some(Path::new("/c/events/kate"))
         );
         fs::write(&file, r#"[{"cwd": "/w/n", "sandbox": {"id": "nora"}}]"#).expect("write");
         assert!(settings(&|k| env.get(k).cloned()).is_err());

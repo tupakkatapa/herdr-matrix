@@ -673,6 +673,12 @@ in
           matrix = matrix // { agents.sam = { cwd = "/w/s"; displayName = "Sam"; chat = false; autostart = true; }; };
         };
       };
+      hooked = eval {
+        programs.herdr = {
+          enable = true;
+          matrix = matrix // { package = echo; agents.sam = { cwd = "/w/s"; hooks = true; }; };
+        };
+      };
       units = agents.systemd.user.services;
       timers = agents.systemd.user.timers;
       names = [ "herdr-matrix-prompt-kate-mail" "herdr-matrix-prompt-kate-wake" ];
@@ -710,6 +716,11 @@ in
       jq -e '. == [
         {"cwd": "/w/s", "name": "Sam", "prefix": null, "avatar": null, "chat": false, "autostart": true, "kind": "claude"}
       ]' ${lib.removeSuffix "\"" (lib.removePrefix "\"HERDR_MATRIX_AGENTS=" (agentsFile started))}
+      hooked=${lib.removeSuffix "\"" (lib.removePrefix "\"HERDR_MATRIX_AGENTS=" (agentsFile hooked))}
+      jq -e '.[0] | del(.hooks) == {"cwd": "/w/s", "name": null, "prefix": null, "avatar": null, "chat": true, "kind": "claude"}' "$hooked"
+      jq -e '.hooks == ({"type": "command", "command": "${lib.getExe echo} hook", "async": true} as $hook
+        | [$hook] as $hooks | {"UserPromptSubmit": [{"hooks": $hooks}], "Stop": [{"hooks": $hooks}], "StopFailure": [{"hooks": $hooks}]})' \
+        "$(jq -er '.[0].hooks' "$hooked")"
       touch $out
     '';
   # Settings that cannot work fail evaluation with the option, its value and
@@ -757,6 +768,9 @@ in
         (withAgents { a = { cwd = "/w/a"; prompts."x/y" = { text = "t"; onCalendar = "hourly"; }; }; });
       good-unit-names = lib.all (id: ok (prompted id)) [ "a.b" "a_b-c" "a:b" "a@b" ];
       promptless-any-name = ok (withAgents { "a b".cwd = "/w/a"; });
+      hooks-ok = ok (withAgents { a = { cwd = "/w/a"; hooks = true; }; });
+      hooks-need-claude = fails "programs.herdr.matrix.agents.a.hooks = true: the hooks are of Claude Code, and programs.herdr.matrix.agents.a.kind is \"pi\". Set hooks = false, or remove it."
+        (withAgents { a = { cwd = "/w/a"; kind = "pi"; hooks = true; }; });
     };
   # The guide is in the package, at the path of the read-only option
   module-guide = pkgs.runCommand "herdr-matrix-module-guide" { } ''

@@ -655,9 +655,9 @@ The journal line of a turn is:
 | `answer` | From the cue to the first sentence of the answer sent to the helper. `-` when the answer is the progress message that the call said already |
 | `total` | From the end of your speech to the first sentence of the turn sent to the helper: `wait`, `deliver` and `sound` |
 
-herdr may show the agent idle for a moment after the prompt. A stop counts only once the record shows that the agent took the prompt.
+herdr may show the agent idle for a moment after the prompt. A stop counts only once the record shows that the agent took the prompt, or the [hooks](#hooks-of-claude-code) report the end of the turn.
 
-herdr may tell the end of a turn before the agent wrote its last message. When the poll that sees the end finds no new message, the bot reads the record again 150 ms later in that poll, and the turn ends then. `sure` shows that wait.
+herdr may tell the end of a turn before the agent wrote its last message. When the poll that sees the end finds no new message, the bot reads the record again 150 ms later in that poll, and the turn ends then. `sure` shows that wait. A turn whose hooks report its end, with the last message, ends at the first poll that sees the stop, without that wait.
 
 ### Helper protocol
 
@@ -811,6 +811,7 @@ These options of `programs.herdr.matrix` set voice messages, spoken answers, cal
   - When `cwd` is missing, the bot logs it and does not start the agent.
 - Each `prompts.<name>` is a user service and timer `herdr-matrix-prompt-<id>-<name>`. See [Prompts from the machine](#prompts-from-the-machine).
 - `call.keyword` is what you say first in a call with the agent in keyword mode. See [Keyword mode](#keyword-mode).
+- `hooks = true`, off by default, makes Claude Code report the begin and the end of each turn to the bot. Only for `kind = "claude"`. See [Hooks of Claude Code](#hooks-of-claude-code).
 - `kind` and `sandbox` are in [Agent kinds](#agent-kinds) and [Confined agents](SECURITY.md#confined-agents).
 
 ```nix
@@ -822,6 +823,7 @@ programs.herdr.matrix.agents.assistant = {
   chat = false; # default: true
   autostart = true; # default: false
   call.keyword = "Hey Kate"; # default: null
+  hooks = true; # default: false
   prompts.wake = {
     text = "Check the mail. When nothing is new, answer NOOP only.";
     onCalendar = "hourly";
@@ -851,7 +853,7 @@ herdr-matrix prompt --cwd <dir> <text>...
 
 ## Agent kinds
 
-The bot works with every agent that herdr knows: it sends prompts and keys, and it shows the status and the screen. It reads the answers of Claude Code and pi from their own session files, and those of OpenCode from its database. An agent of another kind posts its screen at the end of a turn.
+The bot works with every agent that herdr knows: it sends prompts and keys, and it shows the status and the screen. It reads the answers of Claude Code and pi from their own session files, and those of OpenCode from its database. With `agents.<id>.hooks`, the last message of a Claude Code turn comes from its hooks. See [Hooks of Claude Code](#hooks-of-claude-code). An agent of another kind posts its screen at the end of a turn.
 
 herdr names the kind of each agent. `agents.<id>.kind` (`"claude"`, the default, `"pi"` or `"opencode"`) sets what `!new` starts in the folder, and the program and state directory of a confined agent. `src/kind/kinds.json` holds what the bot and the module know of each kind.
 
@@ -917,6 +919,51 @@ programs.herdr.matrix.agents.olga = {
 };
 ```
 
+### Hooks of Claude Code
+
+`herdr-matrix hook` is a command hook of Claude Code. Claude Code runs it with the JSON of the hook on stdin.
+
+`agents.<id>.hooks = true`, off by default, installs the hooks for one Claude Code agent:
+
+- The module writes a settings file with the hooks `UserPromptSubmit`, `Stop` and `StopFailure`. Each runs `herdr-matrix hook` in the background (`async`), so it never holds up the turn.
+- `!new` and `autostart` start the agent as `claude --settings <file>`. The command `herdr-matrix-agent-<id>` of a confined agent passes the same, and binds the agent's own queue of events, `$XDG_CACHE_HOME/herdr-matrix/events/<id>`, with `HERDR_MATRIX_EVENTS`.
+- Off, the bot starts the agent as before, and no hook runs.
+- An agent that you start by hand, outside `!new`, needs the same hooks in its own settings, such as `~/.claude/settings.json`:
+
+  ```json
+  {
+    "hooks": {
+      "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "herdr-matrix hook", "async": true }] }],
+      "Stop": [{ "hooks": [{ "type": "command", "command": "herdr-matrix hook", "async": true }] }],
+      "StopFailure": [{ "hooks": [{ "type": "command", "command": "herdr-matrix hook", "async": true }] }]
+    }
+  }
+  ```
+
+  In user settings, the hooks run for each Claude Code session. Outside a herdr pane, `HERDR_PANE_ID` is not set, and the command queues nothing.
+
+The command:
+
+- It takes three hooks: `UserPromptSubmit`, `Stop` and `StopFailure`. It ignores the others.
+- It keeps the name of the hook, `prompt_id`, and the text: the prompt of `UserPromptSubmit`, the `last_assistant_message` of `Stop` and `StopFailure`. A `StopFailure` without a message gets `API Error: <error>`.
+- It queues one event in `$XDG_CACHE_HOME/herdr-matrix/events`, for the pane that `HERDR_PANE_ID` names. In a confined agent's sandbox, the queue is the agent's own, and the queue names the agent.
+- It says nothing and exits 0, also when it fails: when the input is not JSON or is longer than 512 KiB, or when `HERDR_PANE_ID` is not set. A hook that fails cannot stop the turn of the agent.
+- It never decides: it gives Claude Code no output.
+
+The bot:
+
+- It takes the events at each poll (3 s), and at each step of a call while the call waits for an answer. It keeps the events of a turn of the chat under way in the pane of the event, from the moment the bot typed its prompt. It drops the others. While no agent, or more than one, works in the folder of a confined agent, the bot empties its queue unread.
+- A turn begins when a `UserPromptSubmit` holds the prompt that the bot typed. Whitespace and the lines that mark pasted text do not count. A prompt that you type at the desk does not match. A slash command and a key take no events. The journal has the line `<pane> hook begin`: the Enter landed.
+- That `UserPromptSubmit` tells the bot that the agent took the prompt, as the transcript does when it shows the prompt. A stop of herdr counts from then, and each message after it is of the turn. This holds for a prompt that went to an idle agent. A prompt that went while the agent worked or waited may wait for the turn under way: its turn begins when the transcript shows it.
+- The `Stop` or `StopFailure` with the `prompt_id` of that `UserPromptSubmit` ends the turn. The turn ends when herdr reports the agent idle, at that poll: the bot does not wait for the transcript. A held message that is not the last message goes first, as progress. A last message that the transcript shows too goes once.
+- A stop hook of your own can make the turn go on after a `Stop`. Then the newest `Stop` of the prompt counts, and each counts once. When the transcript of the turn shows its message, the transcript decides: its newest message is the answer.
+- The answer is the `last_assistant_message`. `NOOP` posts nothing. An empty one gives `Done.`. A `StopFailure` posts its error, such as `API Error: Rate limit reached`.
+- A turn keeps its events over a choice: after your answer, its `Stop` ends it.
+- When the transcript later shows the last message that the hooks gave, the bot does not post it again.
+- Each turn without these events ends from the transcript and herdr, as without hooks: an agent without the hooks, a session started before them, a hook that failed, and `!stop`, after which Claude Code runs no `Stop`.
+- The journal has the line `<pane> hook end` when the hooks end a turn. It holds no text of an event.
+- Each turn without a matching `UserPromptSubmit` begins when the transcript shows its prompt, as without hooks.
+
 ## Command line
 
 ```text
@@ -929,16 +976,17 @@ herdr-matrix react <emoji> [--to <words>]   react to the owner's newest message 
 herdr-matrix react --clear [--to <words>]   remove that reaction
 herdr-matrix chats rooms|read|search|send   the owner's bridged chats, through the gate
 herdr-matrix guide                          print how the chat works, for an agent
+herdr-matrix hook                           report a turn to the bot, as a hook of Claude Code: its JSON on stdin; says nothing and exits 0
 herdr-matrix gate                           answer one request of the gate, on stdin and stdout
 herdr-matrix help                           this text
 ```
 
 - `herdr-matrix help`, `-h` and `--help` print this text and exit with code 0.
-- After `send`, `play`, `prompt`, `react` and `guide`, only `-h` and `--help` print it: `herdr-matrix send help` posts a file named `help`. `chats --help` prints the usage of `chats`.
+- After `send`, `play`, `prompt`, `react`, `guide` and `hook`, only `-h` and `--help` print it: `herdr-matrix send help` posts a file named `help`. `chats --help` prints the usage of `chats`.
 - `gate` takes no `--help`: the gate service runs it.
 - Arguments that fit no line print the text on stderr and exit with code 2.
 - The bot's own command without arguments does the same when `HERDR_MATRIX_HOMESERVER` and `HERDR_MATRIX_TOKEN` are not set.
-- A failure is one line on stderr, `herdr-matrix: <error>`, with exit code 1.
+- A failure is one line on stderr, `herdr-matrix: <error>`, with exit code 1. `hook` is the exception: it says nothing and exits 0 also when it fails. See [Hooks of Claude Code](#hooks-of-claude-code).
 
 ## Troubleshooting
 

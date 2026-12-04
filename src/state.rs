@@ -76,13 +76,16 @@ impl<'de> Deserialize<'de> for Listen {
 }
 
 /// Whose turn a prompt that waits for its turn comes after: another's,
-/// or one that the bot delivered.
+/// one that the bot delivered, or one that the record does not name, as
+/// when a Claude Code agent worked when the prompt went and its record
+/// holds no prompt.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum After {
     #[default]
     Other,
     Own,
+    Unnamed,
 }
 
 /// The call that says the last message of a turn, besides the chat. The
@@ -271,10 +274,14 @@ pub struct Pending {
 impl Pending {
     /// True when the turn under way is one the bot delivered: that of this
     /// prompt, or the one it waits behind. A prompt that waits behind no
-    /// prompt of the record waits behind none.
+    /// prompt of the record waits behind none, unless the turn under way is
+    /// one the record does not name.
     #[must_use]
     pub fn bot_turn(&self) -> bool {
-        self.before.as_deref().is_none_or(str::is_empty) || self.after == After::Own
+        self.before
+            .as_deref()
+            .is_none_or(|before| before.is_empty() && self.after != After::Unnamed)
+            || self.after == After::Own
     }
 }
 
@@ -524,6 +531,21 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn turn_without_a_prompt_before_it_is_the_bots_only_from_an_idle_agent() {
+        let pending = |before: Option<&str>, after: After| Pending {
+            before: before.map(str::to_owned),
+            after,
+            ..Pending::default()
+        };
+        assert!(pending(None, After::Other).bot_turn());
+        assert!(pending(Some(""), After::Other).bot_turn());
+        assert!(!pending(Some(""), After::Unnamed).bot_turn());
+        assert!(pending(Some(""), After::Own).bot_turn());
+        assert!(!pending(Some("p1"), After::Other).bot_turn());
+        assert!(pending(None, After::Unnamed).bot_turn());
+    }
 
     #[test]
     fn calls_load_and_save_only_while_there_are_some() {

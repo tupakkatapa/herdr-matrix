@@ -23,6 +23,7 @@ A Matrix chat with the coding agents that [herdr](https://github.com/ogulcanceli
 - **Chats for the agents**: agents read, search and send in your bridged chats, through a gate that alone holds your token. See [SECURITY.md](docs/SECURITY.md#chats-for-the-agents).
 - **Confined agents**: an agent in a bubblewrap sandbox gets only what you grant. See [SECURITY.md](docs/SECURITY.md#confined-agents).
 - **Agent kinds**: Claude Code, pi and OpenCode, as the table below shows. For each other agent that herdr knows, the chat shows its screen.
+- **Hooks of Claude Code**: with `agents.<id>.hooks = true`, off by default, Claude Code tells the bot when a turn begins and ends, with its last message. The bot then does not wait for the transcript. Without the hooks, it reads the transcript, as before. See [Hooks of Claude Code](docs/REFERENCE.md#hooks-of-claude-code).
 - **Agent guide**: `herdr-matrix guide` tells an agent how the chat works.
 
 What works per kind. `Untested` means that no test and no real run showed it yet. See [Agent kinds](docs/REFERENCE.md#agent-kinds).

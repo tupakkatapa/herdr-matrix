@@ -1147,6 +1147,7 @@ impl T {
                 inbox: Some(self.inbox()),
                 uploads: Some(self.uploads()),
                 reactions: Some(self.reactions()),
+                events: Some(self.events()),
                 agents: Vec::new(),
                 calls: None,
                 music: None,
@@ -1442,6 +1443,36 @@ impl T {
             at: self.now(),
         };
         herdr_matrix::inbox::queue_reaction(&self.reactions(), &reaction).expect("queued");
+    }
+
+    pub fn events(&self) -> std::path::PathBuf {
+        self.dir.path().join("events")
+    }
+
+    /// Queues the event `event` of a hook of Claude Code in `pane`, as
+    /// `herdr-matrix hook` does, with the prompt id `prompt` and `text`.
+    pub fn hook_as(&self, pane: &str, event: &str, prompt: &str, text: Option<&str>) {
+        let event = herdr_matrix::inbox::HookEvent {
+            pane: pane.into(),
+            event: event.into(),
+            prompt: Some(prompt.into()),
+            text: text.map(str::to_owned),
+            at: self.now(),
+        };
+        herdr_matrix::inbox::queue_event(&self.events(), &event).expect("queued");
+    }
+
+    /// The `UserPromptSubmit` of the last prompt the bot typed in `pane`,
+    /// with the prompt id `prompt`.
+    pub fn hook_began(&self, pane: &str, prompt: &str) {
+        let typed = self
+            .herdr
+            .calls()
+            .into_iter()
+            .rfind(|c| c[0] == "agent" && c[1] == "prompt" && c[2] == pane)
+            .map(|c| c[3].clone())
+            .expect("a prompt");
+        self.hook_as(pane, "UserPromptSubmit", prompt, Some(&typed));
     }
 
     /// The events with a file the bot sent, in one room or in all.

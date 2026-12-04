@@ -572,7 +572,13 @@ impl Bot {
         let kind = settings.map(|s| s.kind.clone()).unwrap_or_default();
         // The shell left after a confined agent would not be confined
         let command = settings.and_then(|s| s.sandbox.as_ref()).map_or_else(
-            || kind.program().to_owned(),
+            || match settings.and_then(|s| s.hooks.as_ref()) {
+                Some(hooks) if kind.label() == "claude" => {
+                    let hooks = hooks.to_string_lossy().replace('\'', r"'\''");
+                    format!("{} --settings '{hooks}'", kind.program())
+                }
+                _ => kind.program().to_owned(),
+            },
             |s| format!("exec herdr-matrix-agent-{}", s.id),
         );
         let herdr = self.deps.herdr.as_mut();

@@ -6,6 +6,7 @@ Who can command the bot, what the agents can reach, and what is not enforced. [R
 - [Calls](#calls)
 - [Record of the turns](#record-of-the-turns)
 - [Chats for the agents](#chats-for-the-agents)
+- [Hooks of Claude Code](#hooks-of-claude-code)
 - [Confined agents](#confined-agents), [What is not enforced](#what-is-not-enforced)
 
 ## Who can command the bot
@@ -141,6 +142,17 @@ Each command prints JSON, or one line of error and exit code 1.
 
 `read` gives the last 20 messages, or a whole range with `--since`. One request walks through at most 5000 events. `end` in its answer continues with `--from`. Times are in UTC. The gate cannot read end-to-end encrypted rooms.
 
+## Hooks of Claude Code
+
+With `agents.<id>.hooks`, Claude Code runs `herdr-matrix hook` at the begin and at the end of each turn. See [Hooks of Claude Code](REFERENCE.md#hooks-of-claude-code).
+
+- The hooks only report. They give Claude Code no output, so they never allow, deny or answer anything. No hook sees or answers a permission prompt or a question of the agent.
+- The bot reads each event as untrusted input from the agent. It takes only `UserPromptSubmit`, `Stop` and `StopFailure`, a prompt id of letters, digits and `-`, and an entry of 1 MiB at most. It removes each other entry and logs its file name.
+- An event acts only on a turn of the chat that waits in the pane of the event, and only through the prompt id of that turn. The text of the `UserPromptSubmit` must be the prompt that the bot typed. So an agent that forges events can at most mislead the bot about the begin and the end of its own turn: end it early, with a message of its own as the answer, or not at all, and the transcript ends it. It already writes its answer, so it gains nothing. A turn ends once, and its answer goes once.
+- An unconfined agent writes in the shared queue `$XDG_CACHE_HOME/herdr-matrix/events` and names its pane, as for `herdr-matrix react`. It runs as your user and can do more than that.
+- A confined agent writes only in its own queue. The queue names the agent, never what the agent writes in it. While no one agent works in its folder, the bot empties the queue unread, and it drops each event older than the prompt of the turn. So events written before cannot land on a later agent in the folder.
+- The queue holds the prompt and the last message until the bot takes them, as the agent's transcript does. The journal holds no text of an event.
+
 ## Confined agents
 
 An agent without `sandbox.enable` has full trust: it runs as your user and can do what your user can.
@@ -197,6 +209,7 @@ Each grant is one path that only this sandbox holds:
   - They need `gate.enable`. The rules of the [chat gate](#chats-for-the-agents) apply first.
 - `allow.sendFiles`, on by default, gives `herdr-matrix send` and `herdr-matrix play`. You already get every text of the agent. The file goes to the queue `$XDG_CACHE_HOME/herdr-matrix/uploads/nora`, and the bot posts it as the agent working in `cwd`. The queue names the agent, never what the agent writes in it.
 - `allow.react`, on by default, gives `herdr-matrix react`. The reaction goes to the queue `$XDG_CACHE_HOME/herdr-matrix/reactions/nora`, and the bot puts it as the agent working in `cwd`, on a message that this agent got. The queue names the agent, never what the agent writes in it. The bot checks the emoji again.
+- `hooks`, off by default and only for Claude Code, is not a grant of `sandbox.allow`, but it gives the agent one more queue: `$XDG_CACHE_HOME/herdr-matrix/events/nora`, for `herdr-matrix hook`. The bot takes an event as the agent working in `cwd`. The queue names the agent, never what the agent writes in it. See [Hooks of Claude Code](#hooks-of-claude-code).
 
 The bot reads the agent's answers from the newest session file in its state directory. It reads what the agent writes there and in its queue as untrusted: it follows no symlink and opens only regular files.
 

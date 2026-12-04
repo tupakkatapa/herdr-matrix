@@ -8,6 +8,7 @@ mod fakes;
 mod features;
 mod files;
 mod gaps;
+mod hooks;
 mod kinds;
 mod limits;
 mod local;

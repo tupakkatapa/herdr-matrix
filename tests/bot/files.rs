@@ -515,6 +515,7 @@ fn old_files_are_removed_hourly() {
             uploads: t.uploads().join("nora"),
             files: sandbox.clone(),
             reactions: None,
+            events: None,
         }),
         ..herdr_matrix::bot::AgentSettings::default()
     }];

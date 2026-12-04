@@ -574,12 +574,9 @@ impl Joined {
         self.played.retain(|(_, until, _)| now - until < kept);
     }
 
-    /// What the helper played stopped at `now` for the owner's speech.
-    fn stopped(&mut self, now: f64) {
-        if let Some((from, _)) = self.playing.take() {
-            self.played
-                .push((from, now + ECHO_AFTER.as_secs_f64(), false));
-        }
+    /// What the helper played stopped at `cut` for the owner's speech.
+    fn stopped(&mut self, cut: f64) {
+        cut_off(&mut self.playing, &mut self.played, cut);
     }
 
     /// Each span in which the bot played in the call: a sentence, a cue, a
@@ -691,6 +688,14 @@ const FILLERS: [&str; 5] = ["mm-hm", "mhm", "mm", "hmm", "uh-huh"];
 /// The words that show he listens while the bot speaks, and answer the
 /// agent when it does not
 const NODS: [&str; 3] = ["okay", "ok", "yeah"];
+
+/// Ends at `cut` what `playing` holds, into `played` with its echo, when
+/// it began by then; one that began after the cut plays on.
+fn cut_off(playing: &mut Option<(f64, f64)>, played: &mut Vec<(f64, f64, bool)>, cut: f64) {
+    if let Some((from, _)) = playing.take_if(|(from, _)| *from <= cut) {
+        played.push((from, cut + ECHO_AFTER.as_secs_f64(), false));
+    }
+}
 
 /// True for one word that only shows that the owner listens, the bot
 /// `playing` or not.
@@ -3633,6 +3638,18 @@ impl Bot {
 mod tests {
     use super::*;
     use crate::voice::pause_mark;
+
+    #[test]
+    fn cut_stops_only_what_played_by_then() {
+        let echo = ECHO_AFTER.as_secs_f64();
+        let (mut playing, mut played) = (Some((10.0, 12.0)), Vec::new());
+        cut_off(&mut playing, &mut played, 11.0);
+        assert_eq!((playing, played), (None, vec![(10.0, 11.0 + echo, false)]));
+        // A sentence that began after the cut plays on
+        let (mut playing, mut played) = (Some((10.5, 12.0)), Vec::new());
+        cut_off(&mut playing, &mut played, 10.0);
+        assert_eq!((playing, played), (Some((10.5, 12.0)), Vec::new()));
+    }
 
     #[test]
     fn pause_mark_in_what_was_heard_is_no_word_of_it() {

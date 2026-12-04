@@ -92,18 +92,20 @@ enum End {
 
 /// How a poll leaves the turn `waiting`, which holds the message `held`,
 /// when the agent `ended` or not, with `record` read of the turn, or none,
-/// and `expired` when it waited too long for its answer.
+/// `hooked` when the hooks of the agent reported the end of the turn, and
+/// `expired` when it waited too long for its answer.
 fn verdict(
     waiting: &Pending,
     held: Option<&str>,
     record: Option<Said>,
     ended: bool,
+    hooked: bool,
     expired: bool,
 ) -> End {
     // herdr may tell the end before the last message is written: an end
     // without a new message holds for one more poll. An end before the turn
-    // began is of the turn before.
-    let sure = record.is_none_or(|r| r.fresh || (r.begun && waiting.polls >= 2));
+    // began is of the turn before. The hooks tell the end with the message.
+    let sure = hooked || record.is_none_or(|r| r.fresh || (r.begun && waiting.polls >= 2));
     if ended && waiting.progress.said && sure {
         // An answer that went out quietly goes out again, to notify; a long
         // one is pointed to
@@ -186,6 +188,7 @@ impl Bot {
             return Ok(());
         }
         self.last_poll = Some(now);
+        self.take_hooks(&listed);
         for a in listed.iter().filter(|a| panes.contains(&a.pane_id)) {
             if !self.reply(a, &listed)? {
                 continue;
@@ -235,6 +238,7 @@ impl Bot {
         if marked {
             self.save()?;
         }
+        self.take_hooks(agents);
         let Some(statuses) = self.statuses.clone() else {
             self.end_unconfigured_chats()?;
             self.statuses = Some(current);
@@ -306,6 +310,11 @@ impl Bot {
         }
         if *status != Status::Blocked && !self.on_screen.contains(pane) && self.end_choice(pane) {
             self.save()?;
+        }
+        // A turn that stopped on a choice answered at the desk goes on there
+        if *status != Status::Blocked && !self.state.pending.contains_key(pane) {
+            self.choice_turns.remove(pane);
+            self.hook_over(pane);
         }
         // An agent that waits when away begins still waits on the owner
         let missed = began && *status == Status::Blocked;
@@ -610,9 +619,11 @@ impl Bot {
         for pane in &gone {
             self.end_choice(pane);
             self.state.pending.shift_remove(pane);
+            self.hook_over(pane);
             self.window_turn_over(pane);
         }
         self.reported.retain(|p, _| current.contains_key(p));
+        self.hook_said.retain(|p, _| current.contains_key(p));
         self.last_read.retain(|p, _| current.contains_key(p));
         self.on_screen.retain(|p| current.contains_key(p));
         if gone.is_empty() { Ok(()) } else { self.save() }
@@ -650,14 +661,16 @@ impl Bot {
         let read = read.unwrap_or_default();
         let reader = read.is_some();
         let turn = read.unwrap_or_default();
+        let hooked = self.hook_end(pane)?;
         let begun = self.begun(pane, &turn)?;
         let fresh = self.take_new(a, agents, chat, &turn, begun)?;
         let held = self.waiting(pane).held.clone();
         let call = self.waiting(pane).call == InCall::Heard;
         // herdr may show the agent idle for a moment after the prompt: a stop
-        // counts once the record shows that the agent took the prompt. A
-        // record not read this time cannot tell either.
-        let ended = a.status.notifies() && !unread && (begun || !reader);
+        // counts once the record shows that the agent took the prompt, or
+        // the hooks report the end of its turn. A record not read this time
+        // cannot tell.
+        let ended = a.status.notifies() && (hooked.is_some() || (!unread && (begun || !reader)));
         if call {
             self.time_call_turn(chat, fresh, &a.status, ended);
         }
@@ -687,14 +700,20 @@ impl Bot {
             Status::Blocked => return self.blocked(a, agents, chat, &turn),
             _ => {}
         }
+        if hooked.is_some() {
+            self.log(&format!("{pane} hook end"));
+            let ours = if begun { turn.messages.as_slice() } else { &[] };
+            self.hook_answer(a, agents, chat, ours)?;
+        }
         if ended {
             self.waiting(pane).polls += 1;
         }
         let waiting = self.waiting(pane).clone();
         let record = reader.then_some(Said { fresh, begun });
         let expired = now - waiting.at >= PENDING_TTL.as_secs_f64();
-        let held = held.map(|(text, _)| text);
-        let end = verdict(&waiting, held.as_deref(), record, ended, expired);
+        let held = waiting.held.clone().map(|(text, _)| text);
+        let sure = hooked.is_some();
+        let end = verdict(&waiting, held.as_deref(), record, ended, sure, expired);
         let answered = matches!(end, End::Answer(_) | End::Above(_));
         match end {
             End::Wait if again && ended && waiting.polls == 1 && waiting.call != InCall::No => {
@@ -917,7 +936,7 @@ impl Bot {
             }
             self.choice_turns
                 .insert(pane.to_owned(), (waiting.call, record));
-            self.done(pane)?;
+            self.hook_kept(pane, |bot| bot.done(pane))?;
         }
         Ok(true)
     }
@@ -979,6 +998,11 @@ impl Bot {
             if self.waiting(pane).seen.contains(uuid) {
                 continue;
             }
+            if self.hook_said(pane, text) {
+                self.waiting(pane).seen.push(uuid.clone());
+                self.save()?;
+                continue;
+            }
             self.flush(a, agents, chat)?;
             // A message of the turn before is progress, never the answer
             if !ours {
@@ -1013,7 +1037,7 @@ impl Bot {
     }
 
     /// Posts the held message as progress.
-    fn flush(&mut self, a: &Agent, agents: &[Agent], chat: Option<&Chat>) -> Result<()> {
+    pub(super) fn flush(&mut self, a: &Agent, agents: &[Agent], chat: Option<&Chat>) -> Result<()> {
         if let Some((text, _)) = self.waiting(&a.pane_id).held.clone() {
             let ours = self.waiting(&a.pane_id).progress.said;
             self.progress(a, agents, chat, &text, ours)?;
@@ -1124,6 +1148,16 @@ impl Bot {
             record,
             heard,
         } = what;
+        if reached == Reached::Prompt {
+            self.hook_over(pane);
+        }
+        // A new turn takes what the record holds as seen, also the last
+        // message that the hooks gave
+        if !self.state.pending.contains_key(pane) {
+            for (_, text) in turn.earlier.iter().chain(&turn.messages) {
+                self.hook_said(pane, text);
+            }
+        }
         let under_way = self.state.pending.get(pane);
         let held = under_way.and_then(|w| w.held.clone());
         let seen = under_way.map_or_else(
@@ -1198,6 +1232,7 @@ impl Bot {
 
     /// Forgets the turn under way in `pane`.
     fn drop_turn(&mut self, pane: &str) -> Result<()> {
+        self.hook_over(pane);
         if self.state.pending.shift_remove(pane).is_some() {
             self.save()?;
         }
@@ -1243,7 +1278,21 @@ mod tests {
 
     /// The verdict on `waiting` when the agent ended.
     fn at_end(waiting: &Pending, held: Option<&str>, record: Option<Said>) -> End {
-        verdict(waiting, held, record, true, false)
+        verdict(waiting, held, record, true, false, false)
+    }
+
+    #[test]
+    fn verdict_at_an_end_the_hooks_reported_is_sure() {
+        let hooked =
+            |waiting: &Pending, held, record| verdict(waiting, held, record, true, true, false);
+        let said = turn(true, true, 1);
+        assert_eq!(hooked(&said, None, OLD), End::Answer("Answer.".into()));
+        assert_eq!(
+            hooked(&said, Some("Held."), BEFORE),
+            End::Answer("Held.".into())
+        );
+        assert_eq!(hooked(&turn(false, true, 1), None, OLD), End::Done);
+        assert_eq!(verdict(&said, None, OLD, false, true, false), End::Wait);
     }
 
     #[test]
@@ -1293,7 +1342,7 @@ mod tests {
     #[test]
     fn verdict_before_an_end() {
         let working = turn(true, true, 0);
-        assert_eq!(verdict(&working, None, NEW, false, false), End::Wait);
-        assert_eq!(verdict(&working, None, None, false, true), End::Drop);
+        assert_eq!(verdict(&working, None, NEW, false, false, false), End::Wait);
+        assert_eq!(verdict(&working, None, None, false, false, true), End::Drop);
     }
 }

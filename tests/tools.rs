@@ -2449,6 +2449,101 @@ fn react_command_refuses() {
     assert!(!dir.path().join("herdr-matrix/reactions").exists());
 }
 
+/// `herdr-matrix hook` with `XDG_CACHE_HOME`, the variables `vars` and
+/// `input` on stdin; its exit code, stdout and stderr.
+fn hook(cache: &Path, vars: &[(&str, &str)], input: &[u8]) -> (Option<i32>, String, String) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_herdr-matrix"))
+        .arg("hook")
+        .env_clear()
+        .env("XDG_CACHE_HOME", cache)
+        .envs(vars.iter().copied())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("ran");
+    // A refused input closes stdin early
+    let _ = child.stdin.take().expect("stdin").write_all(input);
+    let out = child.wait_with_output().expect("ran");
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn hook_command_queues_the_event_of_its_pane() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    let pane = [("HERDR_PANE_ID", "w1:p2")];
+    let silent = (Some(0), String::new(), String::new());
+    let prompt = br#"{"session_id": "s", "transcript_path": "/t.jsonl", "cwd": "/w",
+        "hook_event_name": "UserPromptSubmit", "prompt_id": "p-1", "prompt": "[Matrix]\nHi"}"#;
+    let stop = br#"{"hook_event_name": "Stop", "prompt_id": "p-1", "stop_hook_active": false,
+        "last_assistant_message": "Done.", "background_tasks": [], "session_crons": []}"#;
+    assert_eq!(hook(dir.path(), &pane, prompt), silent);
+    assert_eq!(hook(dir.path(), &pane, stop), silent);
+    let queued = entries(&dir.path().join("herdr-matrix/events"));
+    let fields: Vec<String> = queued
+        .iter()
+        .map(|e| format!("{} {} {} {}", e["pane"], e["event"], e["prompt"], e["text"]))
+        .collect();
+    assert_eq!(
+        fields,
+        [
+            "\"w1:p2\" \"UserPromptSubmit\" \"p-1\" \"[Matrix]\\nHi\"",
+            "\"w1:p2\" \"Stop\" \"p-1\" \"Done.\""
+        ]
+    );
+    let own = dir.path().join("events/nora");
+    let confined = [
+        ("HERDR_MATRIX_EVENTS", own.to_str().expect("UTF-8")),
+        ("HERDR_PANE_ID", "w1:p9"),
+    ];
+    assert_eq!(hook(dir.path(), &confined, stop), silent);
+    assert_eq!(entries(&own)[0]["pane"], "");
+}
+
+#[test]
+fn hook_command_exits_0_and_says_nothing_when_it_fails() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    let pane = [("HERDR_PANE_ID", "w1:p2")];
+    let silent = (Some(0), String::new(), String::new());
+    let long = format!(
+        r#"{{"hook_event_name": "Stop", "last_assistant_message": "{}"}}"#,
+        "x".repeat(512 * 1024)
+    );
+    for input in [
+        &b""[..],
+        b"{",
+        b"not JSON",
+        br#"{"hook_event_name": "PermissionRequest", "tool_name": "Bash"}"#,
+        br#"{"hook_event_name": "PreToolUse", "tool_name": "AskUserQuestion"}"#,
+        br#"{"hook_event_name": "Stop", "prompt_id": "../x"}"#,
+        long.as_bytes(),
+    ] {
+        assert_eq!(
+            hook(dir.path(), &pane, input),
+            silent,
+            "{}",
+            String::from_utf8_lossy(&input[..input.len().min(80)])
+        );
+    }
+    let stop = br#"{"hook_event_name": "Stop", "prompt_id": "p-1"}"#;
+    assert_eq!(hook(dir.path(), &[], stop), silent);
+    let nowhere = [("HERDR_PANE_ID", "w1:p2"), ("XDG_CACHE_HOME", "")];
+    assert_eq!(hook(Path::new(""), &nowhere, stop), silent);
+    assert!(!dir.path().join("herdr-matrix/events").exists());
+    let (code, out, err) = run(&["hook", "--help"], &[], "");
+    assert_eq!((code, err.as_str()), (Some(0), ""));
+    assert!(out.contains("herdr-matrix hook"), "{out}");
+    let (code, _, err) = run(&["hook", "extra"], &[], "");
+    assert_eq!(code, Some(2));
+    assert!(err.starts_with("usage: herdr-matrix"), "{err}");
+}
+
 #[test]
 fn send_command_refuses() {
     let _serial = serial();

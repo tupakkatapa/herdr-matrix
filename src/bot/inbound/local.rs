@@ -632,6 +632,7 @@ impl Bot {
         } else {
             prompt.text.clone()
         };
+        let asked = self.now();
         if let Err(err) = herdr::prompt(self.deps.herdr.as_mut(), pane, &text) {
             self.log(&format!("error: {pane} prompt: {err}"));
             self.requeue_prompt(prompt, pane, true);
@@ -656,6 +657,7 @@ impl Bot {
             ..Expect::default()
         };
         self.expect(pane, &turn, what);
+        self.hook_typed(a, &text, asked);
     }
 
     /// Puts a prompt from the machine back in the queue; one that cannot
@@ -686,7 +688,10 @@ fn addressee<'a>(prompt: &Prompt, agents: &'a [Agent]) -> std::result::Result<&'
 }
 
 /// The one agent working in `dir`, a trailing `/` aside; else how many do.
-fn working_in<'a>(agents: &'a [Agent], dir: &str) -> std::result::Result<&'a Agent, usize> {
+pub(in crate::bot) fn working_in<'a>(
+    agents: &'a [Agent],
+    dir: &str,
+) -> std::result::Result<&'a Agent, usize> {
     let matches: Vec<&Agent> = agents
         .iter()
         .filter(|a| a.cwd.as_deref().is_some_and(|cwd| same_dir(cwd, dir)))

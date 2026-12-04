@@ -239,6 +239,7 @@ fn confine(t: &mut T) -> PathBuf {
         uploads: t.uploads().join("nora"),
         files: t.files().join("agents/nora"),
         reactions: None,
+        events: None,
     };
     for dir in [&sandbox.state, &sandbox.uploads] {
         fs::DirBuilder::new()

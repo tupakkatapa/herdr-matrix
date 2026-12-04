@@ -140,8 +140,10 @@ impl Bot {
         // A note to a turn under way leaves that turn as it is
         let aloud = !self.state.pending.contains_key(pane) && self.aloud(a, chat);
         let (mark, cut) = self.cut_mark(self.mark(kind, aloud), chat, pane);
+        let typed = format!("{mark}\n{text}");
+        let asked = self.now();
         let herdr = self.deps.herdr.as_mut();
-        match herdr::prompt(herdr, pane, &format!("{mark}\n{text}")) {
+        match herdr::prompt(herdr, pane, &typed) {
             Err(Error::Herdr(out)) => {
                 let said = herdr_failed("send to", &a.name, &out);
                 self.say(&said, To::chat(chat).pane(pane))?;
@@ -165,6 +167,7 @@ impl Bot {
                 ..Expect::default()
             };
             self.expect(pane, &turn, what);
+            self.hook_typed(a, &typed, asked);
         }
         Ok(true)
     }

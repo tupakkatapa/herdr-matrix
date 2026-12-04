@@ -23,6 +23,7 @@ fn confine(t: &mut T) -> Sandbox {
         uploads: t.uploads().join("nora"),
         files: t.files().join("agents/nora"),
         reactions: None,
+        events: None,
     };
     for dir in [&sandbox.state, &sandbox.uploads] {
         fs::DirBuilder::new()
@@ -321,6 +322,7 @@ fn new_starts_a_confined_agent_through_its_command() {
             uploads: "/u".into(),
             files: "/f".into(),
             reactions: None,
+            events: None,
         }),
         ..AgentSettings::default()
     }];
@@ -364,6 +366,7 @@ fn confine_beta(t: &mut T, cwd: &str) {
             uploads: "/u".into(),
             files: "/f".into(),
             reactions: None,
+            events: None,
         }),
         ..AgentSettings::default()
     }];

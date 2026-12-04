@@ -401,6 +401,9 @@ impl Bot {
             self.call_cut_told(chat);
         }
         self.delivered(a, &turn, message, kind, screen, asked)?;
+        if !matches!(kind, Delivery::Key | Delivery::Answer) {
+            self.hook_typed(a, &marked, asked);
+        }
         Ok(true)
     }
 

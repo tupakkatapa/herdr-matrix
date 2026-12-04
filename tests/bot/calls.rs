@@ -4998,6 +4998,38 @@ fn question_of_a_turn_the_bot_did_not_deliver_refuses_a_spoken_answer() {
     }
 }
 
+#[test]
+fn question_of_a_desk_turn_after_a_choice_answered_at_the_desk_refuses_a_spoken_answer() {
+    let (mut t, rtc) = in_call();
+    let _said = voice(&mut t);
+    heard(&mut t, &rtc, 1, "run the tests");
+    t.set("wA:p1", "working");
+    t.poll();
+    t.said("wA:p1", &[("u1", "old answer")], Some(fruit()));
+    t.set("wA:p1", "blocked");
+    t.poll();
+    assert!(t.matrix.sent().iter().any(|m| m.contains("Pick a fruit")));
+    // Answered at the desk; the turn ends there
+    t.said("wA:p1", &[("u1", "old answer"), ("u2", "Apple.")], None);
+    t.set("wA:p1", "working");
+    t.poll();
+    t.set("wA:p1", "idle");
+    t.poll();
+    // A turn typed at the desk asks
+    t.go_away();
+    asks(&mut t, Some(fruit()));
+    let before = t.herdr.calls().len();
+    heard(&mut t, &rtc, 2, "Two.");
+    assert_eq!(t.last_msg(), "Not sent: answer this choice in the chat.");
+    assert!(
+        t.herdr.calls()[before..]
+            .iter()
+            .all(|call| !matches!(call[1].as_str(), "send-keys" | "send-text" | "prompt")),
+        "{:?}",
+        t.herdr.calls()
+    );
+}
+
 /// One message of the agent runs a tool and asks a question: the
 /// permission prompt of the tool is on the screen.
 #[test]
