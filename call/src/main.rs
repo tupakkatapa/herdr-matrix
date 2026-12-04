@@ -848,12 +848,15 @@ fn sample_at(samples: &[i16], from: u64, to: u64, i: u64) -> i16 {
 
 /// The data size in the header of a wav that the bot still writes
 const GROWING: u32 = u32::MAX;
+/// How long a wav that the bot still writes may not grow before it fails
+const STALL: Duration = Duration::from_secs(10);
 
-/// What a clip plays: its samples at `PLAY_RATE` so far, and the wav that
-/// the bot still writes, which adds the rest.
+/// What a clip plays: its samples at `PLAY_RATE` so far, the wav that the
+/// bot still writes, which adds the rest, and whether that wav failed.
 struct Clip {
     samples: Vec<i16>,
     growing: Option<Growing>,
+    failed: Arc<AtomicBool>,
 }
 
 impl From<Vec<i16>> for Clip {
@@ -861,6 +864,7 @@ impl From<Vec<i16>> for Clip {
         Self {
             samples,
             growing: None,
+            failed: Arc::default(),
         }
     }
 }
@@ -868,7 +872,8 @@ impl From<Vec<i16>> for Clip {
 impl Clip {
     /// Adds what the bot wrote to the wav since the last look, once fewer
     /// than `n` samples are there; once the bot set its sizes and all of it
-    /// is here, it grows no more. A wav that cannot be read ends there.
+    /// is here, it grows no more. A wav that cannot be read, or that did
+    /// not grow for `STALL`, ends there and fails.
     fn grow(&mut self, n: usize) {
         if self.samples.len() >= n {
             return;
@@ -882,6 +887,7 @@ impl Clip {
             Err(error) => {
                 report(&error);
                 self.growing = None;
+                self.failed.store(true, Ordering::Relaxed);
             }
         }
     }
@@ -897,6 +903,9 @@ struct Growing {
     part: Vec<u8>,
     samples: Vec<i16>,
     made: u64,
+    /// When it last grew, and how long it may not
+    grew: Instant,
+    stall: Duration,
 }
 
 impl Growing {
@@ -919,6 +928,14 @@ impl Growing {
             usize::try_from(u64::from(size).saturating_sub(self.read)).unwrap_or(usize::MAX)
         };
         bytes.truncate(left);
+        if !bytes.is_empty() {
+            self.grew = Instant::now();
+        } else if grows && self.grew.elapsed() >= self.stall {
+            bail!(
+                "the wav of the bot did not grow for {} s",
+                self.stall.as_secs()
+            );
+        }
         self.read += bytes.len() as u64;
         self.part.extend(bytes);
         let whole = self.part.len() / 2 * 2;
@@ -976,7 +993,10 @@ fn open_clip(path: &Path) -> Result<Clip> {
             part: Vec::new(),
             samples: Vec::new(),
             made: 0,
+            grew: Instant::now(),
+            stall: STALL,
         }),
+        failed: Arc::default(),
     })
 }
 
@@ -1319,6 +1339,9 @@ impl<S: Sink> Player<S> {
             None => return,
         };
         let music = clip.is_none();
+        let failed = clip
+            .as_ref()
+            .map_or_else(Arc::default, |clip| Arc::clone(&clip.failed));
         let steps = Steps {
             clip,
             at: 0,
@@ -1333,7 +1356,7 @@ impl<S: Sink> Player<S> {
             if let Err(error) = &played {
                 report(error);
             }
-            let _ = done.send((clip, played.is_ok()));
+            let _ = done.send((clip, played.is_ok() && !failed.load(Ordering::Relaxed)));
         });
         self.playing = Some(Playing {
             clip,
@@ -2932,6 +2955,30 @@ mod tests {
         let clip = finished.recv().await.unwrap();
         assert_eq!(player.finished(clip), Some(Event::Said { path }));
         assert_eq!(sound(&track), 5760);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn wav_that_stops_growing_ends_and_fails() {
+        let dir = scratch("stalls");
+        let path = dir.join("say-1.wav");
+        std::fs::write(&path, head_of(GROWING)).unwrap();
+        append(&path, &[1000; 480]);
+        let track = Track {
+            paced: true,
+            ..Track::default()
+        };
+        let (mut player, mut finished) = Player::new(track.clone());
+        let mut clip = open_clip(&path).unwrap();
+        if let Some(growing) = clip.growing.as_mut() {
+            growing.stall = Duration::from_millis(50);
+        }
+        player.add(Some(path.clone()), clip);
+        let clip = tokio::time::timeout(Duration::from_secs(5), finished.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(player.finished(clip), Some(Event::Failed { path }));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
