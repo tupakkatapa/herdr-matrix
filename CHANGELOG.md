@@ -61,6 +61,7 @@ All notable changes to this project are in this file. The format follows [Keep a
 - The `heard` line of the record of a call or a voice message holds the times of the words, as `words`, and the pauses of more than 0.5 s between them, as `pauses`.
 - The join notice of a call that the bot speaks in says to check the audio output when you hear nothing.
 - The `call turn:` line shows whisper's load time of each run, as `load`.
+- The `call turn:` line times what you hear: `sound` to the first sentence of the turn sent to the helper, `answer` to the first of the answer, and `total` from your last word to `sound`. `hear`, `progress` and `play` are gone.
 - The journal logs the stages of a tick that has a stage of more than 500 ms, as `slow tick:`.
 - The guide asks an agent in a call to start the turn with one short sentence that names its first step.
 - A call says the first progress message of a turn that you start there, as soon as a tool call follows it.

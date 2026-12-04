@@ -1928,7 +1928,7 @@ fn answer_on_the_voice_thread_goes_a_sentence_at_a_time_as_each_is_made() {
     assert_eq!(made(&voiced).len(), 3);
     let turn = t.log_lines().join("\n");
     assert!(
-        turn.contains(" call turn: ") && turn.contains(" voice=400/1200 play=400 "),
+        turn.contains(" call turn: ") && turn.contains(" voice=400/1200 sound="),
         "{turn}"
     );
 }
@@ -2350,15 +2350,15 @@ fn journal_times_each_stage_of_a_call_turn() {
         t.log_lines(),
         [format!(
             "{} call turn: detect=700 pickup=200 convert=30 cut=0 whisper=120!+450 \
-             load=310 hear=600 wait=1500 deliver=0 first=2100 progress=- end=2750 sure=150 \
-             voice=400/400 play=400 total=4650",
+             load=310 wait=1500 deliver=0 first=2100 end=2750 sure=150 voice=400/400 \
+             sound=3150 answer=3150 total=4650",
             t.room
         )]
     );
 }
 
 #[test]
-fn journal_times_the_progress_the_call_said_apart_from_the_answer() {
+fn journal_times_the_first_sound_at_the_progress_the_call_said() {
     let mut t = timed_call_turn();
     t.set("wA:p1", "working");
     t.advance(1.0);
@@ -2381,8 +2381,8 @@ fn journal_times_the_progress_the_call_said_apart_from_the_answer() {
     t.poll();
     let line = t.log_lines().join("\n");
     assert!(
-        line.contains(" first=2100 progress=2500 end=4150 ")
-            && line.contains(" voice=400/400 play=400 "),
+        line.contains(" first=2100 end=4150 ")
+            && line.contains(" voice=400/400 sound=2500 answer=4550 total=4000"),
         "{line}"
     );
 }

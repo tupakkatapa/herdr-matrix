@@ -631,12 +631,12 @@ programs.herdr.matrix.agents.nora.call.keyword = "Hey Nora"; # default: null
 The journal line of a turn is:
 
 ```text
-<room or pane> call turn: detect=<ms> pickup=<ms> convert=<ms> cut=<ms> whisper=<ms>+<ms> load=<ms>+<ms> hear=<ms> wait=<ms> deliver=<ms> first=<ms> progress=<ms> end=<ms> sure=<ms> voice=<ms>/<ms> play=<ms> total=<ms>
+<room or pane> call turn: detect=<ms> pickup=<ms> convert=<ms> cut=<ms> whisper=<ms>+<ms> load=<ms>+<ms> wait=<ms> deliver=<ms> first=<ms> end=<ms> sure=<ms> voice=<ms>/<ms> sound=<ms> answer=<ms> total=<ms>
 ```
 
 - The bot logs it once the voice made the sentences of the answer, or at the end of a turn that the call does not say.
 - `-` marks a stage that did not come.
-- `detect` and `pickup` are of the last utterance of the prompt. `convert`, `cut`, `whisper`, `load` and `hear` add up its utterances.
+- `detect` and `pickup` are of the last utterance of the prompt. `convert` and `cut` add up its utterances; `whisper` and `load` list them. Only the last run of whisper is in `wait`.
 
 | Stage | What it measures |
 |---|---|
@@ -645,16 +645,15 @@ The journal line of a turn is:
 | `convert`, `cut` | The runs of ffmpeg: 0 in a call |
 | `whisper` | Each run of whisper, by the whisper server or whisper-cli, joined by `+`. `!` marks a run that failed and ran again: on the whisper server, with a VAD model that failed, or on a GPU that failed |
 | `load` | The load time that each run of whisper-cli that worked printed, joined by `+`: the model, and the GPU. A run of the whisper server has none: `-` when the server heard all runs |
-| `hear` | All of whisper's time |
 | `wait` | From the end of your speech to the prompt to herdr |
 | `deliver` | From the prompt to herdr to the cue |
 | `first` | From the cue to the first message of the turn that the bot read |
-| `progress` | From the cue to the first sentence of the progress message that the call said, sent to the helper |
 | `end` | From the cue to the end of the turn |
 | `sure` | From the poll that last saw the agent stop after it took the prompt to the end of the turn |
 | `voice` | The time of the voice server for the first sentence, and for all |
-| `play` | From the end of the turn to the first sentence sent to the helper |
-| `total` | From the end of your speech to the first sentence sent to the helper |
+| `sound` | From the cue to the first sentence of the turn sent to the helper: of the progress message that the call says, or of the answer. You hear the turn from here |
+| `answer` | From the cue to the first sentence of the answer sent to the helper. `-` when the answer is the progress message that the call said already |
+| `total` | From the end of your speech to the first sentence of the turn sent to the helper: `wait`, `deliver` and `sound` |
 
 herdr may show the agent idle for a moment after the prompt. A stop counts only once the record shows that the agent took the prompt.
 

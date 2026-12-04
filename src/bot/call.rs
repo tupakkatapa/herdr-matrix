@@ -373,6 +373,8 @@ struct Saying {
     /// text ends the turn, false for progress. None for one that waits in
     /// `held`
     ends: Option<bool>,
+    /// True when its text ends the turn, also while it waits
+    ending: bool,
 }
 
 /// The agent in `pane` goes on with a turn whose answer the owner's words
@@ -445,24 +447,22 @@ pub(super) struct Times {
     spoke: f64,
     wrote: Option<f64>,
     read: f64,
-    /// The runs that heard the utterances, and the time they took
+    /// The runs that heard the utterances
     runs: Runs,
-    hear: f64,
     /// When the prompt went to herdr, and when it was there
     asked: f64,
     delivered: f64,
     /// When the bot read the first message of the turn, last saw the agent
     /// stop, and ended the turn
     pub(super) first: Option<f64>,
-    /// When the first sentence of the progress message that the call said
-    /// went to the helper
-    progress: Option<f64>,
     pub(super) stopped: Option<f64>,
     pub(super) ended: Option<f64>,
     /// How long the voice took for the first sentence, and for all
     voice: Option<(f64, f64)>,
-    /// When the first sentence went to the helper
-    said: Option<f64>,
+    /// When the first sentence of a text of the turn went to the helper,
+    /// and the first of the text that ends it
+    sound: Option<f64>,
+    answer: Option<f64>,
 }
 
 /// The ms from `from` to `to`, rounded, or `-`.
@@ -503,16 +503,15 @@ impl Times {
             format!("convert={} cut={}", self.runs.convert, self.runs.cut),
             format!("whisper={whisper}"),
             format!("load={load}"),
-            format!("hear={}", span(Some(0.0), Some(self.hear))),
             format!("wait={}", span(Some(self.spoke), Some(self.asked))),
             format!("deliver={}", span(Some(self.asked), Some(self.delivered))),
             format!("first={}", span(Some(self.delivered), self.first)),
-            format!("progress={}", span(Some(self.delivered), self.progress)),
             format!("end={}", span(Some(self.delivered), self.ended)),
             format!("sure={}", span(self.stopped, self.ended)),
             format!("voice={}/{}", span(Some(0.0), first), span(Some(0.0), all)),
-            format!("play={}", span(self.ended, self.said)),
-            format!("total={}", span(Some(self.spoke), self.said)),
+            format!("sound={}", span(Some(self.delivered), self.sound)),
+            format!("answer={}", span(Some(self.delivered), self.answer)),
+            format!("total={}", span(Some(self.spoke), self.sound)),
         ]
         .join(" ")
     }
@@ -533,6 +532,22 @@ impl Joined {
     fn plays(&mut self, now: f64, until: f64) {
         let (_, last) = self.playing.get_or_insert((now, now));
         *last = last.max(until);
+    }
+
+    /// The sentence of `file` went to the helper at `now`: the first of a
+    /// text of an agent's turn is its first sound, and the first of the
+    /// text that ends it is its answer.
+    fn sounds(&mut self, file: &Path, now: f64) {
+        let Some(saying) = self.saying.iter().find(|s| s.file == file) else {
+            return;
+        };
+        let ending = saying.ending;
+        if let (Of::Answer(_), Some(times)) = (&saying.of, self.turn.as_mut()) {
+            times.sound.get_or_insert(now);
+            if ending {
+                times.answer.get_or_insert(now);
+            }
+        }
     }
 
     /// What the helper plays at `now`: while it has a sentence of the bot,
@@ -2218,7 +2233,7 @@ impl Bot {
     /// whisper heard `utterance` of the owner in the call in `room` as
     /// `transcript` says: the file goes, and the bot keeps the text. A
     /// transcript without words is dropped.
-    fn heard_utterance(&mut self, room: &str, utterance: Utterance, (heard, took): Transcript) {
+    fn heard_utterance(&mut self, room: &str, utterance: Utterance, (heard, _): Transcript) {
         let mut heard = heard;
         let keyed = self.strip_keyword(room, utterance.job, &mut heard);
         let Utterance {
@@ -2317,7 +2332,6 @@ impl Bot {
                     (times.spoke, times.read) = (end, read);
                     times.wrote = stamp(wrote, read);
                     times.runs.add(&runs);
-                    times.hear += took;
                 }
                 self.keep_heard(room, (&heard, keyed), ms, end);
             }
@@ -2763,17 +2777,15 @@ impl Bot {
             self.drop_text(room, file);
             return;
         }
-        let now = self.now();
-        match self.rtc.joined.get_mut(room).and_then(|j| j.turn.as_mut()) {
-            Some(times) if ends => {
-                let (first, all) = times.voice.unwrap_or((took, 0.0));
-                times.voice = Some((first, all + took));
-                times.said.get_or_insert(now);
-            }
-            Some(times) => {
-                times.progress.get_or_insert(now);
-            }
-            None => {}
+        if let Some(times) = self
+            .rtc
+            .joined
+            .get_mut(room)
+            .and_then(|j| j.turn.as_mut())
+            .filter(|_| ends)
+        {
+            let (first, all) = times.voice.unwrap_or((took, 0.0));
+            times.voice = Some((first, all + took));
         }
     }
 
@@ -3080,7 +3092,10 @@ impl Bot {
         };
         let Err(err) = joined.helper.send(command) else {
             match command {
-                Command::Say(_) => joined.plays(now, now),
+                Command::Say(file) => {
+                    joined.plays(now, now);
+                    joined.sounds(file, now);
+                }
                 Command::Cue(_) | Command::Follow => {
                     joined.plays(now, now + CUE_LONGEST.as_secs_f64());
                 }
@@ -3394,7 +3409,7 @@ impl Bot {
         for sentence in sentences(&said) {
             told.whole = false;
             let goes = (!self.hush_waits(&room)).then_some(ends);
-            let Some(file) = self.keep_saying(&room, sentence, of, number, goes) else {
+            let Some(file) = self.keep_saying(&room, sentence, of, number, (goes, ends)) else {
                 break;
             };
             if goes.is_some() {
@@ -3480,7 +3495,7 @@ impl Bot {
         sentence: String,
         of: &Of,
         text: u64,
-        ends: Option<bool>,
+        (ends, ending): (Option<bool>, bool),
     ) -> Option<PathBuf> {
         let joined = self.rtc.joined.get_mut(room)?;
         joined.written += 1;
@@ -3496,6 +3511,7 @@ impl Bot {
             of: of.clone(),
             text,
             ends,
+            ending,
         });
         Some(file)
     }
