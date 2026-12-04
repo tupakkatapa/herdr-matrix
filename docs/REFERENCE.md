@@ -23,7 +23,7 @@ The detailed rules of the bot. [README.md](../README.md) explains the model and 
 
 ## Messages and answers
 
-- The bot puts `[Matrix]` before each message, so that the agent answers for a phone. The [agent guide](#agent-guide) tells the agent what the prefix means. A message that starts with `/` goes without it, as a Claude Code slash command.
+- The bot puts `[Matrix]` before each message, so that the agent answers for a chat. The [agent guide](#agent-guide) tells the agent what the prefix means. A message that starts with `/` goes without it, as a Claude Code slash command.
 - The prefix is the whole first line of the prompt. Your text starts on the next line. So a mark that you write, or say, stays in your text. A prompt without a prefix, such as a slash command or a prompt from the machine outside a call, starts with its own text.
 - Marks after `[Matrix]` tell the agent two facts, each by its own mark. `[voice]` says how the words came: as a transcript of a voice message, or of what you said in a call. `[spoken]` or `[call]` says how the answer goes:
 
