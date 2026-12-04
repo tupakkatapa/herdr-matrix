@@ -264,8 +264,8 @@ pub struct Thread {
 }
 
 /// How far an agent got with a prompt: it worked on it, said something,
-/// and the id of the first progress message of the turn, once the call
-/// said it.
+/// the id of the first progress message of the turn, once the call said
+/// it, and whether the call said it as a tool call followed it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Progress {
@@ -273,6 +273,8 @@ pub struct Progress {
     pub said: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub said_first: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub announced: bool,
 }
 
 /// Where a prompt came from: a slash command, the start of a new agent, an

@@ -93,7 +93,7 @@ const HUSH_MS: u32 = 600;
 const CLEAR_DB: f64 = 10.0;
 const HUSH_CLEAR_MS: u32 = 250;
 const HUSH_CLEAR_MIN_MS: u32 = 100;
-const HUSH_CLEAR_MAX_MS: u32 = 1000;
+const HUSH_CLEAR_MAX_MS: u32 = 600;
 /// How far above the level of what played in the last `ECHO_MS` a voiced
 /// step counts toward `HUSH_MS`, in dB: the echo of the clip through his
 /// speaker cannot be louder than the clip
@@ -247,6 +247,7 @@ fn parse_command(line: &str) -> Command {
             "working" => Command::Cue(Tone::Working),
             "failed" => Command::Cue(Tone::Failed),
             "notice" => Command::Cue(Tone::Notice),
+            "done" => Command::Cue(Tone::Follow),
             _ => Command::Other,
         }
     } else if let Some(music) = text("music") {
@@ -296,11 +297,14 @@ enum Event {
         voiced: u32,
         /// How far below what plays its echo can be heard, the level that
         /// his speech passed, the level of the steps that passed it, and
-        /// their margin over the gate, in dB
+        /// their margin over the gate, in dB; while ducked, the gate of what
+        /// it played then
         coupling: f64,
         gate: f64,
         level: f64,
         margin: f64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        now: Option<f64>,
     },
     /// In keyword mode, asleep, the owner spoke over what plays long
     /// enough to stop the clips and pause the music, as for `Hushed`:
@@ -1738,6 +1742,7 @@ impl Ear {
                     gate: tenths(self.detector.gate),
                     level: tenths(db(loud.power / steps)),
                     margin: tenths(loud.margin / steps),
+                    now: self.detector.ducked_gate.map(tenths),
                 });
             }
         }
@@ -2156,6 +2161,7 @@ mod tests {
                     gate: -17.0,
                     level: -12.0,
                     margin: 5.0,
+                    now: Some(-29.0),
                 },
             ),
             (
@@ -2241,6 +2247,13 @@ mod tests {
     }
 
     #[test]
+    fn hush_of_the_join_line_sets_the_time_at_a_clear_margin() {
+        let join = fixture!("join").replace("\"hush_ms\":250", "\"hush_ms\":400");
+        let ear = Ear::new(read_join(&join).unwrap());
+        assert_eq!(ear.detector.clear_ms, 400);
+    }
+
+    #[test]
     fn join_line_of_the_bot_is_read() {
         let join = read_join(fixture!("join")).unwrap();
         let clear = fixture!("join").replace("wss://", "ws://");
@@ -2278,7 +2291,7 @@ mod tests {
         assert_eq!(bare.hush_ms, HUSH_CLEAR_MS);
         for (from, bad) in [
             ("250", "99"),
-            ("250", "1001"),
+            ("250", "601"),
             ("-15.0", "5.0"),
             ("-15.0", "-41.0"),
             ("8000", "1999"),
@@ -2318,6 +2331,7 @@ mod tests {
             (fixture!("cue"), Command::Cue(Tone::Working)),
             (fixture!("cue_failed"), Command::Cue(Tone::Failed)),
             (fixture!("cue_notice"), Command::Cue(Tone::Notice)),
+            (fixture!("cue_done"), Command::Cue(Tone::Follow)),
             (r#"{"cue":"other"}"#, Command::Other),
             (fixture!("hush"), Command::Hush),
             (

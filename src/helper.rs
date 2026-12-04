@@ -52,6 +52,8 @@ pub enum Tone {
     Failed,
     /// A line of the bot follows, not of the agent
     Notice,
+    /// A step that the call announced is done
+    Done,
 }
 
 /// What the helper does with the music.
@@ -103,6 +105,7 @@ impl Command {
             Self::Cue(Tone::Working) => json!({"cue": "working"}),
             Self::Cue(Tone::Failed) => json!({"cue": "failed"}),
             Self::Cue(Tone::Notice) => json!({"cue": "notice"}),
+            Self::Cue(Tone::Done) => json!({"cue": "done"}),
             Self::Music(Music::Play(path)) => json!({"music": path}),
             Self::Music(Music::Pause) => json!({"music": "pause"}),
             Self::Music(Music::Resume) => json!({"music": "resume"}),
@@ -176,6 +179,9 @@ pub enum Event {
         level: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         margin: Option<f64>,
+        /// While it played ducked, the gate of what it played then, in dB
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        now: Option<f64>,
     },
     /// In keyword mode, asleep, he spoke over it long enough that it
     /// stopped what it played, dropped what waited and paused the music, as
@@ -291,7 +297,7 @@ pub const KEYWORD_THRESHOLD: f64 = 0.25;
 /// plays, by default, and the bounds of that
 pub const HUSH: Duration = Duration::from_millis(250);
 pub const HUSH_MIN: Duration = Duration::from_millis(100);
-pub const HUSH_MAX: Duration = Duration::from_secs(1);
+pub const HUSH_MAX: Duration = Duration::from_millis(600);
 
 /// What the bot needs to join a call.
 pub struct Calls {
@@ -492,6 +498,7 @@ mod tests {
         helper.send(&Command::Cue(Tone::Working)).expect("sent");
         helper.send(&Command::Cue(Tone::Failed)).expect("sent");
         helper.send(&Command::Cue(Tone::Notice)).expect("sent");
+        helper.send(&Command::Cue(Tone::Done)).expect("sent");
         helper
             .send(&Command::Music(Music::Play("/d/music-1.wav".into())))
             .expect("sent");
@@ -512,7 +519,7 @@ mod tests {
         assert!(!helper.running());
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut got = Vec::new();
-        while got.len() < 15 && Instant::now() < deadline {
+        while got.len() < 16 && Instant::now() < deadline {
             got.extend(helper.lines());
             thread::sleep(Duration::from_millis(10));
         }
@@ -522,6 +529,7 @@ mod tests {
             "cue",
             "cue_failed",
             "cue_notice",
+            "cue_done",
             "music",
             "music_pause",
             "music_resume",
@@ -579,16 +587,6 @@ mod tests {
             ("lost", Event::Lost),
             ("barge_in", Event::BargeIn),
             (
-                "hushed",
-                Event::Hushed {
-                    voiced: Some(610),
-                    coupling: Some(-15.0),
-                    gate: Some(-17.0),
-                    level: Some(-12.0),
-                    margin: Some(5.0),
-                },
-            ),
-            (
                 "said",
                 Event::Said {
                     path: "/d/say-1.wav".into(),
@@ -643,6 +641,20 @@ mod tests {
             let read: Event = serde_json::from_str(&fixture(name)).expect(name);
             assert_eq!(read, event, "{name}");
         }
+    }
+
+    #[test]
+    fn hushed_line_of_the_helper_is_read() {
+        let hushed = Event::Hushed {
+            voiced: Some(610),
+            coupling: Some(-15.0),
+            gate: Some(-17.0),
+            level: Some(-12.0),
+            margin: Some(5.0),
+            now: Some(-29.0),
+        };
+        let read: Event = serde_json::from_str(&fixture("hushed")).expect("hushed");
+        assert_eq!(read, hushed);
     }
 
     #[test]

@@ -225,7 +225,9 @@ impl Bot {
             since: now,
         };
         if let Some(since) = joined.music.as_ref().and_then(playing_since) {
-            joined.played.push((since, now + ECHO_AFTER.as_secs_f64()));
+            joined
+                .played
+                .push((since, now + ECHO_AFTER.as_secs_f64(), true));
         }
         if let Some(old) = joined.music.replace(song) {
             self.remove_music(&old.file);
@@ -299,7 +301,7 @@ impl Bot {
         };
         if !song.paused {
             joined.music_until = now + ECHO_AFTER.as_secs_f64();
-            joined.played.push((song.since, joined.music_until));
+            joined.played.push((song.since, joined.music_until, true));
         }
         self.remove_music(&song.file);
     }
@@ -316,7 +318,7 @@ impl Bot {
         };
         if paused && !song.paused {
             joined.music_until = now + ECHO_AFTER.as_secs_f64();
-            joined.played.push((song.since, joined.music_until));
+            joined.played.push((song.since, joined.music_until, false));
         } else if !paused && song.paused {
             song.since = now;
         }

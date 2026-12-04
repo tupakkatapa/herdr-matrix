@@ -143,14 +143,16 @@ pub(super) fn strip_heard(
 /// it played
 const WAKE_ECHO: Duration = Duration::from_millis(1500);
 
-/// True when `at`, the time of a wake, is in a span of `outputs`, or
-/// `WAKE_ECHO` after the bot stopped playing it, `ECHO_AFTER` before the
-/// end of the span.
-fn echo_woke(outputs: &[(f64, f64)], at: f64) -> bool {
-    let after = WAKE_ECHO.as_secs_f64() - ECHO_AFTER.as_secs_f64();
-    outputs
-        .iter()
-        .any(|&(start, end)| start <= at && at <= end + after)
+/// True when `at`, the time of a wake, is in a span of `spans` while the
+/// bot played it, or `WAKE_ECHO` after the end of one that played to its
+/// end; each span ends `ECHO_AFTER` after the bot stopped. One that
+/// stopped for his speech, and the sleep, have only the helper's tail.
+fn echo_woke(spans: &[(f64, f64, bool)], at: f64) -> bool {
+    let echo = ECHO_AFTER.as_secs_f64();
+    spans.iter().any(|&(start, end, whole)| {
+        let after = if whole { WAKE_ECHO.as_secs_f64() } else { 0.0 };
+        start <= at && at <= end - echo + after
+    })
 }
 
 /// True for a line of the helper on the window of keyword mode.
@@ -264,7 +266,8 @@ impl Bot {
     /// the owner's keyword starts: it opens no span, as the spotter does
     /// not hear while the call plays. A wake on what a call played, or on
     /// its echo, is no keyword of the owner: the call sleeps again at once,
-    /// and what it heard until then is dropped.
+    /// and what it heard until then is dropped. So is a wake without a time
+    /// up to now.
     pub(super) fn window_line(&mut self, room: &str, at: &str, event: &Event) {
         if let Event::SpotterFailed { message } = event {
             self.log(&format!("{at} call spotter failed: {message}"));
@@ -273,14 +276,15 @@ impl Bot {
         }
         let now = self.now();
         let echo = match event {
-            Event::Woke { at } => echo_woke(&self.outputs(), stamp(*at, now).unwrap_or(now)),
+            Event::Woke { at } => stamp(*at, now).is_none_or(|at| echo_woke(&self.spans(), at)),
             _ => false,
         };
         if let Some(joined) = self.rtc.joined.get_mut(room) {
             joined.window.woke = matches!(event, Event::Woke { .. }) && !echo;
             joined.window.echo = echo;
             if !matches!(event, Event::Woke { .. }) {
-                joined.plays(now, now + CUE_LONGEST.as_secs_f64());
+                let until = now + CUE_LONGEST.as_secs_f64() + ECHO_AFTER.as_secs_f64();
+                joined.played.push((now, until, false));
             }
         }
         if echo {
@@ -552,6 +556,15 @@ impl Bot {
     /// The turn of the agent in `pane` ended on what the calls said of it
     /// already: a call that said all of it to a prompt of the window opens
     /// the window, as [`Bot::answer_said`] does.
+    pub(in crate::bot) fn window_follows(&self, pane: &str) -> bool {
+        self.call_mode() == Listen::Keyword
+            && self
+                .rtc
+                .joined
+                .values()
+                .any(|joined| joined.window.asked.contains(pane))
+    }
+
     pub(in crate::bot) fn answer_heard(&mut self, pane: &str) {
         let of = Of::Answer(pane.to_owned());
         let rooms: Vec<String> = self.rtc.joined.keys().cloned().collect();

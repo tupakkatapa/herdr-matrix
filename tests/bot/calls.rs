@@ -2297,7 +2297,7 @@ fn shutdown_waits_5_s_at_most_for_whisper_to_hear_the_last_words() {
 
 /// The owner said a prompt in the call: whisper takes 0.6 s and the voice
 /// 0.4 s a sentence.
-fn timed_call_turn() -> T {
+fn timed_call_turn() -> (T, Rc<RefCell<Rtc>>) {
     let (mut t, rtc) = in_call();
     let clock = t.clock.clone();
     t.hear_by(Box::new(move |_, _| {
@@ -2330,12 +2330,75 @@ fn timed_call_turn() -> T {
     t.advance(0.1);
     t.sync();
     assert_eq!(t.prompts().len(), 1);
-    t
+    (t, rtc)
+}
+
+#[test]
+fn journal_times_a_held_answer_once_it_goes_to_the_helper() {
+    let (mut t, rtc) = timed_call_turn();
+    t.set("wA:p1", "working");
+    t.advance(1.0);
+    t.poll();
+    rtc.borrow_mut().lines.push(fixture("speaking"));
+    t.sync();
+    t.said("wA:p1", &[("u2", "All tests pass.")], None);
+    t.advance(1.0);
+    t.poll();
+    t.set("wA:p1", "idle");
+    t.advance(0.5);
+    t.clear_log();
+    t.poll();
+    let turn = |t: &T| {
+        t.log_lines()
+            .into_iter()
+            .find(|l| l.contains(" call turn: "))
+    };
+    assert_eq!(turn(&t), None, "the answer waits");
+    rtc.borrow_mut().lines.push(fixture("lost"));
+    t.advance(0.5);
+    t.sync();
+    t.bot.call_step();
+    let line = turn(&t).expect("a call turn line");
+    assert!(
+        line.contains(" sound=3650 answer=3650 total=5150"),
+        "{line}"
+    );
+}
+
+#[test]
+fn sentence_of_the_turn_before_is_not_the_first_sound_of_the_next() {
+    let (mut t, rtc) = in_call();
+    voice_thread(&mut t, 1.0);
+    heard(&mut t, &rtc, 1, "run the tests");
+    let long = format!("{SENTENCES}\n{SENTENCES}\n{SENTENCES}");
+    answers(&mut t, &[("u2", &long)]);
+    step(&mut t, 1.0);
+    assert_eq!(says(&rtc).len(), 1);
+    // He asks again while the call still says the answer before
+    hear(&mut t, &rtc, 2, "and the docs");
+    step(&mut t, 1.0);
+    t.clear_log();
+    answers(&mut t, &[("u3", "Done.")]);
+    for _ in 0..12 {
+        step(&mut t, 1.0);
+    }
+    let line = t
+        .log_lines()
+        .into_iter()
+        .find(|l| l.contains(" call turn: "))
+        .expect("a call turn line");
+    let stage = |name: &str| {
+        line.split(' ')
+            .find_map(|w| w.strip_prefix(&format!("{name}=")))
+            .map(str::to_owned)
+    };
+    assert_eq!(stage("sound"), stage("answer"), "{line}");
+    assert_ne!(stage("first").as_deref(), Some("-"), "{line}");
 }
 
 #[test]
 fn journal_times_each_stage_of_a_call_turn() {
-    let mut t = timed_call_turn();
+    let (mut t, _) = timed_call_turn();
     t.set("wA:p1", "working");
     t.advance(1.0);
     t.poll();
@@ -2359,7 +2422,7 @@ fn journal_times_each_stage_of_a_call_turn() {
 
 #[test]
 fn journal_times_the_first_sound_at_the_progress_the_call_said() {
-    let mut t = timed_call_turn();
+    let (mut t, _) = timed_call_turn();
     t.set("wA:p1", "working");
     t.advance(1.0);
     t.poll();
@@ -2389,7 +2452,7 @@ fn journal_times_the_first_sound_at_the_progress_the_call_said() {
 
 #[test]
 fn journal_times_sure_from_a_stop_after_the_agent_took_the_prompt() {
-    let mut t = timed_call_turn();
+    let (mut t, _) = timed_call_turn();
     // herdr still shows the agent idle, and the record shows the turn before
     t.advance(0.5);
     t.poll();
@@ -3002,6 +3065,14 @@ fn turn_that_ends_on_the_progress_the_call_said_says_nothing_more() {
     assert_eq!(texts(&said.borrow()), ["Let me run them."]);
     assert_eq!(t.new_msgs(), Vec::<String>::new());
     assert!(t.bot.state().pending.is_empty());
+    // The announced step ends with the soft note
+    let done = json!({"cue": "done"});
+    assert_eq!(
+        rtc.borrow().sent.last(),
+        Some(&done),
+        "{:?}",
+        rtc.borrow().sent
+    );
 }
 
 #[test]
@@ -3026,6 +3097,13 @@ fn message_said_after_the_hold_that_ends_the_turn_is_said_once() {
         ["\u{1F5E3}\u{FE0F} run the tests", "All pass.", "All pass."]
     );
     assert!(t.bot.state().pending.is_empty());
+    // It was the answer: no note
+    let done = json!({"cue": "done"});
+    assert!(
+        !rtc.borrow().sent.contains(&done),
+        "{:?}",
+        rtc.borrow().sent
+    );
 }
 
 #[test]
@@ -3319,7 +3397,7 @@ fn speech_the_helper_hushed_drops_the_rest_of_the_answer_once_heard() {
     rtc.borrow_mut().lines.extend(lines);
     t.sync();
     let hushed = format!(
-        "{} call hushed 610 coupling=-15.0 gate=-17.0 level=-12.0 margin=5.0",
+        "{} call hushed 610 coupling=-15.0 gate=-17.0 now=-29.0 level=-12.0 margin=5.0",
         t.room
     );
     assert!(t.log_lines().contains(&hushed), "{:?}", t.log_lines());
@@ -4395,6 +4473,49 @@ fn slash_command_that_began_before_the_call_stays_text() {
     t.event_in(None, member("PHONE", &element()));
     assert_eq!(t.bot.state().pending["wA:p1"].call, InCall::No);
     assert_eq!(texts(&said.borrow()), ["Hello. You talk to repo-wA."]);
+}
+
+#[test]
+fn choice_of_a_turn_the_bot_did_not_deliver_is_not_read_out() {
+    let (mut t, rtc) = in_call();
+    let said = voice(&mut t);
+    t.start = t.matrix.sent().len();
+    t.go_away();
+    asks(&mut t, Some(fruit()));
+    t.sync();
+    assert!(
+        t.new_msgs().iter().any(|m| m.contains("Pick a fruit")),
+        "{:?}",
+        t.new_msgs()
+    );
+    assert!(said.borrow().is_empty(), "{:?}", texts(&said.borrow()));
+    assert_eq!(plays(&rtc), Vec::<Value>::new());
+    // At a join too
+    let mut t = T::new();
+    let said = voice(&mut t);
+    ready(&mut t);
+    t.go_away();
+    asks(&mut t, None);
+    calls_on(&mut t, SERVICE);
+    t.event_in(None, member("PHONE", &element()));
+    assert!(
+        !texts(&said.borrow()).iter().any(|s| READ_OUT.contains(s)),
+        "{:?}",
+        texts(&said.borrow())
+    );
+}
+
+#[test]
+fn choice_of_a_call_turn_is_read_out() {
+    let (mut t, rtc) = in_call();
+    let said = voice(&mut t);
+    heard(&mut t, &rtc, 1, "pick a fruit");
+    asks(&mut t, Some(fruit()));
+    assert!(
+        texts(&said.borrow()).contains(&"Pick a fruit? One. Apple. Two. Pear."),
+        "{:?}",
+        texts(&said.borrow())
+    );
 }
 
 #[test]

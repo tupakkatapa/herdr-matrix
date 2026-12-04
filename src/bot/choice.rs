@@ -149,6 +149,13 @@ impl Bot {
         Ok(fingerprint(&self.shown_now(a, turn)?.value()))
     }
 
+    /// True when the bot delivered the turn of the agent in `pane`: one
+    /// under way, or one that stopped on a choice. Only such a turn's
+    /// choice comes into a call.
+    pub(super) fn bot_turn(&self, pane: &str) -> bool {
+        self.state.pending.contains_key(pane) || self.choice_turns.contains_key(pane)
+    }
+
     /// The question an agent waits on, or its screen for any other choice;
     /// a reaction to this message answers it. Remembers what it showed, so
     /// an answer goes only to that choice. What a call hears of it.
@@ -194,10 +201,12 @@ impl Bot {
                 how,
             )?,
         };
-        if how.chat.is_some()
-            || self
-                .attached(how.agents)
-                .is_some_and(|x| x.pane_id == a.pane_id)
+        let ours = self.bot_turn(&a.pane_id);
+        if ours
+            && (how.chat.is_some()
+                || self
+                    .attached(how.agents)
+                    .is_some_and(|x| x.pane_id == a.pane_id))
         {
             self.call_say(how.chat, &shown.read_out(), &Of::Bot);
         }

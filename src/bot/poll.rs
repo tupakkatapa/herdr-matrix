@@ -677,6 +677,9 @@ impl Bot {
                 if said_now || held.is_some_and(|(_, at)| due(now, at, HOLD)) {
                     self.flush(a, agents, chat)?;
                 }
+                if said_now && self.waiting(pane).progress.said_first.is_some() {
+                    self.waiting(pane).progress.announced = true;
+                }
                 return Ok(false);
             }
             // A record not read this time cannot tell what the agent asks
@@ -796,7 +799,11 @@ impl Bot {
                 Call::Now | Call::Never => {}
             }
             if said {
+                let window = bot.window_follows(pane);
                 bot.answer_heard(pane);
+                if waiting.progress.announced && !window {
+                    bot.call_done(chat);
+                }
             }
             match route.chat {
                 Show::Hidden => {}

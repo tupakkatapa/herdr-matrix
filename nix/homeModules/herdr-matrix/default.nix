@@ -814,15 +814,17 @@ in
             Speech over the bot stops it only when it is 10 dB louder than that echo.
             Lower it when the bot does not stop as you speak over it; raise it when it stops on its own voice.
             The journal line `call hushed` shows the `gate` and the `level` of each stop, to tune it.
+            Set too low, the bot stops on its own voice: watch `margin=` in the journal.
           '';
         };
         hush = lib.mkOption {
-          type = lib.types.numbers.between 0.1 1;
+          type = lib.types.numbers.between 0.1 0.6;
           default = 0.25;
           description = ''
             How long, in seconds, the owner's speech 10 dB or more over the echo gate of `echoCoupling` takes to stop the bot in a call.
             Speech just over the gate takes 0.6 s, and speech between the two a time on a straight line between them.
             The journal line `call hushed` shows the `margin` of each stop.
+            With `echoCoupling` set too low, the bot stops on its own voice: watch `margin=` in the journal.
           '';
         };
         followUp = lib.mkOption {

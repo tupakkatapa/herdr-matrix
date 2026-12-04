@@ -352,7 +352,7 @@ fn turn_of_the_window_that_ends_unsaid_opens_no_window_later() {
 #[test]
 fn window_lines_go_to_the_journal() {
     let (mut t, rtc) = in_keyword_call();
-    rtc.borrow_mut().lines.push(fixture("woke"));
+    rtc.borrow_mut().lines.push(woke_at(t.now()));
     rtc.borrow_mut().lines.push(fixture("slept"));
     t.sync();
     let room = t.room.clone();
@@ -845,7 +845,7 @@ fn keyword_is_taken_off_words_heard_after_the_hang_up() {
     assert_eq!(t.prompts(), ["run the tests."]);
     // The name alone right after the wake
     let (mut t, rtc) = in_keyword_call();
-    rtc.borrow_mut().lines.push(fixture("woke"));
+    rtc.borrow_mut().lines.push(woke_at(t.now()));
     t.sync();
     t.hearing_takes(2.0);
     hear(&mut t, &rtc, 1, "Hi Nora, run the tests.");
@@ -878,7 +878,7 @@ fn end_phrase_at_the_hang_up_reaches_no_agent() {
 #[test]
 fn misheard_keyword_right_after_the_wake_comes_off() {
     let (mut t, rtc) = in_keyword_call();
-    rtc.borrow_mut().lines.push(fixture("woke"));
+    rtc.borrow_mut().lines.push(woke_at(t.now()));
     t.sync();
     heard(&mut t, &rtc, 1, "Hi Nora, run the tests.");
     // Only the first utterance after the wake
@@ -891,7 +891,7 @@ fn wake_is_of_the_utterance_after_it_not_of_one_that_whisper_still_hears() {
     let (mut t, rtc) = in_keyword_call();
     t.hearing_takes(2.0);
     hear(&mut t, &rtc, 1, "Hi Nora, and the docs.");
-    rtc.borrow_mut().lines.push(fixture("woke"));
+    rtc.borrow_mut().lines.push(woke_at(t.now()));
     t.sync();
     hear(&mut t, &rtc, 2, "Hi Nora, run the tests.");
     for _ in 0..3 {
@@ -1078,6 +1078,69 @@ fn mode_change_after_a_wake_on_the_echo_hears_again() {
     heard(&mut t, &rtc, 2, "Run the tests.");
     let last = t.prompts().last().cloned().unwrap_or_default();
     assert!(last.ends_with(" Run the tests."), "{last}");
+}
+
+#[test]
+fn wake_right_after_he_quieted_the_call_is_heard() {
+    let (mut t, rtc) = in_keyword_call();
+    voice(&mut t);
+    t.tell("and the docs");
+    t.advance(10.0);
+    t.sync();
+    answers(&mut t, &[("u2", "Done. Ask Nora.")]);
+    assert_eq!(says(&rtc), 1, "the call says the answer");
+    t.advance(0.5);
+    rtc.borrow_mut().lines.push(fixture("quieted"));
+    t.sync();
+    let quieted = t.now();
+    t.advance(0.8);
+    rtc.borrow_mut().lines.push(woke_at(quieted + 0.8));
+    heard(&mut t, &rtc, 1, "Hey Nora, run the tests.");
+    assert!(!rtc.borrow().sent.contains(&fixture_value("sleep")));
+    let last = t.prompts().last().cloned().unwrap_or_default();
+    assert!(last.ends_with(" run the tests."), "{last}");
+}
+
+#[test]
+fn wake_after_the_late_echo_of_a_sentence_is_heard() {
+    let (mut t, rtc) = in_keyword_call();
+    let stopped = said_answer(&mut t, &rtc);
+    t.advance(1.6);
+    rtc.borrow_mut().lines.push(woke_at(stopped + 1.6));
+    heard(&mut t, &rtc, 2, "Hey Nora, run the tests.");
+    assert!(!rtc.borrow().sent.contains(&fixture_value("sleep")));
+}
+
+#[test]
+fn wake_without_a_time_it_can_use_sleeps_at_once() {
+    // No time, or a time after the bot read it
+    for line in [
+        json!({"event": "woke"}),
+        json!({"event": "woke", "at": 2e12}),
+    ] {
+        let (mut t, rtc) = in_keyword_call();
+        rtc.borrow_mut().lines.push(line.to_string());
+        hear(&mut t, &rtc, 1, "Hey Nora, run the tests.");
+        assert!(
+            rtc.borrow().sent.contains(&fixture_value("sleep")),
+            "{line}"
+        );
+        slept_for_the_bot(&rtc);
+        t.advance(3.0);
+        t.sync();
+        assert!(t.prompts().is_empty(), "{line}: {:?}", t.prompts());
+    }
+}
+
+#[test]
+fn wake_in_one_call_while_another_plays_sleeps_at_once() {
+    let (mut t, rtc, _chat) = in_two_keyword_calls();
+    // The call in the main chat plays its sleep
+    rtc.borrow_mut().aside.push((1, fixture("slept")));
+    t.sync();
+    rtc.borrow_mut().aside.push((2, woke_at(t.now())));
+    t.sync();
+    assert!(rtc.borrow().sent.contains(&fixture_value("sleep")));
 }
 
 #[test]

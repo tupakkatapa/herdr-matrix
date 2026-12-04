@@ -521,7 +521,7 @@ in
       echo-coupling-min = !(builtins.tryEval (withCall { call = call // { echoCoupling = -41; }; }).programs.herdr.matrix.call.echoCoupling).success;
       on-hush = lib.elem "\"HERDR_MATRIX_CALL_HUSH=0.250000\"" (service on).Service.Environment;
       hush-set = lib.elem "\"HERDR_MATRIX_CALL_HUSH=0.400000\"" (service (withCall { call = call // { hush = 0.4; }; })).Service.Environment;
-      hush-max = !(builtins.tryEval (withCall { call = call // { hush = 1.5; }; }).programs.herdr.matrix.call.hush).success;
+      hush-max = !(builtins.tryEval (withCall { call = call // { hush = 0.7; }; }).programs.herdr.matrix.call.hush).success;
       hush-min = !(builtins.tryEval (withCall { call = call // { hush = 0.05; }; }).programs.herdr.matrix.call.hush).success;
       silence-min = !(builtins.tryEval (withCall { call = call // { silence = 0.6; }; }).programs.herdr.matrix.call.silence).success;
       silence-max = !(builtins.tryEval (withCall { call = call // { unfinishedSilence = 11; }; }).programs.herdr.matrix.call.unfinishedSilence).success;

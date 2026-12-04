@@ -229,9 +229,10 @@ struct Joined {
     window: listen::Window,
     /// Since when the helper plays a sentence, a cue or a tone of the bot,
     /// and until when it did last, none while it does not; and when it and
-    /// the music played before, each span to the end of its echo
+    /// the music played before, each span to the end of its echo, and true
+    /// for one that played to its end, not stopped for his speech
     playing: Option<(f64, f64)>,
-    played: Vec<(f64, f64)>,
+    played: Vec<(f64, f64, bool)>,
 }
 
 /// An utterance of the owner that whisper hears: its job, its wav, its
@@ -463,6 +464,8 @@ pub(super) struct Times {
     /// and the first of the text that ends it
     sound: Option<f64>,
     answer: Option<f64>,
+    /// How many texts the call started to say before the turn
+    texts: u64,
 }
 
 /// The ms from `from` to `to`, rounded, or `-`.
@@ -541,8 +544,10 @@ impl Joined {
         let Some(saying) = self.saying.iter().find(|s| s.file == file) else {
             return;
         };
-        let ending = saying.ending;
-        if let (Of::Answer(_), Some(times)) = (&saying.of, self.turn.as_mut()) {
+        let (ending, text) = (saying.ending, saying.text);
+        if let (Of::Answer(_), Some(times)) = (&saying.of, self.turn.as_mut())
+            && text > times.texts
+        {
             times.sound.get_or_insert(now);
             if ending {
                 times.answer.get_or_insert(now);
@@ -559,31 +564,45 @@ impl Joined {
                 self.playing = Some((from, last.max(now)));
             }
             Some((from, last)) if now > last => {
-                self.played.push((from, last + ECHO_AFTER.as_secs_f64()));
+                self.played
+                    .push((from, last + ECHO_AFTER.as_secs_f64(), true));
                 self.playing = None;
             }
             _ => {}
         }
         let kept = PLAYED_KEPT.as_secs_f64();
-        self.played.retain(|(_, until)| now - until < kept);
+        self.played.retain(|(_, until, _)| now - until < kept);
+    }
+
+    /// What the helper played stopped at `now` for the owner's speech.
+    fn stopped(&mut self, now: f64) {
+        if let Some((from, _)) = self.playing.take() {
+            self.played
+                .push((from, now + ECHO_AFTER.as_secs_f64(), false));
+        }
     }
 
     /// Each span in which the bot played in the call: a sentence, a cue, a
     /// tone or the music, to the end of its echo; one that goes on ends
-    /// never.
-    fn outputs(&self) -> Vec<(f64, f64)> {
-        let playing = self.playing.map(|(from, _)| (from, f64::INFINITY));
+    /// never. True for one that played, or plays, to its end.
+    fn spans(&self) -> Vec<(f64, f64, bool)> {
+        let playing = self.playing.map(|(from, _)| (from, f64::INFINITY, true));
         let music = self
             .music
             .as_ref()
             .and_then(music::playing_since)
-            .map(|since| (since, f64::INFINITY));
+            .map(|since| (since, f64::INFINITY, true));
         self.played
             .iter()
             .copied()
             .chain(playing)
             .chain(music)
             .collect()
+    }
+
+    /// The spans of `spans`, without whether each played to its end.
+    fn outputs(&self) -> Vec<(f64, f64)> {
+        self.spans().into_iter().map(|(a, b, _)| (a, b)).collect()
     }
 
     /// Reads what the helper wrote since the last look into `unread`.
@@ -1267,7 +1286,7 @@ impl Bot {
                 self.log(&format!("error: state: {err}"));
             }
         }
-        if !self.state.asked.contains_key(&a.pane_id) {
+        if !self.state.asked.contains_key(&a.pane_id) || !self.bot_turn(&a.pane_id) {
             return;
         }
         let stopped = self.choice_turns.entry(a.pane_id.clone()).or_default();
@@ -1667,15 +1686,20 @@ impl Bot {
     /// says, of all calls and of those that ended while whisper hears
     /// them: the mode is for all calls, and one call may hear another.
     pub(super) fn outputs(&self) -> Vec<(f64, f64)> {
+        self.spans().into_iter().map(|(a, b, _)| (a, b)).collect()
+    }
+
+    /// As `outputs`, with whether each played to its end.
+    pub(super) fn spans(&self) -> Vec<(f64, f64, bool)> {
         let ended = self
             .rtc
             .orphans
             .iter()
-            .flat_map(|o| o.outputs.iter().copied());
+            .flat_map(|o| o.outputs.iter().map(|&(a, b)| (a, b, true)));
         self.rtc
             .joined
             .values()
-            .flat_map(Joined::outputs)
+            .flat_map(Joined::spans)
             .chain(ended)
             .collect()
     }
@@ -2542,6 +2566,10 @@ impl Bot {
     /// the owner spoke over it, as `event`, a `hushed` or `quieted` line,
     /// says: the journal says so, with the levels.
     fn spoken_over(&mut self, room: &str, at: &str, event: &Event) {
+        let now = self.now();
+        if let Some(joined) = self.rtc.joined.get_mut(room) {
+            joined.stopped(now);
+        }
         match *event {
             Event::Hushed {
                 voiced,
@@ -2549,10 +2577,12 @@ impl Bot {
                 gate,
                 level,
                 margin,
+                now,
             } => {
+                let db = |db: Option<f64>| db.map_or_else(|| "-".into(), |db| format!("{db:.1}"));
                 let line = hushed_line(at, "hushed", voiced, [coupling, gate, level]);
-                let margin = margin.map_or_else(|| "-".into(), |db| format!("{db:.1}"));
-                self.log(&format!("{line} margin={margin}"));
+                let line = line.replacen(" level=", &format!(" now={} level=", db(now)), 1);
+                self.log(&format!("{line} margin={}", db(margin)));
                 self.hushed(room);
             }
             Event::Quieted {
@@ -2704,21 +2734,27 @@ impl Bot {
         }
         let rooms: Vec<String> = self.rtc.joined.keys().cloned().collect();
         for room in rooms {
-            let Some(joined) = self.rtc.joined.get_mut(&room) else {
-                continue;
-            };
-            let Some(text) = joined.ending else {
-                continue;
-            };
-            if !joined
-                .saying
-                .iter()
-                .any(|s| s.text == text && s.making.is_some())
-            {
-                joined.ending = None;
-                self.log_turn(&room);
-            }
+            self.settle_turn(&room);
         }
+    }
+
+    /// Logs the times of the turn of the call in `room` once the voice
+    /// made the text that ends it, and its first sentence went to the
+    /// helper, or none of it waits to go.
+    fn settle_turn(&mut self, room: &str) {
+        let Some(joined) = self.rtc.joined.get_mut(room) else {
+            return;
+        };
+        let Some(text) = joined.ending else {
+            return;
+        };
+        let mut of_it = joined.saying.iter().filter(|s| s.text == text);
+        let unsent = joined.turn.as_ref().is_some_and(|t| t.answer.is_none());
+        if of_it.clone().any(|s| !s.made) || unsent && of_it.next().is_some() {
+            return;
+        }
+        joined.ending = None;
+        self.log_turn(room);
     }
 
     /// The voice made the sentence of the file `file` of the call in
@@ -2764,6 +2800,10 @@ impl Bot {
         if let Some(saying) = joined.saying.iter_mut().find(|s| s.file == file) {
             saying.made = true;
         }
+        if let Some(times) = joined.turn.as_mut().filter(|_| ends) {
+            let (first, all) = times.voice.unwrap_or((took, 0.0));
+            times.voice = Some((first, all + took));
+        }
         let waits = over == Some(false)
             || hush
             || joined.speaking.is_some()
@@ -2775,17 +2815,6 @@ impl Bot {
             }
         } else if !self.tell_helper(room, &Command::Say(file.to_owned())) {
             self.drop_text(room, file);
-            return;
-        }
-        if let Some(times) = self
-            .rtc
-            .joined
-            .get_mut(room)
-            .and_then(|j| j.turn.as_mut())
-            .filter(|_| ends)
-        {
-            let (first, all) = times.voice.unwrap_or((took, 0.0));
-            times.voice = Some((first, all + took));
         }
     }
 
@@ -2906,8 +2935,15 @@ impl Bot {
             return;
         };
         let mut times = std::mem::take(&mut joined.hearing);
-        (times.asked, times.delivered) = (asked, now);
-        joined.turn = Some(times);
+        (times.asked, times.delivered, times.texts) = (asked, now, joined.texts);
+        let room = self.call_room(chat);
+        if let Some(room) = &room {
+            self.log_turn(room);
+        }
+        if let Some(joined) = room.and_then(|room| self.rtc.joined.get_mut(&room)) {
+            joined.ending = None;
+            joined.turn = Some(times);
+        }
     }
 
     /// Marks the times of the turn of the call in the room of `chat`, now.
@@ -3095,6 +3131,7 @@ impl Bot {
                 Command::Say(file) => {
                     joined.plays(now, now);
                     joined.sounds(file, now);
+                    self.settle_turn(room);
                 }
                 Command::Cue(_) | Command::Follow => {
                     joined.plays(now, now + CUE_LONGEST.as_secs_f64());
@@ -3233,6 +3270,15 @@ impl Bot {
         let prompt = self.turn(a).prompt;
         if prompt.is_some() && prompt != before {
             self.call_unmute(&a.pane_id);
+        }
+    }
+
+    /// Plays the soft note that a turn is done in the call in the room of
+    /// `chat`, if the bot is in one: the step that the call announced
+    /// ended with no answer to say.
+    pub(super) fn call_done(&mut self, chat: Option<&Chat>) {
+        if let Some(room) = self.call_room(chat) {
+            self.tell_helper(&room, &Command::Cue(Tone::Done));
         }
     }
 
@@ -3429,15 +3475,11 @@ impl Bot {
         }
         if ends {
             match self.rtc.joined.get_mut(&room) {
-                Some(joined)
-                    if joined
-                        .saying
-                        .iter()
-                        .any(|s| s.text == number && s.making.is_some()) =>
-                {
+                Some(joined) => {
                     joined.ending = Some(number);
+                    self.settle_turn(&room);
                 }
-                _ => self.log_turn(&room),
+                None => self.log_turn(&room),
             }
         }
         Some(told)

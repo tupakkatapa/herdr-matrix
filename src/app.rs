@@ -1085,7 +1085,7 @@ mod tests {
     }
 
     #[test]
-    fn call_hush_is_seconds_from_a_tenth_to_one() {
+    fn call_hush_is_seconds_from_a_tenth_to_six_tenths() {
         let dir = TempDir::new();
         let hush = |secs: &str| {
             let env = env(dir.path(), &[("HERDR_MATRIX_CALL_HUSH", secs.into())]);
@@ -1095,12 +1095,12 @@ mod tests {
         };
         assert_eq!(hush(""), Ok(Duration::from_millis(250)));
         assert_eq!(hush("0.400000"), Ok(Duration::from_millis(400)));
-        assert_eq!(hush("1"), Ok(Duration::from_secs(1)));
+        assert_eq!(hush("0.6"), Ok(Duration::from_millis(600)));
         assert_eq!(
-            hush("1.5"),
-            Err("HERDR_MATRIX_CALL_HUSH 1.5 is not seconds from 0.1 to 1".into())
+            hush("0.7"),
+            Err("HERDR_MATRIX_CALL_HUSH 0.7 is not seconds from 0.1 to 0.6".into())
         );
-        for bad in ["0.05", "NaN", "soon"] {
+        for bad in ["0.05", "1", "NaN", "soon"] {
             assert!(hush(bad).is_err(), "{bad}");
         }
     }
