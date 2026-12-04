@@ -206,7 +206,7 @@ let
         default = false;
         description = ''
           Claude Code tells the bot when a turn begins and ends, with its last message, through the hooks `UserPromptSubmit`, `Stop` and `StopFailure`. Each runs `herdr-matrix hook`, in the background, and decides nothing. The bot then ends a turn as soon as herdr reports the agent idle, without the wait for the transcript. Without an event, the bot ends the turn from the transcript, as without hooks. Only for {option}`programs.herdr.matrix.agents.<name>.kind` `"claude"`.
-          The command `herdr-matrix-agent-<name>` of a confined agent, `!new` and {option}`programs.herdr.matrix.agents.<name>.autostart` start Claude Code with `--settings` and the file of the hooks. A confined agent gets its own queue of events, `$XDG_CACHE_HOME/herdr-matrix/events/<name>`. An agent that you start by hand needs the same hooks in its settings.
+          The command `herdr-matrix-agent-<name>` of a confined agent, `!new` and {option}`programs.herdr.matrix.agents.<name>.autostart` start Claude Code with `--settings` and the file of the hooks. A confined agent gets its own queue of events, `$XDG_CACHE_HOME/herdr-matrix/events/<name>`. The bot takes these events only when it started the agent itself in its current run, with `!new` or {option}`programs.herdr.matrix.agents.<name>.autostart`; else the turns end from the transcript. An agent that you start by hand needs the same hooks in its settings.
         '';
       };
       prompts = lib.mkOption {

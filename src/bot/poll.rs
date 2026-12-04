@@ -188,7 +188,7 @@ impl Bot {
             return Ok(());
         }
         self.last_poll = Some(now);
-        self.take_hooks(&listed);
+        self.take_hooks();
         for a in listed.iter().filter(|a| panes.contains(&a.pane_id)) {
             if !self.reply(a, &listed)? {
                 continue;
@@ -238,7 +238,7 @@ impl Bot {
         if marked {
             self.save()?;
         }
-        self.take_hooks(agents);
+        self.take_hooks();
         let Some(statuses) = self.statuses.clone() else {
             self.end_unconfigured_chats()?;
             self.statuses = Some(current);

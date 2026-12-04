@@ -927,7 +927,7 @@ programs.herdr.matrix.agents.olga = {
 
 - The module writes a settings file with the hooks `UserPromptSubmit`, `Stop` and `StopFailure`. Each runs `herdr-matrix hook` in the background (`async`), so it never holds up the turn.
 - `!new` and `autostart` start the agent as `claude --settings <file>`. The command `herdr-matrix-agent-<id>` of a confined agent passes the same, and binds the agent's own queue of events, `$XDG_CACHE_HOME/herdr-matrix/events/<id>`, with `HERDR_MATRIX_EVENTS`.
-- Off, the bot starts the agent as before, and no hook runs.
+- Off, the bot starts the agent as before, no hook runs, and the bot takes no event for the agent.
 - An agent that you start by hand, outside `!new`, needs the same hooks in its own settings, such as `~/.claude/settings.json`:
 
   ```json
@@ -947,17 +947,17 @@ The command:
 - It takes three hooks: `UserPromptSubmit`, `Stop` and `StopFailure`. It ignores the others.
 - It keeps the name of the hook, `prompt_id`, and the text: the prompt of `UserPromptSubmit`, the `last_assistant_message` of `Stop` and `StopFailure`. A `StopFailure` without a message gets `API Error: <error>`.
 - It queues one event in `$XDG_CACHE_HOME/herdr-matrix/events`, for the pane that `HERDR_PANE_ID` names. In a confined agent's sandbox, the queue is the agent's own, and the queue names the agent.
-- It says nothing and exits 0, also when it fails: when the input is not JSON or is longer than 512 KiB, or when `HERDR_PANE_ID` is not set. A hook that fails cannot stop the turn of the agent.
+- It says nothing and exits 0, also when it fails: when the input is not JSON or is longer than 512 KiB, or when `HERDR_PANE_ID` is not set. It reads the input to its end, also an input that is too long. A hook that fails cannot stop the turn of the agent.
 - It never decides: it gives Claude Code no output.
 
 The bot:
 
-- It takes the events at each poll (3 s), and at each step of a call while the call waits for an answer. It keeps the events of a turn of the chat under way in the pane of the event, from the moment the bot typed its prompt. It drops the others. While no agent, or more than one, works in the folder of a confined agent, the bot empties its queue unread.
+- It takes the events at each poll (3 s), and at each step of a call while the call waits for an answer. It keeps the events of a turn of the chat under way in the pane of the event, from the moment the bot typed its prompt, when the settings of the agent in that pane have `hooks`. It drops the others. It takes the events in the queue of a confined agent only for the one pane that it started for that agent in this run, with `!new` or `autostart`, and at the time it reads them. While there is no such pane, as for an agent that you started by hand or that ran before the bot restarted, the bot empties the queue unread, and the turns of the agent end from the transcript.
 - A turn begins when a `UserPromptSubmit` holds the prompt that the bot typed. Whitespace and the lines that mark pasted text do not count. A prompt that you type at the desk does not match. A slash command and a key take no events. The journal has the line `<pane> hook begin`: the Enter landed.
 - That `UserPromptSubmit` tells the bot that the agent took the prompt, as the transcript does when it shows the prompt. A stop of herdr counts from then, and each message after it is of the turn. This holds for a prompt that went to an idle agent. A prompt that went while the agent worked or waited may wait for the turn under way: its turn begins when the transcript shows it.
 - The `Stop` or `StopFailure` with the `prompt_id` of that `UserPromptSubmit` ends the turn. The turn ends when herdr reports the agent idle, at that poll: the bot does not wait for the transcript. A held message that is not the last message goes first, as progress. A last message that the transcript shows too goes once.
 - A stop hook of your own can make the turn go on after a `Stop`. Then the newest `Stop` of the prompt counts, and each counts once. When the transcript of the turn shows its message, the transcript decides: its newest message is the answer.
-- The answer is the `last_assistant_message`. `NOOP` posts nothing. An empty one gives `Done.`. A `StopFailure` posts its error, such as `API Error: Rate limit reached`.
+- The answer is the `last_assistant_message`. `NOOP` posts nothing. A `Stop` without a message does not end the turn: the transcript ends it, as without hooks. A `StopFailure` posts its error, such as `API Error: Rate limit reached`.
 - A turn keeps its events over a choice: after your answer, its `Stop` ends it.
 - When the transcript later shows the last message that the hooks gave, the bot does not post it again.
 - Each turn without these events ends from the transcript and herdr, as without hooks: an agent without the hooks, a session started before them, a hook that failed, and `!stop`, after which Claude Code runs no `Stop`.

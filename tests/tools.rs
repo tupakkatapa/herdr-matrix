@@ -2462,8 +2462,12 @@ fn hook(cache: &Path, vars: &[(&str, &str)], input: &[u8]) -> (Option<i32>, Stri
         .stderr(Stdio::piped())
         .spawn()
         .expect("ran");
-    // A refused input closes stdin early
-    let _ = child.stdin.take().expect("stdin").write_all(input);
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(input)
+        .expect("written");
     let out = child.wait_with_output().expect("ran");
     (
         out.status.code(),
@@ -2542,6 +2546,20 @@ fn hook_command_exits_0_and_says_nothing_when_it_fails() {
     let (code, _, err) = run(&["hook", "extra"], &[], "");
     assert_eq!(code, Some(2));
     assert!(err.starts_with("usage: herdr-matrix"), "{err}");
+}
+
+#[test]
+fn hook_command_reads_a_long_input_to_its_end() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    let long = format!(
+        r#"{{"hook_event_name": "Stop", "last_assistant_message": "{}"}}"#,
+        "x".repeat(2 << 20)
+    );
+    let pane = [("HERDR_PANE_ID", "w1:p2")];
+    let silent = (Some(0), String::new(), String::new());
+    assert_eq!(hook(dir.path(), &pane, long.as_bytes()), silent);
+    assert!(!dir.path().join("herdr-matrix/events").exists());
 }
 
 #[test]

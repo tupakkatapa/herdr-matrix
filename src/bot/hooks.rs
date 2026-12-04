@@ -7,7 +7,6 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use super::Bot;
-use super::inbound::working_in;
 use crate::Result;
 use crate::herdr::{Agent, Status};
 use crate::inbox::{self, HookEvent};
@@ -41,10 +40,11 @@ pub(super) struct Hooked {
 impl Bot {
     /// The turn of the prompt `text` that went to `a` at `since`, in
     /// seconds since the epoch, takes the events of its hooks from then.
-    /// An agent of another kind than Claude Code, and a slash command,
-    /// report none.
+    /// An agent whose settings have no hooks, an agent of another kind than
+    /// Claude Code, and a slash command, report none.
     pub(super) fn hook_typed(&mut self, a: &Agent, text: &str, since: f64) {
-        if a.kind.label() != "claude" || text.starts_with('/') {
+        let hooks = self.agent_settings(a).is_some_and(|s| s.hooks.is_some());
+        if !hooks || a.kind.label() != "claude" || text.starts_with('/') {
             return;
         }
         let Some(waiting) = self.state.pending.get_mut(&a.pane_id) else {
@@ -70,10 +70,12 @@ impl Bot {
 
     /// Takes the events the hooks queued, for the turns that take them; the
     /// others are dropped, and so is an event older than the prompt of its
-    /// turn. An event of a confined agent's own queue is of the one agent
-    /// working in its folder; while no one agent works there, its queue is
-    /// emptied unread. A queue that cannot be read holds nothing.
-    pub(super) fn take_hooks(&mut self, agents: &[Agent]) {
+    /// turn. An event of a confined agent's own queue is of the one pane
+    /// that the bot started for that agent in this run, at the time the bot
+    /// reads it; while there is no such pane, its queue is emptied unread.
+    /// A queue that cannot be read holds nothing.
+    pub(super) fn take_hooks(&mut self) {
+        let now = self.now();
         let shared = self
             .deps
             .events
@@ -82,7 +84,11 @@ impl Bot {
         let confined = self.deps.agents.iter().filter_map(|s| {
             let sandbox = s.sandbox.as_ref()?;
             let dir = sandbox.events.clone()?;
-            let pane = working_in(agents, &s.cwd).ok().map(|a| a.pane_id.clone());
+            let mut started = self
+                .started_for
+                .keys()
+                .filter(|pane| self.started_in(pane, &s.cwd));
+            let pane = started.next().filter(|_| started.next().is_none()).cloned();
             Some((format!("events of {}", sandbox.id), dir, Some(pane)))
         });
         // The pane of each queue: none for the shared one, whose entries
@@ -108,6 +114,7 @@ impl Bot {
         for (mut event, pane) in taken {
             if let Some(pane) = pane {
                 event.pane = pane;
+                event.at = now;
             }
             let Some(hooked) = self
                 .hooked
@@ -125,8 +132,9 @@ impl Bot {
 
     /// The last message of the turn under way in `pane`, once its hooks
     /// report its end: the `Stop` or `StopFailure` of the prompt whose
-    /// `UserPromptSubmit` holds the prompt the bot typed. Empty when the end
-    /// names no message. That `UserPromptSubmit` begins the turn of a
+    /// `UserPromptSubmit` holds the prompt the bot typed. An end that names
+    /// no message is not sure: the record ends that turn. That
+    /// `UserPromptSubmit` begins the turn of a
     /// prompt that went to an idle agent, before the record shows it.
     ///
     /// # Errors
@@ -160,7 +168,7 @@ impl Bot {
             hooked.end = Some(text);
             hooked.applied = false;
         }
-        Ok(hooked.end.clone())
+        Ok(hooked.end.clone().filter(|text| !text.is_empty()))
     }
 
     /// Takes the `UserPromptSubmit` of the prompt the bot typed in `pane`
@@ -204,7 +212,7 @@ impl Bot {
                 .as_deref()
                 .is_some_and(|last| same(last, &text))
             || ours.iter().any(|(_, t)| same(t, &text));
-        if text.is_empty() || shown {
+        if shown {
             return self.save();
         }
         self.flush(a, agents, chat)?;

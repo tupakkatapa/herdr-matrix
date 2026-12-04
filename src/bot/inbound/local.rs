@@ -688,10 +688,7 @@ fn addressee<'a>(prompt: &Prompt, agents: &'a [Agent]) -> std::result::Result<&'
 }
 
 /// The one agent working in `dir`, a trailing `/` aside; else how many do.
-pub(in crate::bot) fn working_in<'a>(
-    agents: &'a [Agent],
-    dir: &str,
-) -> std::result::Result<&'a Agent, usize> {
+fn working_in<'a>(agents: &'a [Agent], dir: &str) -> std::result::Result<&'a Agent, usize> {
     let matches: Vec<&Agent> = agents
         .iter()
         .filter(|a| a.cwd.as_deref().is_some_and(|cwd| same_dir(cwd, dir)))

@@ -818,6 +818,8 @@ pub fn queue_hook(
     let mut data = Vec::new();
     input.take(HOOK_MAX + 1).read_to_end(&mut data)?;
     if data.len() as u64 > HOOK_MAX {
+        // Claude Code writes the whole input; a closed pipe would fail it
+        std::io::copy(input, &mut std::io::sink())?;
         return Err(Error::Refused(format!(
             "the input of the hook is longer than {} KiB",
             HOOK_MAX >> 10
