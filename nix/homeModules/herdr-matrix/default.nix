@@ -593,14 +593,21 @@ let
     inherit (cfg.matrix.speak) threads;
     # The model loads as the server starts, so a backend that cannot run it fails there
     lazy_load = false;
-    models = [{
-      id = "phonon";
-      family = "gradium_phonon";
-      path = modelPath cfg.matrix.speak.model;
-      task = "tts";
-      mode = "offline";
-      default_request_options.voice_embedding_file = modelPath cfg.matrix.speak.voice;
-    }];
+    # One model per mode, of one file: a call streams its first sentence,
+    # and the rest comes whole, as fast as offline makes it
+    models =
+      let
+        phonon = {
+          family = "gradium_phonon";
+          path = modelPath cfg.matrix.speak.model;
+          task = "tts";
+          default_request_options.voice_embedding_file = modelPath cfg.matrix.speak.voice;
+        };
+      in
+      [
+        (phonon // { id = "phonon"; mode = "offline"; })
+        (phonon // { id = "phonon-stream"; mode = "streaming"; })
+      ];
   });
   speakServer = pkgs.writeShellScript "herdr-matrix-speak" ''
     set -u

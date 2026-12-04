@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use herdr_matrix::bot::{Bot, Deps};
+use herdr_matrix::bot::{Bot, Deps, Sentence};
 use herdr_matrix::helper::{
     Calls, Command, ECHO_COUPLING, FOLLOW_UP, HUSH, Helper, KEYWORD_THRESHOLD, Keepalive, SILENCE,
     UNFINISHED_SILENCE,
@@ -247,7 +247,7 @@ fn calls(s: &S, deps: &mut Deps, wake: &mpsc::Sender<()>) {
     });
     deps.voice = Some(Box::new(Worker::spawn(
         wake.clone(),
-        || |sentence: String| (Ok((sentence.into_bytes(), 1000)), 0.0),
+        || |(sentence, _): Sentence| (Ok((sentence.into_bytes(), 1000)), 0.0),
         |why| (Err(Error::Tool(why)), 0.0),
     )));
 }

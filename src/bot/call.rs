@@ -365,14 +365,17 @@ struct Saying {
     file: PathBuf,
     sentence: String,
     made: bool,
+    /// True once its file holds audio, also while the voice streams into
+    /// it
+    audio: bool,
     /// The job of the voice that makes it, while it does
     making: Option<u64>,
     of: Of,
     /// The number of the text it is of, in the call
     text: u64,
-    /// For a sentence that goes to the helper once made: true when its
-    /// text ends the turn, false for progress. None for one that waits in
-    /// `held`
+    /// For a sentence that goes to the helper once it has audio: true when
+    /// its text ends the turn, false for progress. None for one that waits
+    /// in `held`
     ends: Option<bool>,
     /// True when its text ends the turn, also while it waits
     ending: bool,
@@ -458,7 +461,8 @@ pub(super) struct Times {
     pub(super) first: Option<f64>,
     pub(super) stopped: Option<f64>,
     pub(super) ended: Option<f64>,
-    /// How long the voice took for the first sentence, and for all
+    /// How long the voice took for the first sentence, to its first audio
+    /// when it streams, and for all
     voice: Option<(f64, f64)>,
     /// When the first sentence of a text of the turn went to the helper,
     /// and the first of the text that ends it
@@ -2438,11 +2442,11 @@ impl Bot {
             Over::Hushed { texts, .. } => joined
                 .saying
                 .iter()
-                .find(|s| s.made && texts.contains(&s.text)),
+                .find(|s| s.audio && texts.contains(&s.text)),
             _ => joined
                 .saying
                 .iter()
-                .find(|s| s.made && !joined.held.contains(&s.file)),
+                .find(|s| s.audio && !joined.held.contains(&s.file)),
         }
         .map(|s| &s.sentence);
         let echo = joined.echo.1.iter().filter(|_| end <= joined.echo.0);
@@ -2554,7 +2558,7 @@ impl Bot {
                 joined
                     .saying
                     .iter()
-                    .filter(|s| s.made && !joined.held.contains(&s.file))
+                    .filter(|s| s.audio && !joined.held.contains(&s.file))
                     .map(|s| s.text),
             );
             texts.dedup();
@@ -2656,9 +2660,9 @@ impl Bot {
 
     /// Gives the helper of the call in `room` the files to say that wait,
     /// in order, once the owner does not speak and what he said did not
-    /// drop them. The voice makes the sentences not made yet, and the files
-    /// after one wait until it is made. One it does not make or take goes
-    /// to the chat with its answer.
+    /// drop them. The voice makes the sentences that have no audio yet, and
+    /// the files after one wait until it has some. One it does not make or
+    /// take goes to the chat with its answer.
     fn say_held(&mut self, room: &str) {
         loop {
             let Some(joined) = self.rtc.joined.get(room) else {
@@ -2674,7 +2678,7 @@ impl Bot {
                 self.unhold(room, &file);
                 continue;
             };
-            if !saying.made {
+            if !saying.audio {
                 if saying.making.is_none() {
                     self.voice_start(room, &file);
                     self.take_made();
@@ -2684,7 +2688,7 @@ impl Bot {
                     .joined
                     .get(room)
                     .and_then(|j| j.saying.iter().find(|s| s.file == file))
-                    .map(|s| s.made);
+                    .map(|s| s.audio);
                 match made {
                     Some(true) => {}
                     Some(false) => return,
@@ -2706,16 +2710,18 @@ impl Bot {
     }
 
     /// Starts the voice on the sentence of the file `file` of the call in
-    /// `room`; without a voice, the sentence cannot be said.
+    /// `room`; without a voice, the sentence cannot be said. The first
+    /// sentence that the call is to say streams into its file, so that it
+    /// plays as the voice makes it; the voice makes the others while it
+    /// plays.
     fn voice_start(&mut self, room: &str, file: &Path) {
         self.rtc.jobs += 1;
         let id = self.rtc.jobs;
-        let Some(saying) = self
-            .rtc
-            .joined
-            .get_mut(room)
-            .and_then(|j| j.saying.iter_mut().find(|s| s.file == file))
-        else {
+        let Some(joined) = self.rtc.joined.get_mut(room) else {
+            return;
+        };
+        let first = joined.saying.first().is_some_and(|s| s.file == file);
+        let Some(saying) = joined.saying.iter_mut().find(|s| s.file == file) else {
             return;
         };
         let Some(voice) = self.deps.voice.as_mut() else {
@@ -2723,25 +2729,34 @@ impl Bot {
             return;
         };
         saying.making = Some(id);
-        voice.start(id, saying.sentence.clone());
+        let stream = first.then(|| file.to_owned());
+        voice.start(id, (saying.sentence.clone(), stream));
     }
 
-    /// Acts on the sentences that the voice made since the last look, in
-    /// order: one whose file went is dropped. Then logs the times of each
-    /// turn whose last text the voice made.
+    /// Acts on the sentences that the voice began to stream, then on those
+    /// it made, since the last look, in order: one whose file went is
+    /// dropped. Then logs the times of each turn whose last text the voice
+    /// made.
     fn take_made(&mut self) {
-        let made: Vec<(u64, Spoken)> = self
+        let (made, begun) = self
             .deps
             .voice
             .as_mut()
-            .map(|voice| voice.done())
+            .map(|voice| (voice.done(), voice.begun()))
             .unwrap_or_default();
-        for (id, spoken) in made {
-            let found = self.rtc.joined.iter().find_map(|(room, joined)| {
+        let making = |bot: &Self, id: u64| {
+            bot.rtc.joined.iter().find_map(|(room, joined)| {
                 let saying = joined.saying.iter().find(|s| s.making == Some(id))?;
                 Some((room.clone(), saying.file.clone()))
-            });
-            if let Some((room, file)) = found {
+            })
+        };
+        for (id, took) in begun {
+            if let Some((room, file)) = making(self, id) {
+                self.voice_begun(&room, &file, took);
+            }
+        }
+        for (id, spoken) in made {
+            if let Some((room, file)) = making(self, id) {
                 self.made(&room, &file, spoken);
             }
         }
@@ -2770,11 +2785,42 @@ impl Bot {
         self.log_turn(room);
     }
 
+    /// The file `file` of the call in `room` holds the first audio of its
+    /// sentence, `took` seconds after the voice started on it, and grows
+    /// while the voice makes the rest: it goes on as a made one does.
+    fn voice_begun(&mut self, room: &str, file: &Path, took: f64) {
+        let Some(joined) = self.rtc.joined.get_mut(room) else {
+            return;
+        };
+        let Some(saying) = joined.saying.iter_mut().find(|s| s.file == file) else {
+            return;
+        };
+        saying.audio = true;
+        let Some(ends) = saying.ends else {
+            return;
+        };
+        let over = self.helper_unread(room);
+        if over == Some(true) {
+            self.drop_text(room, file);
+            return;
+        }
+        if let Some(times) = self
+            .rtc
+            .joined
+            .get_mut(room)
+            .and_then(|joined| joined.turn.as_mut())
+            .filter(|_| ends)
+        {
+            times.voice.get_or_insert((took, 0.0));
+        }
+        self.offer(room, file, over);
+    }
+
     /// The voice made the sentence of the file `file` of the call in
     /// `room`, as `spoken` holds it, or failed. A sentence that waits in
-    /// `held` is written; a failure is logged. Another goes to the helper unless someone beside the owner is
-    /// in the call, the owner speaks, a hush waits, or a file waits before
-    /// it: then it waits too. A failure drops the rest of its text.
+    /// `held` is written; a failure is logged. Another goes to the helper
+    /// as `offer` says. A failure drops the rest of its text, and stops the
+    /// helper on a sentence that went to it as the voice streamed it.
     fn made(&mut self, room: &str, file: &Path, (spoken, took): Spoken) {
         let Some(joined) = self.rtc.joined.get_mut(room) else {
             return;
@@ -2784,9 +2830,18 @@ impl Bot {
             return;
         };
         saying.making = None;
+        let streamed = saying.audio;
+        // The voice streamed into the file: there is no wav to write
+        let write = |spoken: Result<(Vec<u8>, u64)>| {
+            if streamed {
+                spoken.map(|_| ())
+            } else {
+                spoken.and_then(|(wav, _)| write_new(file, &wav))
+            }
+        };
         let Some(ends) = saying.ends else {
-            match spoken.and_then(|(wav, _)| write_new(file, &wav)) {
-                Ok(()) => saying.made = true,
+            match write(spoken) {
+                Ok(()) => (saying.made, saying.audio) = (true, true),
                 Err(err) => {
                     let at = self.call_at(room);
                     self.log(&format!("error: {at} call say: {err}"));
@@ -2795,28 +2850,54 @@ impl Bot {
             }
             return;
         };
-        let over = self.helper_unread(room);
+        let over = if streamed {
+            None
+        } else {
+            self.helper_unread(room)
+        };
         if over == Some(true) {
             self.drop_text(room, file);
             return;
         }
-        if let Err(err) = spoken.and_then(|(wav, _)| write_new(file, &wav)) {
+        if let Err(err) = write(spoken) {
+            let went = streamed
+                && self
+                    .rtc
+                    .joined
+                    .get(room)
+                    .is_some_and(|j| !j.held.iter().any(|held| held == file));
+            if went {
+                self.tell_helper(room, &Command::Hush);
+            }
             let chat = self.call_chat(pane.as_deref());
             self.voice_failed(room, chat.as_ref(), &err);
             self.drop_text(room, file);
             return;
         }
-        let hush = self.hush_waits(room);
         let Some(joined) = self.rtc.joined.get_mut(room) else {
             return;
         };
         if let Some(saying) = joined.saying.iter_mut().find(|s| s.file == file) {
-            saying.made = true;
+            (saying.made, saying.audio) = (true, true);
         }
         if let Some(times) = joined.turn.as_mut().filter(|_| ends) {
             let (first, all) = times.voice.unwrap_or((took, 0.0));
             times.voice = Some((first, all + took));
         }
+        if !streamed {
+            self.offer(room, file, over);
+        }
+    }
+
+    /// The file `file` of the call in `room` holds audio, and `over` is
+    /// what the helper's unread lines show: it goes to the helper unless
+    /// the owner speaks, a hush waits, or a file waits before it: then it
+    /// waits too.
+    fn offer(&mut self, room: &str, file: &Path, over: Option<bool>) {
+        let hush = self.hush_waits(room);
+        let Some(joined) = self.rtc.joined.get_mut(room) else {
+            return;
+        };
         let waits = over == Some(false)
             || hush
             || joined.speaking.is_some()
@@ -3124,7 +3205,7 @@ impl Bot {
     /// of the voice that makes the others.
     fn remove_made(&mut self, sayings: &[Saying]) {
         self.stop_making(sayings);
-        for saying in sayings.iter().filter(|s| s.made) {
+        for saying in sayings.iter().filter(|s| s.audio) {
             if let Err(err) = files::remove(&saying.file) {
                 self.log(&format!("error: {}: {err}", saying.file.display()));
             }
@@ -3562,6 +3643,7 @@ impl Bot {
             file: file.clone(),
             sentence,
             made: false,
+            audio: false,
             making: None,
             of: of.clone(),
             text,

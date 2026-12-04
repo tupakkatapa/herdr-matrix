@@ -95,8 +95,11 @@ const FOLLOW_UP: Duration = Duration::from_mins(2);
 pub type Transcribe = Box<dyn Fn(&Path, bool) -> Result<(Heard, Runs)>>;
 /// A text spoken, as `Audio` asks, and its length in ms
 pub type Speak = Box<dyn Fn(&str, Audio) -> Result<(Vec<u8>, u64)>>;
-/// A sentence of a call spoken as a wav, its length in ms, and the seconds
-/// the voice took
+/// A sentence of a call to speak, and the new wav file to stream it into
+/// as the voice makes it; without one, the voice gives the whole wav
+pub type Sentence = (String, Option<PathBuf>);
+/// A sentence of a call spoken as a wav, empty for one streamed into its
+/// file, its length in ms, and the seconds the voice took
 pub type Spoken = (Result<(Vec<u8>, u64)>, f64);
 /// What whisper heard in an utterance of a call, its runs, and the seconds
 /// it took
@@ -177,7 +180,7 @@ pub struct Deps {
     pub speak: Option<Speak>,
     /// Makes the sentences of a call on a thread of its own; none makes
     /// them in the step, with `speak`
-    pub voice: Option<Box<dyn Jobs<String, Spoken>>>,
+    pub voice: Option<Box<dyn Jobs<Sentence, Spoken>>>,
     /// True while the voice can speak
     pub speak_ready: Box<dyn Fn() -> bool>,
     /// A line of the journal

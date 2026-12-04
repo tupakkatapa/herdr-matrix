@@ -8,7 +8,9 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use crate::testutil::TempDir;
-use herdr_matrix::bot::{Bot, Deps, MARK, Speak, Spoken, To, Transcribe, Transcript, VOICE};
+use herdr_matrix::bot::{
+    Bot, Deps, MARK, Sentence, Speak, Spoken, To, Transcribe, Transcript, VOICE,
+};
 use herdr_matrix::herdr::Herdr;
 use herdr_matrix::kind::Turn;
 use herdr_matrix::matrix::{Api as _, As, Matrix, Source, SyncJob, Synced, Syncs, eventful, quote};
@@ -833,6 +835,21 @@ impl<R> Queue<R> {
         });
     }
 
+    /// The jobs that started by now, and when each did.
+    fn started(&self) -> Vec<(u64, f64)> {
+        let (now, mut free) = (self.clock.get(), self.free);
+        let mut started = Vec::new();
+        for (id, _, _, at) in &self.items {
+            let began = at.max(free);
+            if began > now {
+                break;
+            }
+            started.push((*id, began));
+            free = began + self.takes;
+        }
+        started
+    }
+
     fn done(&mut self) -> Vec<(u64, R)> {
         let mut done = Vec::new();
         while let Some((_, _, _, at)) = self.items.front() {
@@ -859,20 +876,55 @@ pub type HearSlot = Rc<RefCell<Option<Transcribe>>>;
 
 /// The voice thread of the bot as the tests drive it: the test's voice
 /// speaks each sentence when the bot gives it, and the result is out as
-/// its queue says; its time is the voice's and the queue's.
+/// its queue says; its time is the voice's and the queue's. A voice that
+/// streams writes the file of a sentence that streams `begins` seconds
+/// after it started on it: its wav, or a part of one when it fails.
 pub struct FakeVoice {
     queue: Queue<Spoken>,
     speak: SpeakSlot,
+    begins: Option<f64>,
+    /// The file of each sentence that streams, until it began
+    streams: HashMap<u64, PathBuf>,
+    began: Vec<(u64, f64)>,
 }
 
-impl Jobs<String, Spoken> for FakeVoice {
-    fn start(&mut self, id: u64, sentence: String) {
+impl FakeVoice {
+    /// Writes the file of each sentence that streams and began by now.
+    fn begin(&mut self) {
+        let (Some(begins), now) = (self.begins, self.queue.clock.get()) else {
+            return;
+        };
+        for (id, began) in self.queue.started() {
+            if now < began + begins {
+                continue;
+            }
+            let Some(file) = self.streams.remove(&id) else {
+                continue;
+            };
+            let wav = self.queue.items.iter().find(|item| item.0 == id).map_or(
+                b"part".to_vec(),
+                |(_, _, (spoken, _), _)| match spoken {
+                    Ok((wav, _)) => wav.clone(),
+                    Err(_) => b"part".to_vec(),
+                },
+            );
+            std::fs::write(&file, wav).expect("the voice writes");
+            self.began.push((id, begins));
+        }
+    }
+}
+
+impl Jobs<Sentence, Spoken> for FakeVoice {
+    fn start(&mut self, id: u64, (sentence, file): Sentence) {
         let started = self.queue.clock.get();
         let spoken = match self.speak.borrow().as_ref() {
             Some(speak) => speak(&sentence, Audio::Wav),
             None => Err(Error::Refused("no voice".into())),
         };
         let took = self.queue.clock.get() - started + self.queue.takes;
+        if let Some(file) = file.filter(|_| self.begins.is_some()) {
+            self.streams.insert(id, file);
+        }
         self.queue.push(id, sentence, (spoken, took));
     }
 
@@ -881,7 +933,13 @@ impl Jobs<String, Spoken> for FakeVoice {
     }
 
     fn done(&mut self) -> Vec<(u64, Spoken)> {
+        self.begin();
         self.queue.done()
+    }
+
+    fn begun(&mut self) -> Vec<(u64, f64)> {
+        self.begin();
+        std::mem::take(&mut self.began)
     }
 }
 
@@ -1225,9 +1283,25 @@ impl T {
     /// The voice of a call takes `takes` seconds a sentence; what its
     /// thread did.
     pub fn voice_takes(&mut self, takes: f64) -> Rc<RefCell<WorkLog>> {
+        self.fake_voice(takes, None)
+    }
+
+    /// `voice_takes`, and a sentence that streams holds its first audio
+    /// `begins` seconds after the voice started on it.
+    pub fn voice_streams(&mut self, takes: f64, begins: f64) -> Rc<RefCell<WorkLog>> {
+        self.fake_voice(takes, Some(begins))
+    }
+
+    fn fake_voice(&mut self, takes: f64, begins: Option<f64>) -> Rc<RefCell<WorkLog>> {
         let (queue, log) = Queue::new(self.clock.clone(), takes);
         let speak = Rc::clone(&self.speak_fn);
-        self.bot.deps_mut().voice = Some(Box::new(FakeVoice { queue, speak }));
+        self.bot.deps_mut().voice = Some(Box::new(FakeVoice {
+            queue,
+            speak,
+            begins,
+            streams: HashMap::new(),
+            began: Vec::new(),
+        }));
         log
     }
 

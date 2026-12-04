@@ -2092,6 +2092,124 @@ fn sentence_the_voice_thread_fails_drops_the_rest_and_the_chat_gets_the_answer()
     assert!(t.log_lines().contains(&error), "{:?}", t.log_lines());
 }
 
+/// `voice_thread_failing` with a voice that streams: a sentence that
+/// streams holds its first audio 0.05 s after the voice started on it.
+fn voice_stream_failing(t: &mut T, takes: f64, fails: Option<usize>) -> Rc<RefCell<WorkLog>> {
+    voice_thread_failing(t, takes, fails);
+    t.voice_streams(takes, 0.05)
+}
+
+#[test]
+fn first_sentence_goes_to_the_helper_as_the_voice_streams_it_and_the_rest_once_made() {
+    let (mut t, rtc) = in_call();
+    let voiced = voice_stream_failing(&mut t, 0.4, None);
+    heard(&mut t, &rtc, 1, "run the tests");
+    answers(&mut t, &[("u2", SENTENCES)]);
+    assert!(says(&rtc).is_empty());
+    step(&mut t, 0.05);
+    let say = |n: u32| json!({"say": dir(&rtc).join(format!("say-{n}.wav"))});
+    assert_eq!(says(&rtc), [say(1)]);
+    assert!(made(&voiced).is_empty());
+    assert!(dir(&rtc).join("say-1.wav").exists());
+    // The second starts once the first is made, and goes whole
+    step(&mut t, 0.4);
+    assert_eq!(says(&rtc), [say(1)]);
+    t.clear_log();
+    step(&mut t, 0.35);
+    assert_eq!(says(&rtc), [say(1), say(2)]);
+    step(&mut t, 0.4);
+    assert_eq!(says(&rtc), [say(1), say(2), say(3)]);
+    let turn = t.log_lines().join("\n");
+    assert!(
+        turn.contains(" call turn: ") && turn.contains(" voice=50/1200 sound="),
+        "{turn}"
+    );
+    let said = json!({"event": "said", "path": dir(&rtc).join("say-1.wav")}).to_string();
+    rtc.borrow_mut().lines.push(said);
+    t.sync();
+    assert!(!dir(&rtc).join("say-1.wav").exists());
+    assert!(t.new_msgs().is_empty());
+}
+
+#[test]
+fn sentence_that_streams_goes_again_after_a_filler_over_it() {
+    let (mut t, rtc) = in_call();
+    voice_stream_failing(&mut t, 0.4, None);
+    heard(&mut t, &rtc, 1, "run the tests");
+    answers(&mut t, &[("u2", SENTENCES)]);
+    step(&mut t, 0.05);
+    rtc.borrow_mut()
+        .lines
+        .extend([fixture("barge_in"), fixture("hushed")]);
+    t.sync();
+    hear(&mut t, &rtc, 2, "Mm-hm.");
+    let say = |n: u32| json!({"say": dir(&rtc).join(format!("say-{n}.wav"))});
+    assert_eq!(says(&rtc), [say(1), say(1)]);
+    step(&mut t, 0.35);
+    step(&mut t, 0.4);
+    assert_eq!(says(&rtc), [say(1), say(1), say(2)]);
+    step(&mut t, 0.4);
+    assert_eq!(says(&rtc), [say(1), say(1), say(2), say(3)]);
+    assert!(t.new_msgs().is_empty());
+}
+
+#[test]
+fn words_over_a_sentence_that_streams_drop_it_and_what_the_voice_makes_of_it() {
+    let (mut t, rtc) = in_call();
+    voice_stream_failing(&mut t, 0.4, None);
+    heard(&mut t, &rtc, 1, "run the tests");
+    answers(&mut t, &[("u2", SENTENCES)]);
+    step(&mut t, 0.05);
+    rtc.borrow_mut()
+        .lines
+        .extend([fixture("barge_in"), fixture("hushed")]);
+    t.sync();
+    heard(&mut t, &rtc, 2, "no, the other one");
+    assert!(!dir(&rtc).join("say-1.wav").exists());
+    assert_eq!(t.new_msgs(), [SENTENCES]);
+    let sent = rtc.borrow().sent.clone();
+    step(&mut t, 2.0);
+    assert_eq!(rtc.borrow().sent, sent);
+    assert!(!dir(&rtc).join("say-1.wav").exists());
+}
+
+#[test]
+fn stream_that_fails_midway_stops_the_helper_and_the_chat_gets_the_answer() {
+    let (mut t, rtc) = in_call();
+    voice_stream_failing(&mut t, 0.4, Some(1));
+    heard(&mut t, &rtc, 1, "run the tests");
+    answers(&mut t, &[("u2", SENTENCES)]);
+    step(&mut t, 0.05);
+    let wav = dir(&rtc).join("say-1.wav");
+    assert_eq!(says(&rtc), [json!({"say": wav})]);
+    step(&mut t, 0.35);
+    step(&mut t, 2.0);
+    let sent: Vec<Value> = rtc
+        .borrow()
+        .sent
+        .iter()
+        .filter(|l| l["cue"] != "working")
+        .cloned()
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            json!({"say": wav}),
+            json!({"hush": true}),
+            json!({"cue": "failed"})
+        ]
+    );
+    assert!(!wav.exists());
+    assert_eq!(
+        t.new_msgs(),
+        [
+            "Could not speak the answer: the voice server timed out",
+            SENTENCES
+        ]
+    );
+    assert_eq!(last_msgtype(&t), "m.text");
+}
+
 /// The Say lines the helper got.
 fn says(rtc: &Rc<RefCell<Rtc>>) -> Vec<Value> {
     let rtc = rtc.borrow();

@@ -18,6 +18,13 @@ pub trait Jobs<J, R> {
     /// The results that came since the last look, in the order of their
     /// jobs.
     fn done(&mut self) -> Vec<(u64, R)>;
+    /// The jobs that began to give their result since the last look, and
+    /// the seconds each took to begin; none for jobs that give it whole.
+    /// A job begins before its result comes: a look at `done`, then at
+    /// `begun`, finds the begin of each result.
+    fn begun(&mut self) -> Vec<(u64, f64)> {
+        Vec::new()
+    }
 }
 
 enum Order<J> {

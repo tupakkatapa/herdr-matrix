@@ -11,7 +11,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::bot::{AgentSettings, Bot, Deps, MusicMade, Pace, RESTART_EVERY, Record};
+use crate::bot::{
+    AgentSettings, Bot, Deps, MusicMade, Pace, RESTART_EVERY, Record, Sentence, Spoken,
+};
 use crate::commands::emoji;
 use crate::helper::{self, Calls};
 use crate::inbox::{self, HookEvent, Prompt, Reaction, Upload};
@@ -592,9 +594,34 @@ fn calls_by(s: &Settings, wake: &Sender<()>) -> Option<(Calls, Box<dyn Jobs<Path
     Some((calls, music))
 }
 
+/// The voice of the calls: its thread, and the jobs that began to stream
+/// into their files.
+struct Voice {
+    worker: Worker<(u64, Sentence), Spoken>,
+    begun: Receiver<(u64, f64)>,
+}
+
+impl Jobs<Sentence, Spoken> for Voice {
+    fn start(&mut self, id: u64, sentence: Sentence) {
+        self.worker.start(id, (id, sentence));
+    }
+
+    fn drop_jobs(&mut self, ids: &[u64]) {
+        self.worker.drop_jobs(ids);
+    }
+
+    fn done(&mut self) -> Vec<(u64, Spoken)> {
+        self.worker.done()
+    }
+
+    fn begun(&mut self) -> Vec<(u64, f64)> {
+        self.begun.try_iter().collect()
+    }
+}
+
 /// Speaks by the voice server on `socket`: a voice message in the step,
 /// and the sentences of a call on a thread of its own, which sends `wake`
-/// after each.
+/// after each, and once a sentence that streams holds its first audio.
 fn speak_by(deps: &mut Deps, socket: PathBuf, wake: &Sender<()>) {
     let main = Speaker::new(
         Speaking::default(),
@@ -602,18 +629,29 @@ fn speak_by(deps: &mut Deps, socket: PathBuf, wake: &Sender<()>) {
         deps.files.join("speech"),
     );
     let speaker = main.clone();
-    deps.voice = Some(Box::new(Worker::spawn(
+    let (starts, begun) = std::sync::mpsc::channel();
+    let woken = wake.clone();
+    let worker = Worker::spawn(
         wake.clone(),
         move || {
-            let calls = speaker.clone();
-            move |sentence: String| {
+            let (calls, starts, wake) = (speaker.clone(), starts.clone(), woken.clone());
+            move |(id, (sentence, file)): (u64, Sentence)| {
                 let started = Instant::now();
-                let spoken = calls.speak(&sentence, voice::Audio::Wav);
+                let spoken = match file {
+                    None => calls.speak(&sentence, voice::Audio::Wav),
+                    Some(file) => calls
+                        .speak_into(&sentence, &file, || {
+                            let _ = starts.send((id, started.elapsed().as_secs_f64()));
+                            let _ = wake.send(());
+                        })
+                        .map(|ms| (Vec::new(), ms)),
+                };
                 (spoken, started.elapsed().as_secs_f64())
             }
         },
         |why| (Err(Error::Tool(format!("voice: {why}"))), 0.0),
-    )));
+    );
+    deps.voice = Some(Box::new(Voice { worker, begun }));
     deps.speak = Some(Box::new(move |text, audio| main.speak(text, audio)));
     deps.speak_ready = Box::new(move || voice::ready(&socket));
 }
@@ -1275,6 +1313,60 @@ mod tests {
         let hear = bot.deps().transcribe.as_ref().expect("a transcriber");
         let err = hear(&dir.path().join("a.ogg"), false).expect_err("no model yet");
         assert!(err.to_string().contains("still downloading"), "{err}");
+    }
+
+    #[test]
+    fn voice_of_a_call_wakes_the_loop_when_a_sentence_that_streams_begins() {
+        use base64::Engine as _;
+        use std::io::{Read as _, Write as _};
+
+        let dir = TempDir::new();
+        let socket = dir.path().join("speak.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind");
+        let (open, gate) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut request = Vec::new();
+            let mut buf = [0; 4096];
+            while !request.ends_with(b"}") {
+                let n = stream.read(&mut buf).expect("read");
+                assert!(n > 0, "the whole request");
+                request.extend_from_slice(&buf[..n]);
+            }
+            let chunk = |body: &str| format!("{:x}\r\n{body}\r\n", body.len());
+            let audio = base64::engine::general_purpose::STANDARD.encode([1; 480]);
+            let delta = format!(r#"data: {{"type":"speech.audio.delta","audio":"{audio}"}}"#);
+            let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+            let first = format!("{head}{}", chunk(&format!("{delta}\n\n")));
+            stream.write_all(first.as_bytes()).expect("write");
+            let _ = gate.recv();
+            let done = chunk("data: {\"type\":\"speech.audio.done\"}\n\ndata: [DONE]\n\n");
+            stream
+                .write_all(format!("{done}0\r\n\r\n").as_bytes())
+                .expect("write");
+        });
+        let (wake, woken) = std::sync::mpsc::channel();
+        let mut deps = Deps {
+            files: dir.path().to_owned(),
+            ..Deps::default()
+        };
+        speak_by(&mut deps, socket, &wake);
+        let voice = deps.voice.as_mut().expect("a voice");
+        let file = dir.path().join("say-1.wav");
+        voice.start(7, ("Hi.".into(), Some(file.clone())));
+        let wait = Duration::from_secs(10);
+        woken.recv_timeout(wait).expect("woken at the begin");
+        let begun: Vec<u64> = voice.begun().into_iter().map(|(id, _)| id).collect();
+        assert_eq!(begun, [7]);
+        assert!(voice.done().is_empty());
+        assert!(file.exists());
+        open.send(()).expect("the server waits");
+        woken.recv_timeout(wait).expect("woken with the result");
+        let done = voice.done();
+        assert_eq!(done.len(), 1);
+        let (id, (spoken, _)) = &done[0];
+        assert_eq!((*id, spoken.as_ref().ok()), (7, Some(&(Vec::new(), 10))));
+        server.join().expect("server");
     }
 
     #[test]

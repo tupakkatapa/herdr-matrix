@@ -181,6 +181,9 @@ in
       test "$(sed 2d argv)" = "$(printf '%s\n' --config --host "unix:$PWD/run/herdr-matrix/speak/speak.sock" --no-ui --backend vulkan)"
       jq -e '. == {"threads": 8, "lazy_load": false, "models": [{"id": "phonon", "family": "gradium_phonon",
         "path": "c/herdr/models/${modelName}", "task": "tts", "mode": "offline",
+        "default_request_options": {"voice_embedding_file": "c/herdr/models/${voiceName}"}},
+        {"id": "phonon-stream", "family": "gradium_phonon",
+        "path": "c/herdr/models/${modelName}", "task": "tts", "mode": "streaming",
         "default_request_options": {"voice_embedding_file": "c/herdr/models/${voiceName}"}}]}' \
         "$(sed -n 2p argv)"
       touch $out
