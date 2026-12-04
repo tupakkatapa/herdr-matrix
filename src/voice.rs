@@ -5,7 +5,7 @@ use std::fs;
 use std::io::Write as _;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
@@ -279,6 +279,8 @@ pub struct Speaking {
     pub ffmpeg: PathBuf,
     /// How long the voice server and ffmpeg together may take
     pub timeout: Duration,
+    /// How long a stream may send nothing once its audio began
+    pub stall: Duration,
 }
 
 impl Default for Speaking {
@@ -286,6 +288,7 @@ impl Default for Speaking {
         Self {
             ffmpeg: "ffmpeg".into(),
             timeout: SPEAK_TIMEOUT,
+            stall: STREAM_STALL,
         }
     }
 }
@@ -467,6 +470,8 @@ pub struct Speaker {
     socket: PathBuf,
     out: PathBuf,
     rest: Arc<Mutex<Rest>>,
+    /// The rate of the last whole wav of the server, 0 before one came
+    rate: Arc<AtomicU32>,
 }
 
 impl Speaker {
@@ -477,6 +482,7 @@ impl Speaker {
             socket,
             out,
             rest: Arc::default(),
+            rate: Arc::default(),
         }
     }
 
@@ -494,20 +500,32 @@ impl Speaker {
     /// [`Error::Refused`] while the voice server is left alone; when the
     /// directory of the files cannot be made; else as [`speak`].
     pub fn speak(&self, text: &str, audio: Audio) -> Result<(Vec<u8>, u64)> {
-        self.rested(|| {
+        let spoken = self.rested(|| {
             files::private_dir(self.out.parent().unwrap_or(&self.out))?;
             speak(&self.speaking, &self.socket, text, &self.out, audio)
-        })
+        });
+        if let Some(rate) = spoken
+            .as_ref()
+            .ok()
+            .filter(|_| audio == Audio::Wav)
+            .and_then(|(wav, _)| wav_rate(wav))
+        {
+            self.rate.store(rate, Ordering::Relaxed);
+        }
+        spoken
     }
 
     /// `text` into the new wav `file` as [`speak_into`] says it, left alone
-    /// as `speak` says.
+    /// as `speak` says. It streams while the last whole wav of the server
+    /// was at `STREAM_RATE`, or none came yet.
     ///
     /// # Errors
     /// [`Error::Refused`] while the voice server is left alone; else as
     /// [`speak_into`].
     pub fn speak_into(&self, text: &str, file: &Path, begun: impl FnOnce()) -> Result<u64> {
-        self.rested(|| speak_into(&self.speaking, &self.socket, text, file, begun))
+        let rate = self.rate.load(Ordering::Relaxed);
+        let streams = rate == 0 || rate == STREAM_RATE;
+        self.rested(|| speak_into(&self.speaking, &self.socket, text, file, streams, begun))
     }
 
     /// What `run` does with the voice server, unless it is left alone; a
@@ -1755,73 +1773,83 @@ fn receive(
 /// The id of the model in the config of the voice server that streams
 pub const STREAM_MODEL: &str = "phonon-stream";
 /// The sample rate of the audio of `STREAM_MODEL`, which its stream does
-/// not say
-const STREAM_RATE: u32 = 24_000;
+/// not say: Phonon's
+pub const STREAM_RATE: u32 = 24_000;
+/// How long a stream may send nothing once its audio began
+const STREAM_STALL: Duration = Duration::from_secs(5);
+/// Bytes of one event of a stream at most
+const EVENT_MAX: usize = 1 << 20;
 /// The data size in the header of a wav that the voice still writes
 pub const GROWING: u32 = u32::MAX;
 
 /// `text` spoken into the new wav file `file` as the audio.cpp server on
-/// `socket` makes it, by `STREAM_MODEL`: `begun` runs once the file holds
-/// the first audio. While the voice writes it, the sizes in its header are
-/// `GROWING`; they are set once it stops, also when it fails. A server
-/// that answers the stream with an HTTP error, as one without
-/// `STREAM_MODEL` does, makes the whole wav by `SPEAK_MODEL`, which goes
-/// into the file at once. Its length in ms.
+/// `socket` makes it, by `STREAM_MODEL` when it `streams`: `begun` runs
+/// once the file holds the first audio. While the voice writes it, the
+/// sizes in its header are `GROWING`; they are set once it stops, also
+/// when it fails. A stream that fails before its first audio, as one that
+/// a server without `STREAM_MODEL` refuses, gives way to the whole wav by
+/// `SPEAK_MODEL` in the time left, which goes into the file at once. Its
+/// length in ms.
 ///
 /// # Errors
 /// [`Error::Refused`] while no server listens on `socket`; else when the
-/// file cannot be made or written, the server fails, or it takes longer
-/// than `speaking.timeout`.
+/// file cannot be made or written, the server fails, it takes longer than
+/// `speaking.timeout`, or its stream sends nothing for `speaking.stall`.
 pub fn speak_into(
     speaking: &Speaking,
     socket: &Path,
     text: &str,
     file: &Path,
+    streams: bool,
     begun: impl FnOnce(),
 ) -> Result<u64> {
     let deadline = Instant::now() + speaking.timeout;
+    // The helper can write in the directory, and a symlink it left there
+    // may point anywhere
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(file)?;
     let mut out = Growing {
-        path: file,
-        file: None,
-        bytes: 0,
+        file,
+        bytes: None,
         begun: Some(begun),
     };
-    let streamed = stream(socket, text, deadline, &mut out);
-    let closed = out.close();
-    if let Some(length) = streamed? {
-        closed?;
-        return Ok(length);
+    if streams {
+        let streamed = stream(socket, text, (deadline, speaking.stall), &mut out);
+        let audible = out.begun.is_none();
+        let closed = out.close();
+        match streamed {
+            Ok(Some(length)) => {
+                closed?;
+                return Ok(length);
+            }
+            Err(err) if audible => return Err(err),
+            _ => {}
+        }
     }
     let wav = synthesize(socket, text, deadline)?;
     let length = wav_length(&wav)?;
-    out.create()?.write_all(&wav)?;
+    {
+        use std::os::unix::fs::FileExt as _;
+        // A header that the stream began to write goes
+        out.file.set_len(0)?;
+        out.file.write_all_at(&wav, 0)?;
+    }
     out.begin();
     Ok(length)
 }
 
-/// The wav file that the voice writes as it makes the audio, and how many
-/// bytes of audio it holds; `begun` runs once it holds some.
-struct Growing<'a, F: FnOnce()> {
-    path: &'a Path,
-    file: Option<fs::File>,
-    bytes: u64,
+/// The new wav file that the voice writes as it makes the audio, and how
+/// many bytes of audio it holds, none before its header; `begun` runs once
+/// it holds some.
+struct Growing<F: FnOnce()> {
+    file: fs::File,
+    bytes: Option<u64>,
     begun: Option<F>,
 }
 
-impl<F: FnOnce()> Growing<'_, F> {
-    /// The new file: the helper can write in its directory, and a symlink
-    /// it left there may point anywhere.
-    fn create(&mut self) -> Result<&mut fs::File> {
-        let file = match self.file.take() {
-            Some(file) => file,
-            None => fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(self.path)?,
-        };
-        Ok(self.file.insert(file))
-    }
-
+impl<F: FnOnce()> Growing<F> {
     fn begin(&mut self) {
         if let Some(begun) = self.begun.take() {
             begun();
@@ -1834,13 +1862,11 @@ impl<F: FnOnce()> Growing<'_, F> {
         if pcm.is_empty() {
             return Ok(());
         }
-        let first = self.file.is_none();
-        let file = self.create()?;
-        if first {
-            file.write_all(&wav_head(STREAM_RATE, GROWING))?;
+        if self.bytes.is_none() {
+            self.file.write_all(&wav_head(STREAM_RATE, GROWING))?;
         }
-        file.write_all(pcm)?;
-        self.bytes += pcm.len() as u64;
+        self.file.write_all(pcm)?;
+        *self.bytes.get_or_insert(0) += pcm.len() as u64;
         self.begin();
         Ok(())
     }
@@ -1849,11 +1875,11 @@ impl<F: FnOnce()> Growing<'_, F> {
     fn close(&mut self) -> Result<()> {
         use std::os::unix::fs::FileExt as _;
 
-        let Some(file) = self.file.take() else {
+        let Some(bytes) = self.bytes else {
             return Ok(());
         };
-        let bytes = u32::try_from(self.bytes).unwrap_or(GROWING - 1);
-        file.write_all_at(&wav_head(STREAM_RATE, bytes), 0)?;
+        let bytes = u32::try_from(bytes).unwrap_or(GROWING - 1);
+        self.file.write_all_at(&wav_head(STREAM_RATE, bytes), 0)?;
         Ok(())
     }
 }
@@ -1885,13 +1911,14 @@ fn wav_head(rate: u32, data: u32) -> [u8; 44] {
 }
 
 /// Streams `text` by `STREAM_MODEL` of the voice server on `socket` into
-/// `out`, as server-sent events of 16-bit PCM in base64: its length in ms,
-/// none when the server answers with an HTTP error.
+/// `out`, as server-sent events of 16-bit PCM in base64, by `deadline`, and
+/// with no `stall` once its audio began: its length in ms, none when the
+/// server answers with an HTTP error.
 fn stream(
     socket: &Path,
     text: &str,
-    deadline: Instant,
-    out: &mut Growing<'_, impl FnOnce()>,
+    (deadline, stall): (Instant, Duration),
+    out: &mut Growing<impl FnOnce()>,
 ) -> Result<Option<u64>> {
     let bad = |why: &str| Error::Tool(format!("{VOICE_SERVER}: {why}"));
     let mut stream = connect(socket)?;
@@ -1904,8 +1931,13 @@ fn stream(
     send(&mut stream, request.as_bytes(), deadline, VOICE_SERVER)?;
     let mut data = Vec::new();
     let mut received = 0;
-    let mut more = |data: &mut Vec<u8>| -> Result<bool> {
-        let n = receive(&mut stream, data, deadline, VOICE_SERVER)?;
+    let mut more = |data: &mut Vec<u8>, began: bool| -> Result<bool> {
+        let by = if began {
+            deadline.min(Instant::now() + stall)
+        } else {
+            deadline
+        };
+        let n = receive(&mut stream, data, by, VOICE_SERVER)?;
         received += n;
         if received > REPLY_MAX {
             return Err(bad("the reply is too long"));
@@ -1916,7 +1948,7 @@ fn stream(
         if let Some(end) = find(&data, b"\r\n\r\n") {
             break end;
         }
-        if !more(&mut data)? {
+        if !more(&mut data, false)? {
             return Err(bad("no reply"));
         }
     };
@@ -1931,35 +1963,43 @@ fn stream(
     let mut events = Vec::new();
     let mut done = false;
     loop {
-        let mut ended = false;
-        while let Some((chunk, used)) = next_chunk(&body)? {
+        let (mut at, mut ended) = (0, false);
+        while let Some((chunk, used)) = next_chunk(&body[at..])? {
             ended = chunk.is_empty();
-            events.extend_from_slice(chunk);
-            body.drain(..used);
+            // The lines of an event may end in CR LF
+            events.extend(chunk.iter().filter(|&&b| b != b'\r'));
+            at += used;
             if ended {
                 break;
             }
         }
-        while let Some(at) = find(&events, b"\n\n") {
-            let event: Vec<u8> = events.drain(..at + 2).collect();
-            done |= stream_event(&event, out)?;
+        body.drain(..at);
+        let mut from = 0;
+        while let Some(end) = find(&events[from..], b"\n\n") {
+            left(deadline, VOICE_SERVER)?;
+            done |= stream_event(&events[from..from + end], out)?;
+            from += end + 2;
+        }
+        events.drain(..from);
+        if events.len() > EVENT_MAX || body.len() > EVENT_MAX + 64 {
+            return Err(bad("an event is too long"));
         }
         if ended {
             break;
         }
-        if !more(&mut body)? {
+        if !more(&mut body, out.bytes.is_some())? {
             return Err(bad("the stream ends early"));
         }
     }
-    if !done || out.file.is_none() {
+    let Some(bytes) = out.bytes.filter(|_| done) else {
         return Err(bad("the stream ends without its audio"));
-    }
-    Ok(Some(out.bytes * 1000 / u64::from(STREAM_RATE * 2)))
+    };
+    Ok(Some(bytes * 1000 / u64::from(STREAM_RATE * 2)))
 }
 
 /// Acts on the server-sent `event` of a stream: its audio goes to `out`.
 /// True for the event that ends the audio.
-fn stream_event(event: &[u8], out: &mut Growing<'_, impl FnOnce()>) -> Result<bool> {
+fn stream_event(event: &[u8], out: &mut Growing<impl FnOnce()>) -> Result<bool> {
     use base64::Engine as _;
 
     let bad = |why: &str| Error::Tool(format!("{VOICE_SERVER}: {why}"));
@@ -2118,25 +2158,35 @@ fn message(body: &[u8]) -> String {
 /// The length in ms of `wav`, by its `fmt ` and `data` chunks.
 fn wav_length(wav: &[u8]) -> Result<u64> {
     let bad = || Error::Tool("the voice server sent no readable wav".into());
+    let (fmt, size) = wav_chunks(wav).ok_or_else(bad)?;
+    let rate = fmt
+        .get(8..12)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .filter(|rate| *rate > 0)
+        .ok_or_else(bad)?;
+    Ok(u64::try_from(size).map_err(|_| bad())? * 1000 / u64::from(rate))
+}
+
+/// The sample rate of `wav`, by its `fmt ` chunk.
+fn wav_rate(wav: &[u8]) -> Option<u32> {
+    let (fmt, _) = wav_chunks(wav)?;
+    fmt.get(4..8)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+/// The body of the `fmt ` chunk of `wav`, and the bytes of its `data`
+/// chunk, which comes after it.
+fn wav_chunks(wav: &[u8]) -> Option<(&[u8], usize)> {
     let mut at = 12;
-    let mut bytes_per_second = None;
+    let mut fmt = None;
     while let Some(head) = wav.get(at..at + 8) {
         let size = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
-        let size = usize::try_from(size).map_err(|_| bad())?;
+        let size = usize::try_from(size).ok()?;
         let body = &wav[at + 8..];
         match &head[..4] {
-            b"fmt " => {
-                bytes_per_second = body
-                    .get(8..12)
-                    .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                    .filter(|rate| *rate > 0);
-            }
-            b"data" => {
-                let rate = bytes_per_second.ok_or_else(bad)?;
-                // A server that streams may leave the size unset
-                let size = size.min(body.len());
-                return Ok(u64::try_from(size).map_err(|_| bad())? * 1000 / u64::from(rate));
-            }
+            b"fmt " => fmt = Some(body),
+            // A server that streams may leave the size unset
+            b"data" => return Some((fmt?, size.min(body.len()))),
             _ => {}
         }
         at = at
@@ -2144,7 +2194,7 @@ fn wav_length(wav: &[u8]) -> Result<u64> {
             .saturating_add(size)
             .saturating_add(size % 2);
     }
-    Err(bad())
+    None
 }
 
 #[cfg(test)]
