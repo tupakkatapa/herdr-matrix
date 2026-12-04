@@ -392,15 +392,6 @@ struct Turns {
     slow_skipped: u32,
 }
 
-/// A turn that started outside the bot and ended: the id of its last
-/// message at the last look, once `looked`, and the last message that the
-/// bot reported before the turn ended.
-struct Outside {
-    looked: bool,
-    last: Option<String>,
-    before: Option<String>,
-}
-
 /// A step that failed: how often in a row, when last, and what it said.
 #[derive(Default)]
 struct Retry {
@@ -499,9 +490,6 @@ pub struct Bot {
     state: State,
     statuses: Option<IndexMap<String, Status>>,
     reported: IndexMap<String, Option<String>>,
-    /// Turns that started outside the bot and ended while a call that says
-    /// them was up, by pane, until their last message is sure
-    outside: HashMap<String, Outside>,
     /// Whether the voice was ready for a line of the bot in a call, and
     /// when the bot asked
     voice_ready: Option<(bool, f64)>,
@@ -638,7 +626,6 @@ impl Bot {
             store,
             statuses: None,
             reported: IndexMap::new(),
-            outside: HashMap::new(),
             voice_ready: None,
             last_poll: None,
             labels: None,
@@ -1020,9 +1007,7 @@ impl Bot {
         }
         self.lap("local");
         let now = self.now();
-        let turn = !self.state.pending.is_empty()
-            || !self.outside.is_empty()
-            || std::mem::take(&mut self.step_polls.ended);
+        let turn = !self.state.pending.is_empty() || std::mem::take(&mut self.step_polls.ended);
         if self
             .last_poll
             .is_none_or(|last| turn || due(now, last, POLL_EVERY))

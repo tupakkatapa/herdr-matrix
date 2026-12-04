@@ -14,9 +14,7 @@ use super::call::Of;
 use super::inbound::failure;
 use super::own_chats::Why;
 use super::route::{By, Call, Facts, Part, Show, route};
-use super::{
-    Bot, FOLLOW_UP, HOLD, Here, Outside, PENDING_TTL, POLL_MAX, Post, TURN_POLL, To, due, silent,
-};
+use super::{Bot, FOLLOW_UP, HOLD, Here, PENDING_TTL, POLL_MAX, Post, TURN_POLL, To, due, silent};
 use crate::Result;
 use crate::herdr::{Agent, Status};
 use crate::kind::Turn;
@@ -325,10 +323,6 @@ impl Bot {
             self.ready(a, agents)?;
             return Ok(true);
         }
-        if changed && *status != Status::Blocked && !self.state.pending.contains_key(pane) {
-            self.outside_ended(a);
-        }
-        self.call_outside_turn(a);
         if away && (changed || missed) {
             return self.report(a, agents);
         }
@@ -345,78 +339,6 @@ impl Bot {
             }
         }
         Ok(true)
-    }
-
-    /// True when a call says the turns of `a`, and the chat of that call:
-    /// its own chat, else the main chat, while it is attached there.
-    fn outside_chat(&self, a: &Agent) -> (bool, Option<Chat>) {
-        let own = self.state.own_chats.get(&a.pane_id).cloned();
-        let own = own.filter(|chat| self.aloud(a, Some(chat)));
-        (own.is_some() || self.aloud(a, None), own)
-    }
-
-    /// A turn of `a` that started outside the bot ended while a call that
-    /// says it is up: the bot follows it until its last message is sure.
-    fn outside_ended(&mut self, a: &Agent) {
-        if !self.outside_chat(a).0 {
-            return;
-        }
-        let before = self.reported.get(&a.pane_id).cloned().flatten();
-        let outside = Outside {
-            looked: false,
-            last: None,
-            before,
-        };
-        self.outside.insert(a.pane_id.clone(), outside);
-    }
-
-    /// Keeps the last message of a turn of `a` that started outside the
-    /// bot, to say at a quiet moment in the call of its chat, once two looks
-    /// in a row show it: herdr may tell the end before the agent wrote it.
-    /// The chat gets it quietly when the speech leaves part of it out, and
-    /// the chat has not shown it.
-    fn call_outside_turn(&mut self, a: &Agent) {
-        let pane = a.pane_id.as_str();
-        if !self.outside.contains_key(pane) {
-            return;
-        }
-        let (up, chat) = self.outside_chat(a);
-        if !a.status.notifies() || self.state.pending.contains_key(pane) || !up {
-            self.outside.remove(pane);
-            return;
-        }
-        // A record not read this time is read again at the next poll
-        let Ok(turn) = self.read_turn(a) else {
-            return;
-        };
-        let Some(turn) = turn else {
-            self.outside.remove(pane);
-            return;
-        };
-        let last = turn.messages.last().cloned();
-        let id = last.as_ref().and_then(|(id, _)| id.clone());
-        let text = last.map(|(_, text)| text);
-        let outside = self.outside.get_mut(pane).expect("a turn followed");
-        if !outside.looked || outside.last != id {
-            outside.looked = true;
-            outside.last = id;
-            return;
-        }
-        let before = self.outside.remove(pane).and_then(|o| o.before);
-        let Some(text) = text.filter(|t| !silent(t)) else {
-            return;
-        };
-        if id.is_some() && before == id {
-            return;
-        }
-        let mut shown = self.reported.get(pane) == Some(&id);
-        if !shown && speech(&text).left_out {
-            self.notice(&text, To::chat(chat.as_ref()).pane(pane).quiet());
-            shown = true;
-        }
-        let unshown = (!shown).then(|| pane.to_owned());
-        self.call_later(chat.as_ref(), &format!("Outside the call: {text}"), unshown);
-        self.reported.insert(pane.to_owned(), id);
     }
 
     /// True for a moment after the owner's answer to a choice went to the
@@ -691,7 +613,6 @@ impl Bot {
             self.window_turn_over(pane);
         }
         self.reported.retain(|p, _| current.contains_key(p));
-        self.outside.retain(|p, _| current.contains_key(p));
         self.last_read.retain(|p, _| current.contains_key(p));
         self.on_screen.retain(|p| current.contains_key(p));
         if gone.is_empty() { Ok(()) } else { self.save() }
@@ -870,7 +791,7 @@ impl Bot {
                     } else {
                         String::new()
                     };
-                    bot.call_later(chat, &format!("From a timer{of}: {text}"), None);
+                    bot.call_later(chat, &format!("From a timer{of}: {text}"));
                 }
                 Call::Now | Call::Never => {}
             }

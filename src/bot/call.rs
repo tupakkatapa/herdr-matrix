@@ -202,9 +202,9 @@ struct Joined {
     /// The agent in this pane goes on with a turn whose answer his words
     /// dropped: the rest of it goes to the chat quietly
     muted: Option<Muted>,
-    /// The answers to prompts from the machine, and of turns that started
-    /// outside the bot, that wait for a quiet moment
-    later: Vec<Later>,
+    /// The answers to prompts from the machine that wait for a quiet
+    /// moment
+    later: Vec<String>,
     /// The last sentence of an answer of the agent in this pane that the
     /// helper said whole, not under his speech, since it last started one
     /// from silence
@@ -404,18 +404,10 @@ enum Over {
 pub(super) enum Of {
     /// An answer to the owner of the agent in this pane
     Answer(String),
-    /// An answer to a prompt from the machine, or of a turn that started
-    /// outside the bot
+    /// An answer to a prompt from the machine
     Later,
     /// A line of the bot
     Bot,
-}
-
-/// A text to say at a quiet moment, and the pane of its agent when the
-/// chat did not show it.
-struct Later {
-    text: String,
-    unshown: Option<String>,
 }
 
 /// An answer to what the owner said in a call, which the chat did not show:
@@ -529,21 +521,6 @@ impl Times {
 impl Joined {
     fn by(&self) -> As<'_> {
         by(self.user.as_deref())
-    }
-
-    /// Drops the texts that wait for a quiet moment: those that the chat
-    /// did not show, to post there.
-    fn drop_later(&mut self) -> Vec<Unsaid> {
-        std::mem::take(&mut self.later)
-            .into_iter()
-            .filter_map(|later| {
-                later.unshown.map(|pane| Unsaid {
-                    text: later.text,
-                    pane,
-                    files: Vec::new(),
-                })
-            })
-            .collect()
     }
 
     /// True while the owner neither speaks nor makes a sound that may
@@ -1633,8 +1610,8 @@ impl Bot {
                 joined.played(&path);
             }
         }
-        let mut unsaid = std::mem::take(&mut joined.unsaid);
-        unsaid.extend(joined.drop_later());
+        let unsaid = std::mem::take(&mut joined.unsaid);
+        joined.later.clear();
         let kept = joined.kept.take();
         let key = state_key(&joined.me, DEVICE);
         self.end_membership(room, joined.by(), &key, joined.delay.as_deref());
@@ -3054,12 +3031,12 @@ impl Bot {
         joined.window.unsaid(&dropped);
         joined.held = kept.iter().map(|s| s.file.clone()).collect();
         joined.saying = kept;
-        let (mut unsaid, still): (Vec<Unsaid>, Vec<Unsaid>) = std::mem::take(&mut joined.unsaid)
+        let (unsaid, still): (Vec<Unsaid>, Vec<Unsaid>) = std::mem::take(&mut joined.unsaid)
             .into_iter()
             .partition(|u| dropped.iter().any(|s| u.files.contains(&s.file)));
         joined.unsaid = still;
         if words {
-            unsaid.extend(joined.drop_later());
+            joined.later.clear();
         }
         joined.over = Over::No;
         let pane = joined.pane.clone();
@@ -3264,26 +3241,17 @@ impl Bot {
                     .is_some_and(|x| x.pane_id == a.pane_id))
     }
 
-    /// Keeps `text`, the answer to a prompt from the machine or of a turn
-    /// that started outside the bot, to say in the call in the room of
-    /// `chat` at a quiet moment; `unshown` names the pane of its agent when
-    /// the chat did not show it. False when the bot is in no call there.
-    pub(super) fn call_later(
-        &mut self,
-        chat: Option<&Chat>,
-        text: &str,
-        unshown: Option<String>,
-    ) -> bool {
+    /// Keeps `text`, the answer to a prompt from the machine, to say in the
+    /// call in the room of `chat` at a quiet moment. False when the bot is
+    /// in no call there.
+    pub(super) fn call_later(&mut self, chat: Option<&Chat>, text: &str) -> bool {
         let Some(joined) = self
             .call_room(chat)
             .and_then(|room| self.rtc.joined.get_mut(&room))
         else {
             return false;
         };
-        joined.later.push(Later {
-            text: text.to_owned(),
-            unshown,
-        });
+        joined.later.push(text.to_owned());
         true
     }
 
@@ -3317,14 +3285,10 @@ impl Bot {
         let (later, pane) = (joined.later.remove(0), joined.pane.clone());
         let unheard = joined.unheard;
         let chat = self.call_chat(pane.as_deref());
-        if let Some(of) = later.unshown {
-            self.call_answer(chat.as_ref(), &of, &later.text, true, &Of::Later);
-            return;
-        }
-        self.call_say(chat.as_ref(), &later.text, &Of::Later);
+        self.call_say(chat.as_ref(), &later, &Of::Later);
         if unheard {
             self.unheard_hint(room);
-            self.notice(&later.text, To::chat(chat.as_ref()));
+            self.notice(&later, To::chat(chat.as_ref()));
         }
     }
 

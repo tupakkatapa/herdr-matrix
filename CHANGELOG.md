@@ -119,7 +119,7 @@ All notable changes to this project are in this file. The format follows [Keep a
 - In a call, the answer of a turn comes up to 0.4 s sooner: while the call waits for it, the bot polls herdr every 0.1 s, not every 0.5 s.
 - The `sure` time of the `call turn` line starts at a stop after the agent took the prompt. Before, herdr's status right after the prompt made `sure` as long as `end`.
 - A prompt that Claude Code takes in while it works starts a turn of its own: a call says its answer.
-- A call says the answer of a turn that started outside the bot.
+- A call does not say the answer of a turn that the bot did not deliver, such as a prompt typed at the desk: it goes to the chat as without a call.
 - The last message of a turn is not lost when you write during the turn, or right after you answer a choice.
 - The answer to a message that you write during a turn is not lost when that turn then waits on a choice.
 - A restart right after the last message of a turn does not post or speak it again.
