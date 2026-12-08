@@ -73,8 +73,6 @@ pub(super) const TURN_POLL: Duration = Duration::from_millis(90);
 const SLOW_STAGE: Duration = Duration::from_millis(500);
 /// The journal logs a slow tick once in this time at most
 const SLOW_EVERY: Duration = Duration::from_mins(1);
-/// How long the newest message of a turn is held back
-pub const HOLD: Duration = Duration::from_secs(20);
 /// Messages older than this when they arrive are skipped
 pub const STALE: Duration = Duration::from_mins(10);
 /// How long a prompt waits for its answer while the agent does nothing

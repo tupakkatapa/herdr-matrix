@@ -559,29 +559,6 @@ fn spoken_answer_of_an_own_chat_goes_there() {
 const SPEAK_HELP: &str = "!speak on speaks the answer to each message, !speak voice only to a voice message, !speak off none.";
 
 #[test]
-fn long_answer_that_went_out_quietly_is_spoken() {
-    let mut t = T::new();
-    let said = speaker(&mut t);
-    t.tell("!speak on");
-    t.prompted("Hello");
-    t.set("wA:p1", "working");
-    let long = "All tests pass. ".repeat(40);
-    t.said("wA:p1", &[("u2", &long)], None);
-    t.poll();
-    t.advance(21.0);
-    t.poll();
-    t.set("wA:p1", "idle");
-    t.poll();
-    t.poll();
-    assert_eq!(
-        t.new_msgs()[t.new_msgs().len() - 2],
-        "repo-wA is done; its answer is above."
-    );
-    assert_eq!(said.borrow().len(), 1);
-    assert_eq!(voices(&t, None).len(), 1);
-}
-
-#[test]
 fn first_failure_to_speak_is_said_once() {
     let mut t = T::new();
     t.bot.deps_mut().speak = Some(Box::new(|_, _| {

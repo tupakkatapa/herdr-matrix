@@ -624,18 +624,6 @@ fn clock_step_back_does_not_stall_the_poll() {
 }
 
 #[test]
-fn clock_step_back_does_not_hold_the_answer() {
-    let mut t = T::new();
-    t.prompted("Hello");
-    t.set("wA:p1", "working");
-    t.said("wA:p1", &[("u1", "old answer"), ("u2", "Looking.")], None);
-    t.poll();
-    t.advance(-600.0);
-    t.poll();
-    assert_eq!(t.new_msgs(), ["Looking."]);
-}
-
-#[test]
 fn herdr_failure_backs_off_the_poll_alone() {
     let mut t = T::new();
     t.set("wA:p1", "idle");

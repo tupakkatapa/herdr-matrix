@@ -1286,6 +1286,13 @@ impl T {
         );
     }
 
+    /// A tool call after the last message of `pane` waits for its result.
+    pub fn tool_waits(&self, pane: &str) {
+        if let Some(turn) = self.answers.borrow_mut().get_mut(pane) {
+            turn.tool_waits = true;
+        }
+    }
+
     /// The messages of the turn before the last prompt of `pane`.
     pub fn said_earlier(&self, pane: &str, messages: &[(&str, &str)]) {
         self.answers

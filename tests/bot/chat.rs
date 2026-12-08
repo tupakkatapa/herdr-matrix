@@ -246,7 +246,7 @@ fn answer_comes_back_while_present() {
     );
     t.poll();
     assert_eq!(t.new_msgs(), ["Looking."]);
-    t.advance(21.0);
+    t.tool_waits("wA:p1");
     t.poll();
     assert_eq!(t.new_msgs(), ["Looking.", "Still looking."]);
     t.said(
@@ -611,25 +611,6 @@ fn idle_before_the_last_line_waits_a_poll() {
     t.advance(0.5);
     t.bot.tick().expect("tick");
     assert_eq!(t.new_msgs(), ["Looking.", "Answer."]);
-    assert_eq!(
-        t.matrix.sent_key("msgtype", None)[t.start..],
-        ["m.notice", "m.text"]
-    );
-}
-
-#[test]
-fn answer_that_went_out_quietly_notifies_at_the_end() {
-    let mut t = T::new();
-    t.prompted("Hello");
-    t.set("wA:p1", "working");
-    t.said("wA:p1", &[("u2", "All done.")], None);
-    t.poll();
-    t.advance(21.0);
-    t.poll();
-    t.set("wA:p1", "idle");
-    t.poll();
-    t.poll();
-    assert_eq!(t.new_msgs(), ["All done.", "All done."]);
     assert_eq!(
         t.matrix.sent_key("msgtype", None)[t.start..],
         ["m.notice", "m.text"]
@@ -1707,26 +1688,39 @@ fn message_with_no_agent_running_waits_two_minutes() {
 }
 
 #[test]
-fn long_answer_that_went_out_quietly_is_pointed_to() {
+fn turn_that_ends_on_a_tool_call_after_its_last_message_says_done() {
     let mut t = T::new();
     t.prompted("Hello");
     t.set("wA:p1", "working");
-    let long = "a".repeat(501);
-    t.said("wA:p1", &[("u2", &long)], None);
-    t.poll();
-    t.advance(21.0);
+    t.said("wA:p1", &[("u2", "Running the tests.")], None);
+    t.tool_waits("wA:p1");
     t.poll();
     t.set("wA:p1", "idle");
     t.poll();
     t.poll();
-    assert_eq!(
-        t.new_msgs(),
-        [long, "repo-wA is done; its answer is above.".into()]
-    );
+    assert_eq!(t.new_msgs(), ["Running the tests.", "Done."]);
     assert_eq!(
         t.matrix.sent_key("msgtype", None)[t.start..],
         ["m.notice", "m.text"]
     );
+}
+
+#[test]
+fn answer_the_agent_works_on_after_goes_once_and_notifies() {
+    for answer in ["Done, all green.".to_owned(), "a".repeat(501)] {
+        let mut t = T::new();
+        t.prompted("Hello");
+        t.set("wA:p1", "working");
+        t.said("wA:p1", &[("u2", &answer)], None);
+        t.poll();
+        t.advance(21.0);
+        t.poll();
+        t.set("wA:p1", "idle");
+        t.poll();
+        t.poll();
+        assert_eq!(t.new_msgs(), [answer]);
+        assert_eq!(t.matrix.sent_key("msgtype", None)[t.start..], ["m.text"]);
+    }
 }
 
 #[test]

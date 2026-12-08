@@ -162,7 +162,7 @@ fn prompt_in_the_main_timeline_takes_the_turn_out_of_the_thread() {
     t.poll();
     t.said("wA:p1", &[("u1", "old answer"), ("u2", "Looking.")], None);
     t.poll();
-    t.advance(herdr_matrix::bot::HOLD.as_secs_f64());
+    t.tool_waits("wA:p1");
     t.poll();
     assert_eq!(relation_of(&t, "Looking."), thread(&root, "$t"));
     t.tell("and this too");

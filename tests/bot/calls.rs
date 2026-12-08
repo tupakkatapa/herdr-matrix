@@ -3108,7 +3108,7 @@ fn done_note_plays_once_when_the_end_is_posted_again() {
 }
 
 #[test]
-fn message_said_after_the_hold_that_ends_the_turn_is_said_once() {
+fn message_that_ends_the_turn_is_said_and_posted_once() {
     let (mut t, rtc) = in_call();
     let said = voice(&mut t);
     t.tell("!transcript on");
@@ -3126,7 +3126,7 @@ fn message_said_after_the_hold_that_ends_the_turn_is_said_once() {
     assert_eq!(texts(&said.borrow()), ["All pass."]);
     assert_eq!(
         t.new_msgs(),
-        ["\u{1F5E3}\u{FE0F} run the tests", "All pass.", "All pass."]
+        ["\u{1F5E3}\u{FE0F} run the tests", "All pass."]
     );
     assert!(t.bot.state().pending.is_empty());
     // It was the answer: no note

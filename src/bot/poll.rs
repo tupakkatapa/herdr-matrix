@@ -14,7 +14,7 @@ use super::call::Of;
 use super::inbound::failure;
 use super::own_chats::Why;
 use super::route::{By, Call, Facts, Part, Show, route};
-use super::{Bot, FOLLOW_UP, HOLD, Here, PENDING_TTL, POLL_MAX, Post, TURN_POLL, To, due, silent};
+use super::{Bot, FOLLOW_UP, Here, PENDING_TTL, POLL_MAX, Post, TURN_POLL, To, due, silent};
 use crate::Result;
 use crate::herdr::{Agent, Status};
 use crate::kind::Turn;
@@ -26,9 +26,6 @@ use crate::voice::Audio;
 /// Polls and time a pane is missing before its own chat ends
 pub(super) const GONE_POLLS: u32 = 3;
 pub(super) const GONE_AFTER: std::time::Duration = std::time::Duration::from_mins(1);
-/// Characters of an answer that went out quietly that go out again, to
-/// notify; a longer one is pointed to
-const AGAIN_MAX: usize = 500;
 /// How long after an answer to a choice an agent that still waits is taken
 /// to wait on that same choice
 const ANSWERED: Duration = Duration::from_secs(2);
@@ -81,9 +78,6 @@ enum End {
     Drop,
     /// The turn ends with its last message
     Answer(String),
-    /// The turn ends with a pointer to its last message, a long one that
-    /// went out quietly
-    Above(String),
     /// The turn ends with the screen
     Screen,
     /// The turn ends with "Done.": it worked and said nothing
@@ -107,19 +101,17 @@ fn verdict(
     // began is of the turn before. The hooks tell the end with the message.
     let sure = hooked || record.is_none_or(|r| r.fresh || (r.begun && waiting.polls >= 2));
     if ended && waiting.progress.said && sure {
-        // An answer that went out quietly goes out again, to notify; a long
-        // one is pointed to
-        let quiet = held.is_none() && !waiting.local;
+        // The last message went out as progress, as a tool call came after
+        // it: the turn said no answer after its work
+        if held.is_none() && !waiting.local && !call_said_last(waiting) {
+            return End::Done;
+        }
         let text = held
             .map(str::to_owned)
             .or_else(|| waiting.last.clone())
             .filter(|t| !t.is_empty())
             .unwrap_or_else(|| "Done.".into());
-        return if quiet && text.chars().count() > AGAIN_MAX {
-            End::Above(text)
-        } else {
-            End::Answer(text)
-        };
+        return End::Answer(text);
     }
     // A new agent's turn ends once it is ready; one that never answers must
     // not claim a turn started later at the desk
@@ -138,6 +130,14 @@ fn verdict(
     } else {
         End::Wait
     }
+}
+
+/// True when the last message of the turn `waiting` is the progress
+/// message that the call said.
+fn call_said_last(waiting: &Pending) -> bool {
+    waiting.progress.said_first.is_some()
+        && waiting.progress.said_first
+            == waiting.seen.last().map(|id| id.clone().unwrap_or_default())
 }
 
 /// Where a poll stands: away is on, and it began with this poll.
@@ -664,7 +664,6 @@ impl Bot {
         let hooked = self.hook_end(pane)?;
         let begun = self.begun(pane, &turn)?;
         let fresh = self.take_new(a, agents, chat, &turn, begun)?;
-        let held = self.waiting(pane).held.clone();
         let call = self.waiting(pane).call == InCall::Heard;
         // herdr may show the agent idle for a moment after the prompt: a stop
         // counts once the record shows that the agent took the prompt, or
@@ -687,7 +686,7 @@ impl Bot {
                     && first
                     && route(self.facts(Part::Progress { first }, &waiting, chat)).call
                         == Call::Now;
-                if said_now || held.is_some_and(|(_, at)| due(now, at, HOLD)) {
+                if turn.tool_waits {
                     self.flush(a, agents, chat)?;
                 }
                 if said_now && self.waiting(pane).progress.said_first.is_some() {
@@ -714,7 +713,7 @@ impl Bot {
         let held = waiting.held.clone().map(|(text, _)| text);
         let sure = hooked.is_some();
         let end = verdict(&waiting, held.as_deref(), record, ended, sure, expired);
-        let answered = matches!(end, End::Answer(_) | End::Above(_));
+        let answered = matches!(end, End::Answer(_));
         match end {
             End::Wait if again && ended && waiting.polls == 1 && waiting.call != InCall::No => {
                 (self.deps.sleep)(SURE_AGAIN);
@@ -732,7 +731,7 @@ impl Bot {
             self.call_turn(chat, |times, now| times.ended = Some(now));
         }
         let answer = match &end {
-            End::Answer(text) | End::Above(text) if !silent(text) => Some(text.clone()),
+            End::Answer(text) if !silent(text) => Some(text.clone()),
             End::Done => Some("Done.".to_owned()),
             _ => None,
         };
@@ -760,7 +759,7 @@ impl Bot {
         end: End,
     ) -> Result<()> {
         let pane = a.pane_id.as_str();
-        let (text, part, above) = match end {
+        let (text, part) = match end {
             End::Wait | End::Drop => return Ok(()),
             End::Screen if waiting.origin.slash => {
                 return self.end(pane, waiting, |bot| bot.show_screen(a, agents, chat));
@@ -772,9 +771,8 @@ impl Bot {
                 });
             }
             End::Answer(text) if silent(&text) => return self.end(pane, waiting, |_| Ok(())),
-            End::Answer(text) => (text, Part::Answer { whole: true }, false),
-            End::Above(text) => (text, Part::Answer { whole: true }, true),
-            End::Done => ("Done.".to_owned(), Part::Done, false),
+            End::Answer(text) => (text, Part::Answer { whole: true }),
+            End::Done => ("Done.".to_owned(), Part::Done),
         };
         let part = match part {
             Part::Answer { .. } => Part::Answer {
@@ -786,9 +784,7 @@ impl Bot {
         // nothing more
         let said = matches!(part, Part::Answer { .. })
             && waiting.held.is_none()
-            && waiting.progress.said_first.is_some()
-            && waiting.progress.said_first
-                == waiting.seen.last().map(|id| id.clone().unwrap_or_default());
+            && call_said_last(waiting);
         let route = route(self.facts(part, waiting, chat));
         let call = if said { Call::Never } else { route.call };
         let again = Pending {
@@ -832,10 +828,6 @@ impl Bot {
                 }
                 Show::Quiet => {
                     bot.post(a, "", post.quiet())?;
-                }
-                Show::Shown if above => {
-                    let said = format!("**{}** is done; its answer is above.", a.name);
-                    bot.say(&said, To::chat(chat).pane(pane))?;
                 }
                 Show::Shown => {
                     bot.post(a, "", post)?;
@@ -1286,7 +1278,7 @@ mod tests {
         let hooked =
             |waiting: &Pending, held, record| verdict(waiting, held, record, true, true, false);
         let said = turn(true, true, 1);
-        assert_eq!(hooked(&said, None, OLD), End::Answer("Answer.".into()));
+        assert_eq!(hooked(&said, None, OLD), End::Done);
         assert_eq!(
             hooked(&said, Some("Held."), BEFORE),
             End::Answer("Held.".into())
@@ -1300,21 +1292,18 @@ mod tests {
         let answer = |text: &str| End::Answer(text.into());
         let said = turn(true, true, 1);
         assert_eq!(at_end(&said, Some("Held."), NEW), answer("Held."));
-        assert_eq!(at_end(&said, None, NEW), answer("Answer."));
+        assert_eq!(at_end(&said, None, NEW), End::Done);
         assert_eq!(at_end(&said, None, OLD), End::Wait);
-        assert_eq!(at_end(&turn(true, true, 2), None, OLD), answer("Answer."));
+        assert_eq!(
+            at_end(&turn(true, true, 2), Some("Held."), OLD),
+            answer("Held.")
+        );
         assert_eq!(at_end(&turn(true, true, 2), None, BEFORE), End::Wait);
-        let long = "x".repeat(AGAIN_MAX + 1);
-        let quiet = Pending {
-            last: Some(long.clone()),
-            ..said
-        };
-        assert_eq!(at_end(&quiet, None, NEW), End::Above(long.clone()));
         let local = Pending {
             local: true,
-            ..quiet
+            ..said
         };
-        assert_eq!(at_end(&local, None, NEW), answer(&long));
+        assert_eq!(at_end(&local, None, NEW), answer("Answer."));
     }
 
     #[test]
