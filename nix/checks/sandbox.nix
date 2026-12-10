@@ -126,8 +126,7 @@
       && ok ported
       && unconfined "sandbox.files is set" (nora { files."m" = "/m"; } { })
       && unconfined "sandbox.allow.network and sandbox.allow.ports are set" (nora { allow = { network = false; ports."2000" = "h:1"; }; } { })
-      && fails "${at}.sandbox.allow.network = true: sandbox.allow.ports is the way to reach a service without the network, so it needs the network off. Set sandbox.allow.network = false, or remove sandbox.allow.ports."
-      (nora { enable = true; allow.ports."2000" = "h:1"; } { })
+      && ok (nora { enable = true; allow.ports."2000" = "h:1"; } { })
       && lib.all badFile [ "/abs" "../x" "a/../b" "a/" "a//b" "." "" ]
       && ok (nora { enable = true; files."a/.b/c" = "/m"; } { })
       && lib.all badPort [ "80" "1023" "65536" "01024" "0x400" "" "999999999999999999999" ]
@@ -160,7 +159,7 @@
       full=${wrapper full}
       bare=${wrapper bare}
       for want in \
-        "--unshare-all --share-net --die-with-parent --clearenv" \
+        "--unshare-all --unshare-user --info-fd 3 --userns-block-fd 4 --block-fd 4 --die-with-parent --clearenv" \
         "--ro-bind /nix/store /nix/store --ro-bind /etc /etc --ro-bind /run/current-system /run/current-system" \
         "--proc /proc --dev /dev --tmpfs /tmp --tmpfs /home/u" \
         "--bind '/w/n o' '/w/n o' --bind ${places.state} ${places.state} --ro-bind ${places.files} ${places.files}" \
@@ -179,13 +178,15 @@
       done
       grep -qF -- "--unshare-all --die-with-parent --clearenv" "$bare"
       grep -qF -- "-- claude \"\$@\"" "$bare"
-      for absent in --share-net --new-session HERDR_MATRIX_GATE_SOCKET HERDR_MATRIX_UPLOADS /run/herdr-matrix-gate /uploads/; do
+      for absent in --share-net --unshare-user --info-fd pasta resolv.conf --new-session HERDR_MATRIX_GATE_SOCKET HERDR_MATRIX_UPLOADS /run/herdr-matrix-gate /uploads/; do
         if grep -qF -- "$absent" "$bare"; then echo "present: $absent"; exit 1; fi
       done
       if grep -qF -- --new-session "$full"; then exit 1; fi
       plain=${wrapper plain}
-      grep -qF -- "--unshare-all --share-net --die-with-parent" "$plain"
-      grep -qF -- "--ro-bind-try /run/systemd/resolve /run/systemd/resolve" "$plain"
+      grep -qF -- "--unshare-all --unshare-user --info-fd 3 --userns-block-fd 4 --block-fd 4 --die-with-parent" "$plain"
+      grep -qF -- "/bin/pasta --config-net --quiet -T none -U none -t none -u none --no-map-gw --dns-forward 169.254.1.1 \"\$pid\" || fail" "$plain"
+      grep -qF -- "-herdr-matrix-resolv.conf \"\$(readlink -f /etc/resolv.conf)\" --setenv PATH" "$plain"
+      if grep -qF -- --share-net "$plain"; then exit 1; fi
       grep -qF -- "--setenv HERDR_MATRIX_UPLOADS" "$plain"
       if grep -qF -- /run/herdr-matrix-gate "$plain"; then exit 1; fi
       for want in \

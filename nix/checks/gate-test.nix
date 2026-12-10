@@ -109,7 +109,13 @@ let
         never online
         ;;
       mia)
-        absent /run/user
+        read -r _ _ _ _ group _ tty fg _ </proc/$$/stat
+        [ "$tty" != 0 ] && [ "$group" = "$fg" ] || fail "not in the foreground group of a terminal: tty $tty"
+        never online
+        never grep -qF @herdr-matrix-host /proc/net/unix
+        [ "$(curl -sS -m 10 http://internet.test/answer)" = "from the internet" ] || fail "no internet"
+        [ "$(curl -sS --retry 5 --retry-connrefused --retry-delay 1 http://127.0.0.1:11434/answer)" = "from the model" ] || fail "no answer through the port"
+        never curl -sS -m 2 http://127.0.0.1:8081/answer
         [ "$(ls /run/herdr-matrix-gate)" = alice.mia ] || fail "gate sockets"
         [ "$(ls $home/.cache/herdr-matrix/uploads)" = mia ] || fail "queues of others"
         rooms=$(herdr-matrix chats rooms)
@@ -122,7 +128,6 @@ let
         queued=("$reactions"/mia/*.json)
         [ "''${#queued[@]}" = 1 ] || fail "reactions: ''${queued[*]}"
         [ -f "''${queued[0]}" ] || fail "no reaction queued"
-        online
         ;;
     esac
     echo "probed $me"
@@ -221,7 +226,7 @@ let
 in
 pkgs.testers.runNixOSTest {
   name = "herdr-matrix-gate";
-  nodes.machine = { config, ... }: {
+  nodes.machine = { config, nodes, ... }: {
     imports = [ module homeManager ];
     users.users.alice.isNormalUser = true;
     users.users.bob.isNormalUser = true;
@@ -270,7 +275,7 @@ pkgs.testers.runNixOSTest {
             sandbox = {
               enable = true;
               program = [ "${probe}" ];
-              allow = { chats = { read = true; send = true; }; sendFiles = true; network = true; };
+              allow = { chats = { read = true; send = true; }; sendFiles = true; network = true; ports."11434" = "127.0.0.1:8081"; };
             };
           };
           olga = {
@@ -307,13 +312,39 @@ pkgs.testers.runNixOSTest {
       wantedBy = [ "multi-user.target" ];
       serviceConfig.ExecStart = "${pkgs.python3.interpreter} ${homeserver}";
     };
-    # The model of the agent `bare`, reached only through its port
+    # The model of the agents `bare` and `mia`, reached only through their ports
     systemd.services.model = {
       wantedBy = [ "multi-user.target" ];
       serviceConfig.ExecStart = "${pkgs.python3.interpreter} -m http.server 8081 --bind 127.0.0.1 --directory ${pkgs.writeTextDir "answer" "from the model"}";
     };
+    # An abstract unix socket of the host, which no confined agent reaches
+    systemd.services.abstract = {
+      wantedBy = [ "multi-user.target" ];
+      serviceConfig.ExecStart = "${lib.getExe pkgs.socat} ABSTRACT-LISTEN:herdr-matrix-host,fork EXEC:true";
+    };
+    # The node `internet` is the way out and the name server
+    networking.defaultGateway = nodes.internet.networking.primaryIPAddress;
+    networking.nameservers = [ nodes.internet.networking.primaryIPAddress ];
+  };
+  # The internet of an agent with `allow.network`: a web server and the name
+  # `internet.test`
+  nodes.internet = { config, ... }: {
+    networking.firewall.allowedTCPPorts = [ 53 80 ];
+    networking.firewall.allowedUDPPorts = [ 53 ];
+    services.dnsmasq = {
+      enable = true;
+      resolveLocalQueries = false;
+      settings = { no-resolv = true; address = "/internet.test/${config.networking.primaryIPAddress}"; };
+    };
+    systemd.services.web = {
+      wantedBy = [ "multi-user.target" ];
+      serviceConfig.ExecStart = "${pkgs.python3.interpreter} -m http.server 80 --directory ${pkgs.writeTextDir "answer" "from the internet"}";
+    };
   };
   testScript = ''
+    start_all()
+    internet.wait_for_unit("dnsmasq.service")
+    internet.wait_for_open_port(80)
     machine.wait_for_unit("multi-user.target")
     machine.wait_for_open_port(8008)
     machine.succeed("printf %s s3cret-gate-token > /run/gate-token && chmod 0400 /run/gate-token")
@@ -351,6 +382,9 @@ pkgs.testers.runNixOSTest {
     )
     machine.wait_for_open_port(8081)
     machine.wait_for_unit("herdr-matrix-port-bare-11434.socket", "alice")
+    machine.wait_for_unit("herdr-matrix-port-mia-11434.socket", "alice")
+    machine.wait_until_succeeds("grep -qF @herdr-matrix-host /proc/net/unix")
+    machine.succeed("curl -sS -m 10 http://internet.test/answer")
     launcher = "/etc/profiles/per-user/alice/bin/herdr-matrix-agent-bare bare 2>&1"
     unset = machine.fail(f"sudo -u alice {launcher}")
     assert unset.strip() == "herdr-matrix-agent-bare: XDG_RUNTIME_DIR is not set; allow.ports needs it", unset
@@ -359,10 +393,14 @@ pkgs.testers.runNixOSTest {
     machine.execute("sudo -u alice sleep 600 >/dev/null 2>&1 &")
     machine.wait_until_succeeds("pgrep -u alice -x sleep")
     for agent, kind in [("bare", "pi"), ("nora", "claude"), ("mia", "claude"), ("olga", "opencode")]:
-        probed = machine.succeed(
-            "sudo -u alice env HERDR_PANE_ID=w1:p1 XDG_RUNTIME_DIR=/run/user/1000"
+        run = (
+            "env HERDR_PANE_ID=w1:p1 XDG_RUNTIME_DIR=/run/user/1000"
             f" /etc/profiles/per-user/alice/bin/herdr-matrix-agent-{agent} {agent} 2>&1"
         )
+        # mia in a terminal, as in a pane: the agent stays in its foreground group
+        if agent == "mia":
+            run = f"script -qec '{run}' /dev/null"
+        probed = machine.succeed(f"sudo -u alice {run}")
         assert probed.strip().endswith(f"probed {agent}"), probed
         machine.succeed(f"test -e /home/alice/{agent}/made")
         machine.succeed(f"test -e /home/alice/.local/state/herdr-matrix/agents/{agent}/{kind}/made")

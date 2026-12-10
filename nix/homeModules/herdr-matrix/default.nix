@@ -105,14 +105,14 @@ let
         network = lib.mkOption {
           type = lib.types.bool;
           default = true;
-          description = "Share the host's network with the agent, which it needs to reach its model. On, the agent shares the host's network namespace: it reaches each service on the host's loopback addresses and each abstract unix socket. A service that trusts a local caller or this user's uid trusts the agent, as an X server that accepts local users by uid (Xwayland with `SI:localuser`) does: the agent can read the clipboard and send input to X11 programs. On, `/run/systemd/resolve` is shown read-only when it exists, for name lookups. Off, the agent has no network. For an agent that needs only local services, set this to false and name the ports in {option}`programs.herdr.matrix.agents.<name>.sandbox.allow.ports`.";
+          description = "Give the agent a network of its own, which it needs to reach its model. On, `pasta` (passt) connects the agent's network namespace to the internet through the host, as this user. The agent does not reach the host's loopback addresses or its abstract unix sockets: for a service on the host's `127.0.0.1`, name its port in {option}`programs.herdr.matrix.agents.<name>.sandbox.allow.ports`. It does reach each address of the host on another interface, and so each service of the host that listens on all addresses. Name lookups go to `169.254.1.1`, where pasta answers with the host's resolver. Off, the agent has no network.";
         };
         ports = lib.mkOption {
           type = lib.types.attrsOf lib.types.str;
           default = { };
           example = { "11434" = "10.23.0.18:11444"; };
           description = ''
-            Give an agent without the network fixed TCP addresses. It needs {option}`programs.herdr.matrix.agents.<name>.sandbox.allow.network` off. The key is a port inside the sandbox, from 1024 to 65535; the value is the address outside, `host:port`. Inside, `127.0.0.1:<key>` reaches the value, and no other address exists.
+            Give the agent fixed TCP addresses. The key is a port inside the sandbox, from 1024 to 65535; the value is the address outside, `host:port`. Inside, `127.0.0.1:<key>` reaches the value. With {option}`programs.herdr.matrix.agents.<name>.sandbox.allow.network` off, no other address exists.
             Each port is a user socket `herdr-matrix-port-<name>-<port>.socket` on `$XDG_RUNTIME_DIR/herdr-matrix/ports/<name>/<port>`, only for this user; its service, `systemd-socket-proxyd`, connects to the value.
             The command binds that directory read-only, starts a `socat` per port on `127.0.0.1` in the sandbox, then the agent. While the directory is missing, the command stops with an error.
           '';
@@ -327,12 +327,10 @@ let
       bind = flag: path: [ flag path path ];
       setenv = name: value: [ "--setenv" name value ];
       args = [ "--unshare-all" ]
-        ++ lib.optional s.allow.network "--share-net"
+        ++ lib.optionals s.allow.network [ "--unshare-user" "--info-fd" "3" "--userns-block-fd" "4" "--block-fd" "4" ]
         ++ [ "--die-with-parent" "--clearenv" ]
         ++ lib.concatMap (bind "--ro-bind") [ "/nix/store" "/etc" "/run/current-system" ]
         ++ [ "--proc" "/proc" "--dev" "/dev" "--tmpfs" "/tmp" "--tmpfs" home ]
-        # Where `/etc/resolv.conf` points with systemd-resolved
-        ++ lib.optionals s.allow.network [ "--ro-bind-try" "/run/systemd/resolve" "/run/systemd/resolve" ]
         ++ bind "--bind" a.cwd
         ++ bind "--bind" p.state
         ++ lib.concatLists (lib.mapAttrsToList (key: file: [ "--ro-bind" "${file}" "${p.state}/${key}" ]) s.files)
@@ -376,14 +374,46 @@ let
       if ${lib.concatMapStringsSep " && " (path: "[ ! -L ${lib.escapeShellArg path} ] && [ ! -s ${lib.escapeShellArg path} ]") instructions}; then
         guide=(--ro-bind ${lib.escapeShellArgs [ "${cfg.matrix.guide}" (lib.head instructions) ]})
       fi
+    '' + lib.optionalString s.allow.network ''
+      # bwrap reads fd 4 twice. Its parent waits there for the uid map: a map
+      # from outside keeps bwrap from a nested user namespace, from which pasta
+      # cannot join the network. Its child waits there for pasta, which must
+      # come after bwrap brought up lo.
+      fifos=$(mktemp -d)
+      mkfifo "$fifos/info" "$fifos/block"
+      exec 3<>"$fifos/info" 4<>"$fifos/block"
+      rm -r -- "$fifos"
+      uid=$(id -u) gid=$(id -g)
+      (
+        fail() {
+          echo "herdr-matrix-agent-${id}: the network could not be set up" >&2
+          kill $$
+          exit 1
+        }
+        pid=
+        while [ -z "$pid" ] && IFS= read -r line; do
+          case $line in *'"child-pid"'*) pid=''${line##*: } pid=''${pid%,} ;; esac
+        done
+        [ -n "$pid" ] || fail
+        { echo deny > "/proc/$pid/setgroups" && echo "$uid $uid 1" > "/proc/$pid/uid_map" && echo "$gid $gid 1" > "/proc/$pid/gid_map"; } || fail
+        echo >&4
+        for _ in {1..500}; do
+          ! grep -qs 127.0.0.1 "/proc/$pid/net/fib_trie" || break
+          sleep 0.01
+        done
+        ${lib.getExe' pkgs.passt "pasta"} --config-net --quiet -T none -U none -t none -u none --no-map-gw --dns-forward 169.254.1.1 "$pid" || fail
+        echo >&4
+      ) <&3 &
     '' + ''
       exec ${lib.getExe' pkgs.bubblewrap "bwrap"} \
         ${lib.escapeShellArgs args} ${lib.optionalString guided "\"\${guide[@]}\" "}\
-        --setenv PATH ${lib.escapeShellArg "${lib.getBin cfg.matrix.package}/bin"}:"$PATH" \
+        ${lib.optionalString s.allow.network "--ro-bind ${resolvConf} \"$(readlink -f /etc/resolv.conf)\" "}--setenv PATH ${lib.escapeShellArg "${lib.getBin cfg.matrix.package}/bin"}:"$PATH" \
         --setenv TERM "''${TERM:-dumb}" \
         --setenv LANG "''${LANG:-C.UTF-8}" \
         ${run} "$@"
     '');
+  # pasta answers name lookups at this address with the host's resolver
+  resolvConf = pkgs.writeText "herdr-matrix-resolv.conf" "nameserver 169.254.1.1\n";
   # Two to four words of letters, as the keyword model spells them
   keywordText = text: builtins.match "[A-Za-z]+( [A-Za-z]+){1,3}" text != null;
   # The model is in the closure only while an agent has a keyword: the build
@@ -1059,10 +1089,6 @@ in
             {
               assertion = !on || s.allow.chats.rooms == [ ] || chats s;
               message = "${agent}.sandbox.allow.chats.rooms = ${show s.allow.chats.rooms}: the rooms limit sandbox.allow.chats.read and send, and neither is on. Set sandbox.allow.chats.read or sandbox.allow.chats.send to true, or remove the rooms.";
-            }
-            {
-              assertion = !on || s.allow.ports == { } || !s.allow.network;
-              message = "${agent}.sandbox.allow.network = true: sandbox.allow.ports is the way to reach a service without the network, so it needs the network off. Set sandbox.allow.network = false, or remove sandbox.allow.ports.";
             }
           ]
           ++ map

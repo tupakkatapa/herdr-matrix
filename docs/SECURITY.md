@@ -196,8 +196,13 @@ It does not see the rest of your home, `/run/user`, `/run/agenix`, herdr's socke
 
 Each grant is one path that only this sandbox holds:
 
-- `allow.network`, on by default, shares the host's network, which an agent needs to reach its model. Off, the agent has no network, not even `127.0.0.1`, except `allow.ports`.
-- `allow.ports` gives an agent without `allow.network` a fixed set of TCP addresses: inside, `127.0.0.1:11434` reaches `10.23.0.18:11444`, and no other address exists.
+- `allow.network`, on by default, gives the agent a network of its own, which it needs to reach its model.
+  - `pasta` (passt) connects the agent's network namespace to the internet through the host, as your user. It forwards no port in either direction and does not map the host's loopback.
+  - The agent does not reach the host's loopback addresses or its abstract unix sockets. For a service on the host's `127.0.0.1`, use `allow.ports`.
+  - Name lookups go to `169.254.1.1`, where pasta answers with the host's resolver.
+  - bubblewrap holds the agent until pasta set up the network. When pasta fails, the command stops with `the network could not be set up`.
+  - Off, the agent has no network, not even `127.0.0.1`, except `allow.ports`.
+- `allow.ports` gives an agent a fixed set of TCP addresses: inside, `127.0.0.1:11434` reaches `10.23.0.18:11444`. Without `allow.network`, no other address exists.
   - Each port is a user socket `herdr-matrix-port-nora-11434.socket` on `$XDG_RUNTIME_DIR/herdr-matrix/ports/nora/11434`, served by `systemd-socket-proxyd`.
   - The command binds that directory read-only and starts a `socat` per port in the sandbox before the agent.
   - While the sockets are not up, the command stops with an error.
@@ -235,9 +240,9 @@ The agent in the sandbox starts with a state directory of its own that holds onl
 ### What is not enforced
 
 - An agent started without `herdr-matrix-agent-<id>`, for example `claude` or `pi` typed by hand in the folder, is not confined.
-- An agent with `allow.network` shares the host's network namespace:
-  - It reaches each service on the host's loopback addresses and each abstract unix socket. A service that trusts a local caller or your uid trusts the agent.
-  - An X server that accepts local users by uid (Xwayland with `SI:localuser`) lets it read the clipboard and send input to X11 programs.
+- An agent with `allow.network` reaches each address that the host reaches, except the host's loopback:
+  - It reaches the host's addresses on other interfaces, such as a bridge of containers, and so each service of the host that listens on all addresses.
+  - It reaches the local network.
   - For an agent that needs only local services, set `allow.network = false` and name the ports in `allow.ports`.
 - `environment` and `files` are in the Nix store: each user and each confined agent on the host can read them. Do not put a secret there.
 - `!new` and a start by hand run your shell in the agent's folder before the command starts. A shell hook that runs code from the folder, such as direnv with an allowed `.envrc` or a shell prompt that runs `git` there, runs it outside the sandbox.

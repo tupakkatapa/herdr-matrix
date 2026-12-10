@@ -1042,6 +1042,7 @@ herdr-matrix help                           this text
 | The chat says `Some of your messages did not reach me. Send them again.` | More messages came between two syncs than the bot could read: over 1000, or the homeserver refused the read. The journal shows `error: gap in <room>: <why>`. | Send the messages again. |
 | `herdr-matrix chats` fails otherwise | The gate refused the request, or the homeserver failed. | Read `journalctl -u 'herdr-matrix-gate-*'`: one line per request, the command and `ok` or the error. |
 | A confined agent stops with `XDG_RUNTIME_DIR is not set; allow.ports needs it` | The command of an agent with `allow.ports` runs outside a session of your user, for example through `sudo`. | Start it in a herdr pane of your session. |
+| A confined agent stops with `the network could not be set up` | `pasta` could not join the agent's network namespace, or the uid map failed. pasta writes the cause above the line. | Check that your user may create user namespaces. Or set `allow.network = false` and name the model's port in `allow.ports`. |
 | A confined agent stops with `the sockets of allow.ports are not up` | The user sockets of `allow.ports` do not run. | Run `systemctl --user start herdr-matrix-port-<id>-<port>.socket`. |
 | The journal shows `queue <dir> emptied: more than 1000 entries` | A queue of `herdr-matrix prompt`, `send` or `react` held more than 1000 entries. The bot removed them all. | Find the program that floods the queue. |
 
