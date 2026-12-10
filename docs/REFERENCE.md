@@ -246,6 +246,7 @@ programs.herdr.matrix.speak.enable = true;
 
 - The user service `herdr-matrix-speak` runs the audio.cpp server. The bot reaches it on the socket `$XDG_RUNTIME_DIR/herdr-matrix/speak/speak.sock`. The server is ready when it answers `GET /health` with a success within 300 ms.
 - The server has the model twice, of one file: `phonon` makes a whole wav, and `phonon-stream` streams the audio as it makes it. A voice message comes from `phonon`. In a call, the first sentence of an answer streams. See [Speaking](#speaking).
+  - The server loads each entry on its own: the weights of the model are twice in the memory of the GPU. Phonon has 31 M parameters, so the second copy costs little.
 - The service is confined: it has no network and only unix sockets, the file system is read-only, and the home holds only the model, the voice and the directory of the socket. Of the devices, it has `/dev/dri`, the GPU. See [SECURITY.md](SECURITY.md#calls).
 - `herdr-matrix-models` downloads the model (`speak.model`) and the voice (`speak.voice`) to `~/.config/herdr/models`. Each start of `herdr-matrix-speak` waits for that download.
 - When the model or the voice is still missing after the download, `herdr-matrix-speak` fails and does not start again by itself. A later download that succeeds starts it.
@@ -493,6 +494,7 @@ programs.herdr.matrix.call = {
   - A first piece longer than 80 characters is cut after its last comma, semicolon or dash in the first 80, so the call starts sooner.
 - The first sentence that the call is to say, when nothing of the bot plays or waits before it, plays as the voice makes it. The voice server streams its audio into its wav, and the helper plays the wav while it grows. The call starts about 250 ms sooner than with a whole wav. The voice makes the next sentences whole while the first plays.
   - A voice server that answers the stream with an error, such as one without `phonon-stream`, makes the whole wav, as for the other sentences.
+  - The stream carries no sample rate. The bot takes it as 24 kHz, the rate of Phonon. It streams only while the last whole wav of the server was at 24 kHz, or before the first one. After a whole wav at another rate, each sentence is whole.
   - When the stream fails after its first audio, the bot sends Hush: the helper stops that wav. Then the call plays the failure tone, and the chat gets the answer, as when the voice fails before.
 - Without `speak.enable`, the bot marks no prompt `[call]`: what you say has `[Matrix] [voice]` alone, and the answers come as text only. The journal says `<room or pane> call: no voice; answers come as text only` once a call.
 - A turn without text says "Done." in the call, except a turn of a prompt from the machine. A turn that ends on `NOOP` says nothing.
