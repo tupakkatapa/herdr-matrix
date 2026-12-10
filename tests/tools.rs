@@ -1270,6 +1270,30 @@ fn failed_gpu_run_is_heard_on_the_cpu() {
 }
 
 #[test]
+fn gpu_run_that_times_out_leaves_the_cpu_its_own_time() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    // 500 ms of 16 kHz mono 16-bit wav
+    script(
+        dir.path(),
+        "ffmpeg",
+        r#"for a; do out=$a; done; head -c 16000 /dev/zero > "$out""#,
+    );
+    whisper_cli(
+        dir.path(),
+        r#"case " $* " in *" -ng "*) echo "on the CPU";; *) exec sleep 300;; esac"#,
+    );
+    let hearing = Hearing {
+        gpu: Some(0),
+        ..hearing(dir.path())
+    };
+    assert_eq!(
+        whisper(&hearing, &audio(dir.path()), "model", "auto", "").expect("whisper"),
+        "on the CPU"
+    );
+}
+
+#[test]
 fn no_gpu_set_leaves_the_choice_to_whisper() {
     let _serial = serial();
     let dir = TempDir::new();

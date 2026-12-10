@@ -872,9 +872,11 @@ pub fn whisper(
     let mut pieces = Vec::new();
     let mut runs = Runs::default();
     let parts = if whole {
-        let length = fs::metadata(audio)?.len().saturating_sub(WAV_HEAD) / BYTES_PER_MS;
-        deadline = started + hear_limit(length, hearing.timeout);
-        Ok(Vec::new())
+        fs::metadata(audio).map_err(Error::from).map(|meta| {
+            let length = meta.len().saturating_sub(WAV_HEAD) / BYTES_PER_MS;
+            deadline = started + hear_limit(length, hearing.timeout);
+            Vec::new()
+        })
     } else {
         split(
             hearing,
@@ -897,7 +899,9 @@ pub fn whisper(
         } else {
             pieces.iter().map(PathBuf::as_path).zip(parts).collect()
         };
-        let said = transcribe(hearing, &inputs, model, language, hint, log, deadline);
+        let limit = deadline.saturating_duration_since(started);
+        let cap = started + hearing.timeout;
+        let said = transcribe(hearing, &inputs, model, language, hint, log, (limit, cap));
         said.map(|(said, heard)| {
             runs.add(&heard);
             said
@@ -1109,10 +1113,10 @@ fn split(
     Ok(parts)
 }
 
-/// What whisper-cli hears in `inputs`, one run each, all by `deadline`,
-/// joined by the mark of the pause between them; and the runs of
-/// whisper-cli. Each input holds the stretch of the recording, start and
-/// end in ms, that comes with it.
+/// What whisper-cli hears in `inputs`, one run each, joined by the mark of
+/// the pause between them; and the runs of whisper-cli. Each input holds
+/// the stretch of the recording, start and end in ms, that comes with it.
+/// Each run, a retry too, gets `limit`, and ends by `cap` at the latest.
 fn transcribe(
     hearing: &Hearing,
     inputs: &[(&Path, (u64, u64))],
@@ -1120,15 +1124,16 @@ fn transcribe(
     language: &str,
     hint: &str,
     log: &dyn Fn(&str),
-    deadline: Instant,
+    (limit, cap): (Duration, Instant),
 ) -> Result<(Heard, Runs)> {
     let runs = RefCell::new(Runs::default());
+    let by = || (Instant::now() + limit).min(cap);
     let timed = |args: &[&str]| {
         let started = Instant::now();
         let ran = run_tool(
             &hearing.whisper,
             args,
-            deadline.saturating_duration_since(started),
+            by().saturating_duration_since(started),
         );
         let mut runs = runs.borrow_mut();
         runs.whisper.push((ms_since(started), ran.is_err()));
@@ -1192,7 +1197,7 @@ fn transcribe(
     let mut before: Option<u64> = None;
     for &(input, (start, end)) in inputs {
         let warm = match &hearing.warm {
-            Some(warm) => warm.hear(input, &fields, deadline, &runs, log)?,
+            Some(warm) => warm.hear(input, &fields, by(), &runs, log)?,
             None => None,
         };
         let said = transcript(
