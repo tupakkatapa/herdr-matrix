@@ -379,31 +379,61 @@ let
       # from outside keeps bwrap from a nested user namespace, from which pasta
       # cannot join the network. Its child waits there for pasta, which must
       # come after bwrap brought up lo.
+      # bwrap and the helper each hold one end of each FIFO, so the end of
+      # one is an end of file to the other. At an end of file of fd 4 bwrap
+      # goes on, so the helper kills bwrap's child before it gives up; bwrap
+      # stops with its child. The opens of both ends go through a read-write
+      # fd, which keeps them from blocking.
       fifos=$(mktemp -d)
       mkfifo "$fifos/info" "$fifos/block"
-      exec 3<>"$fifos/info" 4<>"$fifos/block"
+      exec 5<>"$fifos/info" 6<>"$fifos/block" 3>"$fifos/info" 4<"$fifos/block" 7<"$fifos/info" 8>"$fifos/block" 5<&- 6<&-
       rm -r -- "$fifos"
       uid=$(id -u) gid=$(id -g)
       (
-        fail() {
-          echo "herdr-matrix-agent-${id}: the network could not be set up" >&2
-          kill $$
+        pid= net=
+        # The namespace guards against a reused PID
+        stop() {
+          [ -z "$net" ] || [ "$(readlink "/proc/$pid/ns/net")" != "$net" ] || kill -KILL "$pid"
           exit 1
         }
-        pid=
+        # bwrap's child is the first process of its PID namespace, so it
+        # ignores the hangup of a closed pane
+        trap stop HUP TERM
+        fail() {
+          echo "herdr-matrix-agent-${id}: the network could not be set up" >&2
+          stop
+        }
+        # bwrap runs as this shell's PID: when it ends, the helper gets
+        # another parent
+        alive() {
+          local stat
+          read -r stat < "/proc/$BASHPID/stat" || return
+          stat=''${stat##*) } stat=''${stat#* }
+          [ "''${stat%% *}" = $$ ]
+        }
         while [ -z "$pid" ] && IFS= read -r line; do
           case $line in *'"child-pid"'*) pid=''${line##*: } pid=''${pid%,} ;; esac
         done
-        [ -n "$pid" ] || fail
+        # Without a child, bwrap stopped and said why
+        [ -n "$pid" ] || exit 1
+        net=$(readlink "/proc/$pid/ns/net") || fail
         { echo deny > "/proc/$pid/setgroups" && echo "$uid $uid 1" > "/proc/$pid/uid_map" && echo "$gid $gid 1" > "/proc/$pid/gid_map"; } || fail
+        alive || stop
         echo >&4
         for _ in {1..500}; do
+          alive || stop
           ! grep -qs 127.0.0.1 "/proc/$pid/net/fib_trie" || break
           sleep 0.01
         done
+        grep -qs 127.0.0.1 "/proc/$pid/net/fib_trie" || fail
         ${lib.getExe' pkgs.passt "pasta"} --config-net --quiet -T none -U none -t none -u none --no-map-gw --dns-forward 169.254.1.1 "$pid" || fail
+        alive || stop
         echo >&4
-      ) <&3 &
+        # bwrap's child sets --die-with-parent a moment after it reads fd 4
+        sleep 0.1
+        alive || stop
+      ) <&7 4>&8 3>&- 7<&- 8>&- &
+      exec 7<&- 8>&-
     '' + ''
       exec ${lib.getExe' pkgs.bubblewrap "bwrap"} \
         ${lib.escapeShellArgs args} ${lib.optionalString guided "\"\${guide[@]}\" "}\
