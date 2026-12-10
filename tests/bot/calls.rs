@@ -3076,6 +3076,42 @@ fn turn_that_ends_on_the_progress_the_call_said_says_nothing_more() {
 }
 
 #[test]
+fn typed_turn_that_ends_on_the_progress_the_call_said_posts_it_once() {
+    let (mut t, rtc) = in_call();
+    let said = voice(&mut t);
+    t.tell("run the tests");
+    t.start = t.matrix.sent().len();
+    t.set("wA:p1", "working");
+    t.poll();
+    let first = [("u1", "old answer"), ("u2", "Let me run them.")];
+    t.said("wA:p1", &first, None);
+    t.answers
+        .borrow_mut()
+        .get_mut("wA:p1")
+        .expect("a turn")
+        .tool_waits = true;
+    t.poll();
+    t.answers
+        .borrow_mut()
+        .get_mut("wA:p1")
+        .expect("a turn")
+        .tool_waits = false;
+    t.set("wA:p1", "idle");
+    t.poll();
+    t.poll();
+    t.poll();
+    assert!(t.bot.state().pending.is_empty());
+    assert_eq!(texts(&said.borrow()), ["Let me run them."]);
+    assert_eq!(t.new_msgs(), ["Let me run them.", "Done."]);
+    assert_eq!(
+        t.matrix.sent_key("msgtype", None)[t.start..],
+        ["m.notice", "m.text"]
+    );
+    let done = json!({"cue": "done"});
+    assert_eq!(rtc.borrow().sent.last(), Some(&done));
+}
+
+#[test]
 fn done_note_plays_once_when_the_end_is_posted_again() {
     let (mut t, rtc) = in_call();
     voice(&mut t);
@@ -3207,6 +3243,42 @@ fn transcript_off_hides_the_progress_the_call_says() {
     says_in_turn(&mut t, &[("u2", "Let me run them."), ("u3", "All pass.")]);
     assert_eq!(texts(&said.borrow()), ["Let me run them.", "All pass."]);
     assert_eq!(t.new_msgs(), Vec::<String>::new());
+}
+
+#[test]
+fn answer_with_a_tool_call_after_it_is_said_at_the_end_with_transcript_off() {
+    let (mut t, rtc) = in_call();
+    let said = voice(&mut t);
+    t.tell("!transcript off");
+    t.start = t.matrix.sent().len();
+    heard(&mut t, &rtc, 1, "check the temperature");
+    t.set("wA:p1", "working");
+    t.poll();
+    let tool = |t: &T, waits: bool| {
+        t.answers
+            .borrow_mut()
+            .get_mut("wA:p1")
+            .expect("a turn")
+            .tool_waits = waits;
+    };
+    let first = [("u1", "old answer"), ("u2", "Let me check.")];
+    t.said("wA:p1", &first, None);
+    tool(&t, true);
+    t.poll();
+    t.said(
+        "wA:p1",
+        &[first[0], first[1], ("u3", "It's 21 degrees.")],
+        None,
+    );
+    tool(&t, true);
+    t.poll();
+    tool(&t, false);
+    t.set("wA:p1", "idle");
+    t.poll();
+    t.poll();
+    t.poll();
+    assert_eq!(texts(&said.borrow()), ["Let me check.", "It's 21 degrees."]);
+    assert!(t.bot.state().pending.is_empty());
 }
 
 #[test]
@@ -5727,6 +5799,44 @@ fn call_is_recorded_with_its_answers() {
     assert_ne!(lines[2]["turn"], turn);
     let logged = t.log_lines().join("\n");
     assert!(!logged.contains("run the tests") && !logged.contains("All tests"));
+}
+
+#[test]
+fn turn_that_ends_on_a_tool_call_records_its_last_message() {
+    let (mut t, rtc) = in_call();
+    let spoken = t.dir.path().join("state").join("spoken");
+    record(&mut t, &spoken, None);
+    t.tell("!transcript on");
+    heard(&mut t, &rtc, 1, "run the tests");
+    t.set("wA:p1", "working");
+    t.poll();
+    let tool = |t: &T, waits: bool| {
+        t.answers
+            .borrow_mut()
+            .get_mut("wA:p1")
+            .expect("a turn")
+            .tool_waits = waits;
+    };
+    let first = [("u1", "old answer"), ("u2", "Running them.")];
+    t.said("wA:p1", &first, None);
+    tool(&t, true);
+    t.poll();
+    t.said(
+        "wA:p1",
+        &[first[0], first[1], ("u3", "All tests pass.")],
+        None,
+    );
+    tool(&t, true);
+    t.poll();
+    tool(&t, false);
+    t.set("wA:p1", "idle");
+    for _ in 0..3 {
+        t.poll();
+    }
+    assert!(t.bot.state().pending.is_empty());
+    let lines = recorded(&spoken, "1970-01");
+    assert_eq!(lines[1]["event"], "answered");
+    assert_eq!(lines[1]["text"], "All tests pass.");
 }
 
 /// `text`, heard in one segment from the first of `words` to the last,

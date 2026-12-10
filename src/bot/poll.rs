@@ -101,9 +101,11 @@ fn verdict(
     // began is of the turn before. The hooks tell the end with the message.
     let sure = hooked || record.is_none_or(|r| r.fresh || (r.begun && waiting.polls >= 2));
     if ended && waiting.progress.said && sure {
-        // The last message went out as progress, as a tool call came after
-        // it: the turn said no answer after its work
-        if held.is_none() && !waiting.local && !call_said_last(waiting) {
+        // The last message went to the chat as progress, as a tool call came
+        // after it: the turn said no answer after its work
+        let shown =
+            waiting.progress.hidden.is_none() && !waiting.last.as_deref().is_some_and(silent);
+        if held.is_none() && !waiting.local && shown {
             return End::Done;
         }
         let text = held
@@ -138,6 +140,16 @@ fn call_said_last(waiting: &Pending) -> bool {
     waiting.progress.said_first.is_some()
         && waiting.progress.said_first
             == waiting.seen.last().map(|id| id.clone().unwrap_or_default())
+}
+
+/// What the record keeps as the answer of the turn `waiting` that ended
+/// with "Done.": its last message, which went out as progress.
+fn done_answer(waiting: &Pending) -> String {
+    waiting
+        .last
+        .clone()
+        .filter(|_| waiting.progress.said)
+        .unwrap_or_else(|| "Done.".to_owned())
 }
 
 /// Where a poll stands: away is on, and it began with this poll.
@@ -758,7 +770,7 @@ impl Bot {
         }
         let answer = match &end {
             End::Answer(text) if !silent(text) => Some(text.clone()),
-            End::Done => Some("Done.".to_owned()),
+            End::Done => Some(done_answer(&waiting)),
             _ => None,
         };
         self.post_end(a, agents, chat, &waiting, end)?;
@@ -808,7 +820,7 @@ impl Bot {
         };
         // An end on the progress message that the call said: the call says
         // nothing more
-        let said = matches!(part, Part::Answer { .. })
+        let said = matches!(part, Part::Answer { .. } | Part::Done)
             && waiting.held.is_none()
             && call_said_last(waiting);
         let route = route(self.facts(part, waiting, chat));
@@ -1083,6 +1095,10 @@ impl Bot {
         let waiting = self.waiting(pane).clone();
         let first = ours && waiting.progress.said_first.is_none();
         let route = route(self.facts(Part::Progress { first }, &waiting, chat));
+        if ours {
+            self.waiting(pane).progress.hidden =
+                matches!(route.chat, Show::Hidden | Show::Unsaid).then(|| text.to_owned());
+        }
         if silent(text) {
             return Ok(());
         }

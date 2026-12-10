@@ -230,6 +230,22 @@ fn slash_command_is_not_marked() {
 }
 
 #[test]
+fn noop_with_a_tool_call_after_it_ends_the_turn_silently() {
+    let mut t = T::new();
+    t.prompted("Hello");
+    t.set("wA:p1", "working");
+    t.poll();
+    t.said("wA:p1", &[("u2", "NOOP")], None);
+    t.tool_waits("wA:p1");
+    t.poll();
+    t.set("wA:p1", "idle");
+    t.poll();
+    t.poll();
+    assert!(t.new_msgs().is_empty(), "{:?}", t.new_msgs());
+    assert!(t.bot.state().pending.is_empty());
+}
+
+#[test]
 fn answer_comes_back_while_present() {
     let mut t = T::new();
     t.prompted("Hello");
