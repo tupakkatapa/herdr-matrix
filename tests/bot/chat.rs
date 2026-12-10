@@ -1711,8 +1711,7 @@ fn held_message_of_an_agent_whose_pane_goes_is_posted() {
     t.said("wA:p1", &[("u2", "Found it, fixing now.")], None);
     t.poll();
     assert!(t.new_msgs().is_empty());
-    t.herdr.remove("wA:p1");
-    t.poll();
+    t.gone("wA:p1");
     assert_eq!(t.new_msgs(), ["repo-wA\n\nFound it, fixing now."]);
     assert_eq!(t.matrix.sent_key("msgtype", None)[t.start..], ["m.notice"]);
 }

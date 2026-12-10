@@ -17,7 +17,7 @@ use super::route::{By, Call, Facts, Part, Show, route};
 use super::{Bot, FOLLOW_UP, Here, PENDING_TTL, POLL_MAX, Post, TURN_POLL, To, due, silent};
 use crate::Result;
 use crate::herdr::{Agent, Status};
-use crate::kind::Turn;
+use crate::kind::{Kind, Turn};
 use crate::matrix::{Api as _, TYPING_TIMEOUT};
 use crate::render::speech;
 use crate::state::{After, Chat, InCall, Origin, Pending, Speaking};
@@ -258,6 +258,7 @@ impl Bot {
         };
         self.rename_own_chats(agents);
         self.forget_started(agents, now);
+        self.post_held_of_gone(agents, now);
         self.end_gone_chats(agents, now)?;
         self.open_configured_chats(agents);
         self.watch_starting(agents, now)?;
@@ -267,7 +268,6 @@ impl Bot {
         self.let_go(agents, now)?;
         let away = self.away();
         let began = away && !self.was_away;
-        self.post_held_of_gone(agents)?;
         self.forget(&current, now)?;
         self.release_notes(agents);
         let mut seen = current.clone();
@@ -643,27 +643,43 @@ impl Bot {
         if gone.is_empty() { Ok(()) } else { self.save() }
     }
 
-    /// Posts the message held back of each agent that the last poll listed
-    /// and this one does not: no later message or end comes for it.
-    fn post_held_of_gone(&mut self, agents: &[Agent]) -> Result<()> {
-        let polled = std::mem::replace(&mut self.polled, agents.to_vec());
-        for a in polled {
-            let Some(waiting) = self.state.pending.get(&a.pane_id) else {
-                continue;
-            };
-            if waiting.held.is_none() || agents.iter().any(|b| b.pane_id == a.pane_id) {
+    /// Posts the message held back of each agent missing from the list for
+    /// a while, as `end_gone_chats` ends an own chat: no later message or end
+    /// comes for it. A failed post is tried again at the next poll.
+    fn post_held_of_gone(&mut self, agents: &[Agent], now: f64) {
+        let here = |p: &str| agents.iter().any(|a| a.pane_id == p);
+        let pending = &self.state.pending;
+        self.polled.retain(|p, _| pending.contains_key(p));
+        for a in agents.iter().filter(|a| pending.contains_key(&a.pane_id)) {
+            self.polled.insert(a.pane_id.clone(), a.clone());
+        }
+        let held: Vec<String> = pending
+            .iter()
+            .filter(|(p, w)| w.held.is_some() && !here(p))
+            .map(|(p, _)| p.clone())
+            .collect();
+        self.held_missing.retain(|p, _| held.contains(p));
+        for pane in held {
+            let (polls, since) = self.held_missing.entry(pane.clone()).or_insert((0, now));
+            *polls += 1;
+            if *polls < GONE_POLLS || !due(now, *since, GONE_AFTER) {
                 continue;
             }
-            let own = waiting.origin.own;
-            let chat = self
-                .state
-                .own_chats
-                .get(&a.pane_id)
-                .filter(|_| own)
-                .cloned();
-            self.flush(&a, agents, chat.as_ref())?;
+            // A pane that went while the bot was down goes by its id
+            let a = self.polled.get(&pane).cloned().unwrap_or_else(|| Agent {
+                pane_id: pane.clone(),
+                status: Status::Done,
+                name: pane.clone(),
+                kind: Kind::parse(""),
+                cwd: None,
+                session: None,
+            });
+            let own = self.state.pending[&pane].origin.own;
+            let chat = self.state.own_chats.get(&pane).filter(|_| own).cloned();
+            if let Err(err) = self.flush(&a, agents, chat.as_ref()) {
+                self.log(&format!("error: {pane}: {err}"));
+            }
         }
-        Ok(())
     }
 
     pub(super) fn waiting(&mut self, pane: &str) -> &mut Pending {

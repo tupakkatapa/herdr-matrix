@@ -304,6 +304,53 @@ fn failed_post_does_not_lose_the_away_sweep() {
     assert_eq!(t.new_msgs().len(), 2);
 }
 
+/// A turn of wA:p1 whose newest message the bot holds back.
+fn holding(t: &mut T) {
+    t.prompted("Hello");
+    t.set("wA:p1", "working");
+    t.poll();
+    t.said("wA:p1", &[("u1", "old answer"), ("u2", "Looking.")], None);
+    t.poll();
+    assert!(t.new_msgs().is_empty());
+}
+
+#[test]
+fn pane_missing_for_one_poll_keeps_its_message_held() {
+    let mut t = T::new();
+    holding(&mut t);
+    t.herdr.remove("wA:p1");
+    t.poll();
+    t.set("wA:p1", "idle");
+    t.poll();
+    t.poll();
+    assert_eq!(t.new_msgs(), ["Looking."]);
+    assert_eq!(t.matrix.sent_key("msgtype", None)[t.start..], ["m.text"]);
+}
+
+#[test]
+fn held_message_of_a_gone_pane_is_posted_after_a_failed_send() {
+    let mut t = T::new();
+    holding(&mut t);
+    t.matrix.0.borrow_mut().fail_send = 1;
+    t.gone("wA:p1");
+    t.gone("wA:p1");
+    let msgs = t.new_msgs();
+    assert_eq!(msgs.len(), 1, "{msgs:?}");
+    assert!(msgs[0].ends_with("Looking."), "{msgs:?}");
+}
+
+#[test]
+fn held_message_of_a_pane_gone_during_a_restart_is_posted() {
+    let mut t = T::new();
+    holding(&mut t);
+    t.herdr.remove("wA:p1");
+    t.bot = t.make();
+    t.gone("wA:p1");
+    let msgs = t.new_msgs();
+    assert_eq!(msgs.len(), 1, "{msgs:?}");
+    assert!(msgs[0].ends_with("Looking."), "{msgs:?}");
+}
+
 #[test]
 fn turn_of_a_pane_that_is_gone_is_dropped() {
     let mut t = T::new();
