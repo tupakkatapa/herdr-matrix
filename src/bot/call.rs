@@ -160,6 +160,9 @@ struct Joined {
     dir: PathBuf,
     /// What the helper is to say, a sentence a file
     saying: Vec<Saying>,
+    /// The file of each job of the voice that the bot dropped: a job that
+    /// already ran may still write it, and it goes when its result comes
+    unmade: Vec<(u64, PathBuf)>,
     /// Until when what the helper said last may come back through the
     /// owner's microphone, and what it said
     echo: (f64, Vec<String>),
@@ -674,9 +677,6 @@ pub(super) struct Rtc {
     orphans: Vec<Orphan>,
     /// The files that ffmpeg makes music of, for a call
     making: Vec<music::Making>,
-    /// The file of each job of the voice that the bot dropped: a job that
-    /// already ran may still write it, and it goes when its result comes
-    unmade: Vec<(u64, PathBuf)>,
 }
 
 /// Where a call is, as the journal names it: the pane of an own chat, else
@@ -1406,6 +1406,7 @@ impl Bot {
                 respawned: false,
                 dir,
                 saying: Vec::new(),
+                unmade: Vec::new(),
                 echo: (0.0, Vec::new()),
                 unread: Vec::new(),
                 written: 0,
@@ -2761,8 +2762,11 @@ impl Bot {
         for (id, spoken) in made {
             if let Some((room, file)) = making(self, id) {
                 self.made(&room, &file, spoken);
-            } else if let Some(i) = self.rtc.unmade.iter().position(|(job, _)| *job == id) {
-                let (_, file) = self.rtc.unmade.swap_remove(i);
+            } else if let Some((joined, i)) = self.rtc.joined.values_mut().find_map(|j| {
+                let i = j.unmade.iter().position(|(job, _)| *job == id)?;
+                Some((j, i))
+            }) {
+                let (_, file) = joined.unmade.swap_remove(i);
                 if let Err(err) = files::remove(&file) {
                     self.log(&format!("error: {}: {err}", file.display()));
                 }
@@ -3214,14 +3218,20 @@ impl Bot {
     }
 
     /// Drops the jobs of the voice that makes `sayings`; the file of one
-    /// that already runs goes when its result comes.
+    /// that already runs goes when its result comes, or with its call.
     fn stop_making(&mut self, sayings: &[Saying]) {
         let making: Vec<u64> = sayings.iter().filter_map(|s| s.making).collect();
-        self.rtc.unmade.extend(
-            sayings
-                .iter()
-                .filter_map(|s| Some((s.making?, s.file.clone()))),
-        );
+        for saying in sayings {
+            if let Some(id) = saying.making
+                && let Some(joined) = self
+                    .rtc
+                    .joined
+                    .values_mut()
+                    .find(|j| saying.file.starts_with(&j.dir))
+            {
+                joined.unmade.push((id, saying.file.clone()));
+            }
+        }
         if let Some(voice) = self.deps.voice.as_mut().filter(|_| !making.is_empty()) {
             voice.drop_jobs(&making);
         }
