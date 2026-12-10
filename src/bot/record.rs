@@ -3,6 +3,7 @@
 //! line each, in a file for each month. It is never sent, and the journal
 //! never shows its text.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
@@ -14,8 +15,9 @@ use serde_json::{Value, json};
 use super::inbound::failure;
 use super::{Bot, To};
 use crate::gate::civil;
+use crate::matrix::{Api as _, As, Inbound, What};
 use crate::state::Chat;
-use crate::voice::Heard;
+use crate::voice::{Heard, no_words};
 use crate::{Error, Result, files};
 
 /// Where the bot records the turns, and how many days it keeps a line;
@@ -94,6 +96,50 @@ fn append_whole(
     })
 }
 
+/// The lines of each month file in `dir` that the bot can read.
+fn lines(dir: &Path) -> Result<Vec<Value>> {
+    let entries = match fs::read_dir(dir) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        entries => entries.map_err(on(dir))?,
+    };
+    let mut lines = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|ext| ext != "jsonl") {
+            continue;
+        }
+        let mut text = String::new();
+        files::open_inside(dir, &path)
+            .and_then(|mut file| file.read_to_string(&mut text))
+            .map_err(on(&path))?;
+        lines.extend(text.lines().filter_map(|l| serde_json::from_str(l).ok()));
+    }
+    Ok(lines)
+}
+
+/// Adds to `line` the words of `said`, with their times, and its pauses
+/// longer than [`PAUSE_RECORDED`], when whisper gave the times.
+fn add_words(line: &mut Value, said: &Heard) {
+    if said.words.iter().any(|w| w.start.is_some()) {
+        let pauses: Vec<_> = said
+            .pauses
+            .iter()
+            .filter(|p| p.ms > PAUSE_RECORDED)
+            .collect();
+        line["words"] = json!(said.words);
+        line["pauses"] = json!(pauses);
+    }
+}
+
+/// What a backfill of the record did: the lines it wrote, and the voice
+/// messages it could not hear and the rooms it could not read to the end,
+/// each with why.
+#[derive(Debug, Default)]
+pub struct Backfilled {
+    pub written: usize,
+    pub failed: Vec<(String, Error)>,
+}
+
 /// Removes from each month file in `dir` the lines older than `cutoff`, an
 /// RFC 3339 time in UTC, and a file that holds no line after that. A line
 /// without a time that the bot can read stays.
@@ -157,7 +203,8 @@ impl Bot {
     /// `voice` or `text`, or that the machine prompted it, `machine`, to the
     /// agent in `pane`, in `chat`; the id of the turn it starts. None without
     /// a record. The words of `said`, with their times, go in the line, and
-    /// its pauses longer than [`PAUSE_RECORDED`].
+    /// its pauses longer than [`PAUSE_RECORDED`]; the Matrix event of a
+    /// voice message, `message`, too.
     pub(super) fn record_heard(
         &mut self,
         medium: &str,
@@ -165,25 +212,126 @@ impl Bot {
         said: Option<&Heard>,
         pane: Option<&str>,
         chat: Option<&Chat>,
+        message: Option<&str>,
     ) -> Option<String> {
         self.deps.record.as_ref()?;
         let turn = files::random_name();
-        let (became, a_key_or_command) = self.typed(heard);
         let mut line = self.record_line(&turn, medium, pane, "heard", heard);
-        if a_key_or_command {
-            line["became"] = json!(became);
+        self.add_became(&mut line, heard);
+        if let Some(said) = said {
+            add_words(&mut line, said);
         }
-        if let Some(said) = said.filter(|said| said.words.iter().any(|w| w.start.is_some())) {
-            let pauses: Vec<_> = said
-                .pauses
-                .iter()
-                .filter(|p| p.ms > PAUSE_RECORDED)
-                .collect();
-            line["words"] = json!(said.words);
-            line["pauses"] = json!(pauses);
+        if let Some(message) = message {
+            line["message"] = json!(message);
         }
         self.write_record(&line, chat);
         Some(turn)
+    }
+
+    /// Adds to `line` the key or command that `heard` became, if any.
+    fn add_became(&self, line: &mut Value, heard: &str) {
+        let (became, a_key_or_command) = self.typed(heard);
+        if a_key_or_command {
+            line["became"] = json!(became);
+        }
+    }
+
+    /// Hears again the voice messages of the owner in the main chat and in
+    /// the own chats, and records each as a `heard` line at the time he
+    /// sent it, with its event as `message`. It skips a message whose
+    /// event the record holds, and one sent after the first line without
+    /// a `message`: the record holds the voice messages from then on. It
+    /// writes the lines in the order of their times, sends nothing, and
+    /// changes no state.
+    ///
+    /// # Errors
+    /// Without a record or a transcriber; when the record cannot be read or
+    /// written.
+    pub fn backfill(&mut self) -> Result<Backfilled> {
+        let Some(record) = self.deps.record.clone() else {
+            return Err(Error::Setting("no record: set record.enable".into()));
+        };
+        if self.deps.transcribe.is_none() {
+            return Err(Error::Setting(
+                "no transcriber: set transcribe.enable".into(),
+            ));
+        }
+        let old = lines(&record.dir)?;
+        let known: BTreeSet<&str> = old.iter().filter_map(|l| l["message"].as_str()).collect();
+        let since = old
+            .iter()
+            .filter(|l| l.get("message").is_none())
+            .filter_map(|l| l["at"].as_str())
+            .min();
+        let mut rooms: Vec<(String, Option<Chat>)> = Vec::new();
+        if let Some(control) = self.state.control.clone() {
+            rooms.push((control, None));
+        }
+        rooms.extend(
+            self.state
+                .own_chats
+                .values()
+                .map(|chat| (chat.room.clone(), Some(chat.clone()))),
+        );
+        let owner = self.deps.owner.clone();
+        let mut done = Backfilled::default();
+        let mut new = Vec::new();
+        for (room, chat) in rooms {
+            let by = chat.as_ref().map_or(As::Bot, |c| As::User(&c.user));
+            let mut from = None;
+            loop {
+                let (page, end) = match self.matrix.messages(&room, by, from.as_deref(), None) {
+                    Ok(read) => read,
+                    Err(err) => {
+                        done.failed.push((room.clone(), err));
+                        break;
+                    }
+                };
+                for ev in &page {
+                    let Some(Inbound {
+                        id: Some(id),
+                        ts,
+                        what: What::Voice(media),
+                        ..
+                    }) = Inbound::parse(ev, &owner)
+                    else {
+                        continue;
+                    };
+                    let at = stamp(ts);
+                    if known.contains(id.as_str())
+                        || since.is_some_and(|since| at.as_str() >= since)
+                    {
+                        continue;
+                    }
+                    let heard = match self.hear(&media) {
+                        Ok(heard) if no_words(&heard.text) => continue,
+                        Ok(heard) => heard,
+                        Err(err) => {
+                            done.failed.push((id, err));
+                            continue;
+                        }
+                    };
+                    let mut line = json!({"at": at, "turn": files::random_name(), "medium": "voice",
+                        "agent": chat.as_ref().and_then(|c| c.name.as_ref()),
+                        "cwd": chat.as_ref().and_then(|c| c.agent.as_ref()),
+                        "event": "heard", "text": heard.text});
+                    self.add_became(&mut line, &heard.text);
+                    add_words(&mut line, &heard);
+                    line["message"] = json!(id);
+                    new.push(line);
+                }
+                match end {
+                    Some(end) if !page.is_empty() => from = Some(end),
+                    _ => break,
+                }
+            }
+        }
+        new.sort_by(|a, b| a["at"].as_str().cmp(&b["at"].as_str()));
+        for line in &new {
+            append(&record.dir, line["at"].as_str().unwrap_or_default(), line)?;
+            done.written += 1;
+        }
+        Ok(done)
     }
 
     /// Records `text`, the answer of the agent in `pane` in the turn `turn`

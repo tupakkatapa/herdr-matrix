@@ -1205,6 +1205,14 @@ in
         };
         Install.WantedBy = [ "default.target" ];
       };
+      # Started by hand: the settings of the bot, run once
+      systemd.user.services.herdr-matrix-backfill = lib.mkIf (cfg.matrix.record.enable && transcribes) {
+        Unit.Description = "herdr Matrix bot: record the voice messages that the record lacks";
+        Service = removeAttrs config.systemd.user.services.herdr-matrix.Service [ "Restart" "RestartSec" ] // {
+          Type = "oneshot";
+          ExecStart = "${lib.getExe cfg.matrix.package} backfill";
+        };
+      };
       # The server takes the agents' text
       systemd.user.services.herdr-matrix-speak = lib.mkIf speaks (serverUnit {
         description = "herdr Matrix bot voice";

@@ -647,7 +647,14 @@ impl Bot {
             ..Origin::default()
         };
         let record = self
-            .record_heard("machine", &prompt.text, None, Some(pane), chat.as_ref())
+            .record_heard(
+                "machine",
+                &prompt.text,
+                None,
+                Some(pane),
+                chat.as_ref(),
+                None,
+            )
             .map(|turn| (turn, "machine"));
         let what = Expect {
             origin,

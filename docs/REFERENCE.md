@@ -732,6 +732,7 @@ programs.herdr.matrix.record = {
   | `text` | What whisper heard, what you wrote, or the prompt; or the last message of the answer |
   | `became` | On a `heard` line, when the words became a key or a command: that key or command |
   | `words` | On a `heard` line of a call or a voice message, when whisper gave times: each word as whisper heard it, with `start` and `end` when whisper gave them, in ms from the start of the recording, or of the first utterance of the prompt that has a time. Inside a segment of whisper, the times are approximate |
+  | `message` | On a `heard` line of a voice message: the id of its Matrix event |
   | `pauses` | With `words`: each pause of more than 0.5 s between two segments of whisper, two stretches of a voice message or two utterances of a call, as `after`, the index of the word in `words` before it, from 0, and `ms`, its length. A pause inside a segment is not in it |
 
 - The `at` of a `heard` line is when the bot acted on what you said: in a call, after your silence.
@@ -742,6 +743,10 @@ programs.herdr.matrix.record = {
 - With `keepDays`, the bot removes the lines older than that many days, at its start and then each hour. A file that then holds no line goes too.
 - When the bot cannot write the record, the turn goes on. The journal says `error: record: <why>`, and the chat says once a run, quietly, `Could not record what you said: <why>`.
 - A line that the bot cannot write whole, as on a full disk, leaves no part in the file. The removal of old lines writes the new file to disk before it replaces the old one, and removes what an earlier removal that stopped left.
+- `herdr-matrix backfill` records again the voice messages that the record lacks. It reads the history of the main chat and of the own chats that are open, as far back as the homeserver keeps it, downloads each of your voice messages, and hears it with whisper again. Each gets a `heard` line at the time you sent it, with its `message`, `words` and `pauses`. `agent` and `cwd` are those of the own chat, or `null` in the main chat. It sends nothing to the chat and changes no state of the bot.
+  - It skips a voice message whose event a line holds. It also skips one sent at or after the first line without a `message`: the record holds the voice messages from then on. So a second run writes nothing twice.
+  - It adds the new lines at the end of their month files, in the order of their times.
+  - With the module, run `systemctl --user start herdr-matrix-backfill`; the unit has the settings of the bot. `journalctl --user -u herdr-matrix-backfill` shows how many it recorded, and each one it could not hear. It needs `record.enable` and `transcribe.enable`.
 - The journal never shows the text of the record. [SECURITY.md](SECURITY.md#record-of-the-turns) says who can read it.
 
 ## Settings
@@ -976,6 +981,7 @@ herdr-matrix react <emoji> [--to <words>]   react to the owner's newest message 
 herdr-matrix react --clear [--to <words>]   remove that reaction
 herdr-matrix chats rooms|read|search|send   the owner's bridged chats, through the gate
 herdr-matrix guide                          print how the chat works, for an agent
+herdr-matrix backfill                       hear the owner's voice messages in the chats again, and record those the record lacks; sends nothing
 herdr-matrix hook                           report a turn to the bot, as a hook of Claude Code: its JSON on stdin; says nothing and exits 0
 herdr-matrix gate                           answer one request of the gate, on stdin and stdout
 herdr-matrix help                           this text

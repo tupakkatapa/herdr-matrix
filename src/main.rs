@@ -16,6 +16,7 @@ const USAGE: &str = "usage: herdr-matrix                                run the 
        herdr-matrix react --clear [--to <words>]   remove that reaction
        herdr-matrix chats rooms|read|search|send   the owner's bridged chats, through the gate
        herdr-matrix guide                          print how the chat works, for an agent
+       herdr-matrix backfill                       hear the owner's voice messages in the chats again, and record those the record lacks; sends nothing
        herdr-matrix hook                           report a turn to the bot, as a hook of Claude Code: its JSON on stdin; says nothing and exits 0
        herdr-matrix gate                           answer one request of the gate, on stdin and stdout
        herdr-matrix help                           this text";
@@ -55,6 +56,23 @@ fn hook(env: &dyn Fn(&str) -> Option<String>) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Records the voice messages that the record lacks; each one it could
+/// not hear, and each room it could not read, goes to stderr and makes the
+/// exit 1.
+fn backfill(env: &dyn Fn(&str) -> Option<String>) -> anyhow::Result<ExitCode> {
+    let (wake, _woken) = std::sync::mpsc::channel();
+    let done = from_env(env, &wake)?.backfill()?;
+    for (id, err) in &done.failed {
+        eprintln!("herdr-matrix: {id}: {err}");
+    }
+    println!("Recorded {} voice messages.", done.written);
+    Ok(if done.failed.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
 fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
@@ -82,7 +100,7 @@ fn run() -> anyhow::Result<ExitCode> {
             if help(arg)
                 && matches!(
                     command.as_str(),
-                    "send" | "play" | "prompt" | "react" | "guide" | "hook"
+                    "send" | "play" | "prompt" | "react" | "guide" | "hook" | "backfill"
                 ) =>
         {
             println!("{USAGE}");
@@ -97,6 +115,7 @@ fn run() -> anyhow::Result<ExitCode> {
             return Ok(ExitCode::SUCCESS);
         }
         [command] if command == "hook" => return Ok(hook(&env)),
+        [command] if command == "backfill" => return backfill(&env),
         [command, flag, dir, text @ ..]
             if command == "prompt" && flag == "--cwd" && !text.is_empty() =>
         {

@@ -189,7 +189,7 @@ impl Bot {
         let typed;
         let how = match how.record {
             None if kind == Delivery::Prompt => {
-                typed = self.record_heard("text", text, None, Some(&a.pane_id), chat);
+                typed = self.record_heard("text", text, None, Some(&a.pane_id), chat, None);
                 How {
                     record: typed.as_deref(),
                     ..how

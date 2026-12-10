@@ -41,7 +41,7 @@ impl Bot {
                 self.say(said, To::chat(chat))?;
                 return Ok(None);
             }
-            let record = self.record_heard("voice", &heard.text, Some(&heard), to, chat);
+            let record = self.record_heard("voice", &heard.text, Some(&heard), to, chat, id);
             let typed = self.echo(&heard.text, id, chat, self.state.transcript)?;
             Ok(Some((typed, record)))
         });
@@ -111,7 +111,7 @@ impl Bot {
             .map(str::to_owned)
             .or_else(|| self.attached(&self.listed).map(|a| a.pane_id.clone()));
         let heard = said.text.as_str();
-        let record = self.record_heard("call", heard, Some(said), to.as_deref(), chat);
+        let record = self.record_heard("call", heard, Some(said), to.as_deref(), chat, None);
         let (as_typed, became) = self.typed(heard);
         let shown = self.state.transcript || became;
         // A prompt goes before the chat shows it, a key or command after
@@ -155,7 +155,7 @@ impl Bot {
     }
 
     /// What a voice message says.
-    fn hear(&mut self, media: &Media) -> Result<Heard> {
+    pub(in crate::bot) fn hear(&mut self, media: &Media) -> Result<Heard> {
         let dir = self.deps.files.clone();
         let path = self.keep(media, &dir)?;
         let heard = self.deps.transcribe.as_ref().map_or_else(

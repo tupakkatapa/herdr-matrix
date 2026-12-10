@@ -652,6 +652,8 @@ in
       on = withRecord { enable = true; };
       kept = withRecord { enable = true; keepDays = 30; };
       env = config: (service config).Service.Environment;
+      heard = eval { programs.herdr = lib.recursiveUpdate hears.programs.herdr { matrix.record.enable = true; }; };
+      backfill = heard.systemd.user.services.herdr-matrix-backfill;
     in
     pass "herdr-matrix-module-record" {
       off-unit-unchanged = service (withRecord { }) == service bare;
@@ -662,6 +664,12 @@ in
       days-need-record = fails "programs.herdr.matrix.record.keepDays = 30: it sets how long the record keeps a line, and programs.herdr.matrix.record.enable is false. Set programs.herdr.matrix.record.enable = true, or remove programs.herdr.matrix.record.keepDays."
         (withRecord { keepDays = 30; });
       days-positive = !(builtins.tryEval (withRecord { enable = true; keepDays = 0; }).programs.herdr.matrix.record.keepDays).success;
+      no-backfill-unheard = !(on.systemd.user.services ? herdr-matrix-backfill);
+      no-backfill-unrecorded = !(hears.systemd.user.services ? herdr-matrix-backfill);
+      backfill-settings = removeAttrs backfill.Service [ "Type" "ExecStart" ]
+        == removeAttrs (service heard).Service [ "Restart" "RestartSec" "ExecStart" ];
+      backfill-once = backfill.Service.Type == "oneshot" && lib.hasSuffix "/herdr-matrix backfill" backfill.Service.ExecStart;
+      backfill-by-hand = !(backfill ? Install);
     };
   # Per-agent settings: none, no file and no prompt units; else the
   # file, and a service and timer per prompt that pass its text whole

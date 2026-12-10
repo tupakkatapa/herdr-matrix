@@ -291,8 +291,9 @@ pub trait Api: Matrix {
         }
     }
 
-    /// Up to 100 events of a room before `from`, back to `to`, newest
-    /// first; and where the next of them start, unless these are the last.
+    /// Up to 100 events of a room before `from`, or the newest without it,
+    /// back to `to`, or the first without it, newest first; and where the
+    /// next of them start, unless these are the last.
     ///
     /// # Errors
     /// When the request fails or the answer has no events.
@@ -300,10 +301,13 @@ pub trait Api: Matrix {
         &mut self,
         room: &str,
         by: As,
-        from: &str,
-        to: &str,
+        from: Option<&str>,
+        to: Option<&str>,
     ) -> Result<(Vec<Value>, Option<String>)> {
-        let mut query = vec![("dir", "b"), ("from", from), ("to", to), ("limit", "100")];
+        let mut query = vec![("dir", "b")];
+        query.extend(from.map(|from| ("from", from)));
+        query.extend(to.map(|to| ("to", to)));
+        query.push(("limit", "100"));
         query.extend(by.query());
         let mut resp = self.call(
             "GET",
@@ -463,7 +467,11 @@ mod tests {
     #[test]
     fn page_of_a_gap_waits_ten_seconds_at_most() {
         let mut matrix = Timed(Vec::new());
-        assert!(matrix.messages("!r:e.org", As::Bot, "p0", "n").is_err());
+        assert!(
+            matrix
+                .messages("!r:e.org", As::Bot, Some("p0"), Some("n"))
+                .is_err()
+        );
         assert_eq!(matrix.0, [Duration::from_secs(10)]);
     }
 

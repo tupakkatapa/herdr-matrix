@@ -32,7 +32,7 @@ use crate::worker::Jobs;
 use crate::{Error, Result, files};
 
 pub use call::{DEVICE, LEAVE_DELAY, RESTART_EVERY, state_key};
-pub use record::Record;
+pub use record::{Backfilled, Record};
 
 /// Marks a prompt from the chat, so the agent answers for a phone
 pub const MARK: &str = "[Matrix]";

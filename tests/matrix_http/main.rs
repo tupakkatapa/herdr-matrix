@@ -486,7 +486,7 @@ fn messages_are_read_back_to_a_token() {
     let mut matrix = Http::new(&server.url, "tok");
     assert_eq!(
         matrix
-            .messages("!r:e.org", As::User("@c:e.org"), "p", "s")
+            .messages("!r:e.org", As::User("@c:e.org"), Some("p"), Some("s"))
             .expect("messages"),
         (
             vec![json!({"event_id": "$b"}), json!({"event_id": "$a"})],
@@ -506,7 +506,7 @@ fn messages_at_the_end_have_no_token() {
     let mut matrix = Http::new(&server.url, "tok");
     assert_eq!(
         matrix
-            .messages("!r:e.org", As::Bot, "p", "s")
+            .messages("!r:e.org", As::Bot, Some("p"), Some("s"))
             .expect("messages"),
         (Vec::new(), None)
     );

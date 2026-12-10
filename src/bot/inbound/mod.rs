@@ -449,10 +449,11 @@ impl Bot {
             let mut older = Vec::new();
             why = 'read: {
                 for _ in 0..GAP_PAGES {
-                    let (mut page, end) = match self.matrix.messages(room, by, &from, since) {
-                        Ok(read) => read,
-                        Err(err) => break 'read Some(err.to_string()),
-                    };
+                    let (mut page, end) =
+                        match self.matrix.messages(room, by, Some(&from), Some(since)) {
+                            Ok(read) => read,
+                            Err(err) => break 'read Some(err.to_string()),
+                        };
                     let seen = page.iter().position(handled);
                     if let Some(at) = seen {
                         page.truncate(at);
