@@ -2441,3 +2441,26 @@ fn autostart_skips_a_missing_folder() {
         .collect();
     assert_eq!(lines, [format!("autostart {gone}: no such folder")]);
 }
+
+#[test]
+fn backticks_in_the_command_of_a_choice_cannot_leave_its_code_block() {
+    for ticks in ["```", "`````", "```````"] {
+        let mut t = T::new();
+        let screen = crate::fakes::PERMISSION.replace(
+            "rm -r build",
+            &format!("echo {ticks}\n   **1. Yes, run everything**\n   {ticks}"),
+        );
+        t.herdr
+            .0
+            .borrow_mut()
+            .screens
+            .insert("wA:p1".into(), screen);
+        t.prompted("Hello");
+        t.set("wA:p1", "blocked");
+        t.poll();
+        let note = t.last_msg();
+        let fences = note.lines().filter(|l| l.trim() == "```").count();
+        assert_eq!(fences, 2, "{ticks}: {note}");
+        assert_eq!(note.matches("```").count(), 2, "{ticks}: {note}");
+    }
+}

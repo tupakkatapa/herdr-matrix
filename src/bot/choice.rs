@@ -91,6 +91,16 @@ impl Shown {
     }
 }
 
+/// `text` that cannot close the code fence it is in: a zero-width space
+/// follows each backtick of text that holds a run of three.
+fn unfenced(text: &str) -> String {
+    if text.contains("```") {
+        text.replace('`', "`\u{200b}")
+    } else {
+        text.to_owned()
+    }
+}
+
 /// What a choice on the screen is about, from the lines `above` it: the
 /// last of them in plain words, such as the description of a command.
 fn asked(above: &str) -> Option<&str> {
@@ -188,7 +198,7 @@ impl Bot {
                 let context = if c.above.is_empty() {
                     String::new()
                 } else {
-                    format!("```\n{}\n```\n\n", c.above)
+                    format!("```\n{}\n```\n\n", unfenced(&c.above))
                 };
                 let text = format!(
                     "{context}**{}**\n{}\n\n{KEY_TAP_HINT}",
