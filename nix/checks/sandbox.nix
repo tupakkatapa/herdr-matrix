@@ -185,7 +185,12 @@
       plain=${wrapper plain}
       grep -qF -- "--unshare-all --unshare-user --info-fd 3 --userns-block-fd 4 --block-fd 4 --die-with-parent" "$plain"
       grep -qF -- "/bin/pasta --config-net --quiet -T none -U none -t none -u none --no-map-gw --dns-forward 169.254.1.1 \"\$pid\" || fail" "$plain"
-      grep -qF -- "-herdr-matrix-resolv.conf \"\$(readlink -m /etc/resolv.conf)\" --setenv PATH" "$plain"
+      grep -qF -- "/bin/timeout 10 /nix/store/" "$plain"
+      grep -qF -- "-herdr-matrix-resolv.conf \"\$(/nix/store/" "$plain"
+      grep -qF -- "/bin/readlink -m /etc/resolv.conf)\" --setenv PATH" "$plain"
+      for tool in mktemp mkfifo rm id readlink grep sleep; do
+        if grep -qE -- "(^|[ (!])$tool " "$plain"; then echo "from PATH: $tool"; exit 1; fi
+      done
       if grep -qF -- --share-net "$plain"; then exit 1; fi
       grep -qF -- "--setenv HERDR_MATRIX_UPLOADS" "$plain"
       if grep -qF -- /run/herdr-matrix-gate "$plain"; then exit 1; fi

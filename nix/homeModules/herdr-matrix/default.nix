@@ -384,16 +384,16 @@ let
       # goes on, so the helper kills bwrap's child before it gives up; bwrap
       # stops with its child. The opens of both ends go through a read-write
       # fd, which keeps them from blocking.
-      fifos=$(mktemp -d)
-      mkfifo "$fifos/info" "$fifos/block"
+      fifos=$(${coreutils}/mktemp -d)
+      ${coreutils}/mkfifo "$fifos/info" "$fifos/block"
       exec 5<>"$fifos/info" 6<>"$fifos/block" 3>"$fifos/info" 4<"$fifos/block" 7<"$fifos/info" 8>"$fifos/block" 5<&- 6<&-
-      rm -r -- "$fifos"
-      uid=$(id -u) gid=$(id -g)
+      ${coreutils}/rm -r -- "$fifos"
+      uid=$(${coreutils}/id -u) gid=$(${coreutils}/id -g)
       (
         pid= net=
         # The namespace guards against a reused PID
         stop() {
-          [ -z "$net" ] || [ "$(readlink "/proc/$pid/ns/net")" != "$net" ] || kill -KILL "$pid"
+          [ -z "$net" ] || [ "$(${coreutils}/readlink "/proc/$pid/ns/net")" != "$net" ] || kill -KILL "$pid"
           exit 1
         }
         # bwrap's child is the first process of its PID namespace, so it
@@ -416,28 +416,29 @@ let
         done
         # Without a child, bwrap stopped and said why
         [ -n "$pid" ] || exit 1
-        net=$(readlink "/proc/$pid/ns/net") || fail
+        net=$(${coreutils}/readlink "/proc/$pid/ns/net") || fail
         { echo deny > "/proc/$pid/setgroups" && echo "$uid $uid 1" > "/proc/$pid/uid_map" && echo "$gid $gid 1" > "/proc/$pid/gid_map"; } || fail
         alive || stop
         echo >&4
         for _ in {1..500}; do
           alive || stop
-          ! grep -qs 127.0.0.1 "/proc/$pid/net/fib_trie" || break
-          sleep 0.01
+          ! ${grep} -qs 127.0.0.1 "/proc/$pid/net/fib_trie" || break
+          ${coreutils}/sleep 0.01
         done
-        grep -qs 127.0.0.1 "/proc/$pid/net/fib_trie" || fail
-        ${lib.getExe' pkgs.passt "pasta"} --config-net --quiet -T none -U none -t none -u none --no-map-gw --dns-forward 169.254.1.1 "$pid" || fail
+        ${grep} -qs 127.0.0.1 "/proc/$pid/net/fib_trie" || fail
+        # A pasta that hangs must not hang the pane
+        ${coreutils}/timeout 10 ${lib.getExe' pkgs.passt "pasta"} --config-net --quiet -T none -U none -t none -u none --no-map-gw --dns-forward 169.254.1.1 "$pid" || fail
         alive || stop
         echo >&4
         # bwrap's child sets --die-with-parent a moment after it reads fd 4
-        sleep 0.1
+        ${coreutils}/sleep 0.1
         alive || stop
       ) <&7 4>&8 3>&- 7<&- 8>&- &
       exec 7<&- 8>&-
     '' + ''
       exec ${lib.getExe' pkgs.bubblewrap "bwrap"} \
         ${lib.escapeShellArgs args} ${lib.optionalString guided "\"\${guide[@]}\" "}\
-        ${lib.optionalString s.allow.network "--ro-bind ${resolvConf} \"$(readlink -m /etc/resolv.conf)\" "}--setenv PATH ${lib.escapeShellArg "${lib.getBin cfg.matrix.package}/bin"}:"$PATH" \
+        ${lib.optionalString s.allow.network "--ro-bind ${resolvConf} \"$(${coreutils}/readlink -m /etc/resolv.conf)\" "}--setenv PATH ${lib.escapeShellArg "${lib.getBin cfg.matrix.package}/bin"}:"$PATH" \
         --setenv TERM "''${TERM:-dumb}" \
         --setenv LANG "''${LANG:-C.UTF-8}" \
         ${run} "$@"
@@ -445,6 +446,8 @@ let
   # pasta answers name lookups at this address with the host's resolver
   # It goes on the target of `/etc/resolv.conf`, also a missing one, such
   # as the stub of a systemd-resolved that does not run: bwrap creates it
+  coreutils = "${pkgs.coreutils}/bin";
+  grep = lib.getExe pkgs.gnugrep;
   resolvConf = pkgs.writeText "herdr-matrix-resolv.conf" "nameserver 169.254.1.1\n";
   # Two to four words of letters, as the keyword model spells them
   keywordText = text: builtins.match "[A-Za-z]+( [A-Za-z]+){1,3}" text != null;

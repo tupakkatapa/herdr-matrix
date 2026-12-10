@@ -21,6 +21,12 @@ let
     }
     online() { (exec 3<>/dev/tcp/127.0.0.1/8008) 2>/dev/null; }
 
+    # A name lookup, as `lookup`
+    if [ "$me" = lookup ]; then
+      [ "$(curl -sS -m 10 http://internet.test/answer)" = "from the internet" ] || fail "no internet"
+      echo "probed $me"
+      exit 0
+    fi
     # A start beside a symlink at the instruction file, as `linked`
     if [ "$me" = linked ]; then
       [ -L "$CLAUDE_CONFIG_DIR/CLAUDE.md" ] || fail "no symlink"
@@ -325,6 +331,8 @@ pkgs.testers.runNixOSTest {
     # The node `internet` is the way out and the name server
     networking.defaultGateway = nodes.internet.networking.primaryIPAddress;
     networking.nameservers = [ nodes.internet.networking.primaryIPAddress ];
+    # Its stub at 127.0.0.53 is the resolver of /etc/resolv.conf
+    services.resolved.enable = true;
   };
   # The internet of an agent with `allow.network`: a web server and the name
   # `internet.test`
@@ -425,6 +433,12 @@ pkgs.testers.runNixOSTest {
         "sudo -u alice env XDG_RUNTIME_DIR=/run/user/1000 /etc/profiles/per-user/alice/bin/herdr-matrix-agent-mia linked 2>&1"
     )
     assert linked.strip().endswith("probed linked"), linked
+    # A host whose resolver is no stub on its loopback
+    machine.succeed("ln -sfn /run/systemd/resolve/resolv.conf /etc/resolv.conf")
+    looked = machine.succeed(
+        "sudo -u alice env XDG_RUNTIME_DIR=/run/user/1000 /etc/profiles/per-user/alice/bin/herdr-matrix-agent-mia lookup 2>&1"
+    )
+    assert looked.strip().endswith("probed lookup"), looked
     machine.succeed("systemctl cat herdr-matrix-gate-alice.nora.socket herdr-matrix-gate-alice.mia.socket")
     machine.fail("systemctl cat herdr-matrix-gate-alice.bare.socket")
 
