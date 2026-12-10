@@ -439,6 +439,31 @@ fn whisper_server_that_answers_late_has_the_whole_time() {
 }
 
 #[test]
+fn hung_whisper_server_times_out_by_the_length_of_the_utterance() {
+    let dir = TempDir::new();
+    let utterance = dir.path().join("1.wav");
+    // A wav head and 500 ms of 16 kHz mono 16-bit silence
+    let mut wav = b"RIFF\0\0\0\0WAVE".to_vec();
+    wav.resize(44 + 16_000, 0);
+    fs::write(&utterance, wav).expect("write");
+    let socket = dir.path().join("hear.sock");
+    let _listener = UnixListener::bind(&socket).expect("bind");
+    let hearing = Hearing {
+        warm: Some(Arc::new(Warm::new(socket))),
+        ..hearing(dir.path())
+    };
+    let started = Instant::now();
+    let err = voice::whisper(&hearing, &utterance, "model", "fi", "", true, &|_| {})
+        .expect_err("times out");
+    let took = started.elapsed();
+    assert_eq!(err.to_string(), "the whisper server timed out");
+    assert!(
+        (Duration::from_secs(11)..Duration::from_secs(20)).contains(&took),
+        "{took:?}"
+    );
+}
+
+#[test]
 fn whisper_server_that_times_out_fails_the_run_and_a_short_one_is_not_left_alone() {
     let _serial = serial();
     let dir = TempDir::new();
@@ -885,6 +910,28 @@ fn hung_tool_is_named() {
     let err = whisper(&hearing, &audio, "model", "auto", "").expect_err("times out");
     assert_eq!(err.to_string(), "ffmpeg timed out");
     assert!(started.elapsed() < Duration::from_secs(4));
+}
+
+#[test]
+fn hung_whisper_cli_times_out_by_the_length_of_the_voice_message() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    // 500 ms of 16 kHz mono 16-bit wav
+    script(
+        dir.path(),
+        "ffmpeg",
+        r#"for a; do out=$a; done; head -c 16000 /dev/zero > "$out""#,
+    );
+    script(dir.path(), "whisper-cli", "exec sleep 300");
+    let audio = audio(dir.path());
+    let started = Instant::now();
+    let err = whisper(&hearing(dir.path()), &audio, "model", "auto", "").expect_err("times out");
+    let took = started.elapsed();
+    assert_eq!(err.to_string(), "whisper-cli timed out");
+    assert!(
+        (Duration::from_secs(11)..Duration::from_secs(20)).contains(&took),
+        "{took:?}"
+    );
 }
 
 /// An ffmpeg that logs its arguments to `runs`, writes 10 s of wav after

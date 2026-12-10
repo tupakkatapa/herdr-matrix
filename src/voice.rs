@@ -14,6 +14,8 @@ use crate::{Error, Result, files};
 
 /// How long ffmpeg and whisper-cli take at most for one voice message
 pub const HEAR_TIMEOUT: Duration = Duration::from_mins(2);
+/// The time to hear a recording beside twice its length
+const HEAR_BASE: Duration = Duration::from_secs(10);
 /// How long the voice server and ffmpeg take at most for one voice message
 pub const SPEAK_TIMEOUT: Duration = Duration::from_mins(1);
 
@@ -22,7 +24,8 @@ pub const SPEAK_TIMEOUT: Duration = Duration::from_mins(1);
 pub struct Hearing {
     pub ffmpeg: PathBuf,
     pub whisper: PathBuf,
-    /// How long all runs for one voice message may take together
+    /// How long all runs for one voice message may take together, at
+    /// most; see [`hear_limit`]
     pub timeout: Duration,
     /// The GPU that whisper-cli uses, by its number; None leaves the
     /// choice to whisper-cli
@@ -820,12 +823,18 @@ fn seconds(ms: u64) -> String {
     format!("{}.{:03}", ms / 1000, ms % 1000)
 }
 
+/// How long hearing a recording of `length` ms may take: [`HEAR_BASE`]
+/// and twice its length, `cap` at most.
+fn hear_limit(length: u64, cap: Duration) -> Duration {
+    (HEAR_BASE + Duration::from_millis(length.saturating_mul(2))).min(cap)
+}
+
 /// What is said in a recording, by whisper.cpp in `language`, with the
-/// words of `hint` as its prompt, within `hearing.timeout`. A pause shows
-/// as `…`, one longer than [`PAUSE_SHOWN`] as its length, `[… 12 s]`;
-/// silence at the start and end is cut. The square brackets of what whisper
-/// heard are round: only the bot marks in them. A stretch in which the VAD
-/// model of `hearing` hears no speech is left out. With
+/// words of `hint` as its prompt, within [`hear_limit`] of its length. A
+/// pause shows as `…`, one longer than [`PAUSE_SHOWN`] as its length,
+/// `[… 12 s]`; silence at the start and end is cut. The square brackets of
+/// what whisper heard are round: only the bot marks in them. A stretch in
+/// which the VAD model of `hearing` hears no speech is left out. With
 /// `hearing.mark_unsure`, a word that whisper is unsure of shows as
 /// `[word?]`.
 ///
@@ -855,16 +864,27 @@ pub fn whisper(
     whole: bool,
     log: &dyn Fn(&str),
 ) -> Result<(Heard, Runs)> {
-    let deadline = Instant::now() + hearing.timeout;
+    let started = Instant::now();
+    let mut deadline = started + hearing.timeout;
     let copy = private_copy(audio, &hearing.work)?;
     let audio = copy.as_path();
     let wav = suffixed(audio, ".wav");
     let mut pieces = Vec::new();
     let mut runs = Runs::default();
     let parts = if whole {
+        let length = fs::metadata(audio)?.len().saturating_sub(WAV_HEAD) / BYTES_PER_MS;
+        deadline = started + hear_limit(length, hearing.timeout);
         Ok(Vec::new())
     } else {
-        split(hearing, audio, &wav, &mut pieces, &mut runs, deadline)
+        split(
+            hearing,
+            audio,
+            &wav,
+            &mut pieces,
+            &mut runs,
+            started,
+            &mut deadline,
+        )
     };
     let heard = parts.and_then(|parts| {
         let inputs: Vec<(&Path, (u64, u64))> = if whole {
@@ -1038,14 +1058,16 @@ fn remove_all<'a>(files: impl IntoIterator<Item = &'a PathBuf>) -> Result<()> {
 /// Converts `audio` to `wav` and cuts each stretch of speech in it to a
 /// file in `pieces`; the stretches, start and end in ms. When the one
 /// stretch is the whole `wav`, there are no pieces. Each run of ffmpeg
-/// ends by `deadline`, and its time goes to `runs`.
+/// ends by `deadline`, and its time goes to `runs`. Once the length of
+/// `wav` is known, `deadline` is [`hear_limit`] of it after `begun`.
 fn split(
     hearing: &Hearing,
     audio: &Path,
     wav: &Path,
     pieces: &mut Vec<PathBuf>,
     runs: &mut Runs,
-    deadline: Instant,
+    begun: Instant,
+    deadline: &mut Instant,
 ) -> Result<Vec<(u64, u64)>> {
     let started = Instant::now();
     let wav_arg = wav.to_string_lossy().into_owned();
@@ -1076,12 +1098,13 @@ fn split(
     )?;
     runs.convert = ms_since(started);
     let length = fs::metadata(wav)?.len() / BYTES_PER_MS;
+    *deadline = begun + hear_limit(length, hearing.timeout);
     let parts = stretches(&silences(&ran.stdout), length);
     if parts == [(0, length)] {
         return Ok(parts);
     }
     let started = Instant::now();
-    cut(hearing, audio, &wav_arg, &parts, length, pieces, deadline)?;
+    cut(hearing, audio, &wav_arg, &parts, length, pieces, *deadline)?;
     runs.cut = ms_since(started);
     Ok(parts)
 }
@@ -1806,6 +1829,14 @@ fn wav_length(wav: &[u8]) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hear_limit_is_ten_seconds_and_twice_the_length_at_most_the_cap() {
+        assert_eq!(hear_limit(0, HEAR_TIMEOUT), Duration::from_secs(10));
+        assert_eq!(hear_limit(1500, HEAR_TIMEOUT), Duration::from_secs(13));
+        assert_eq!(hear_limit(60_000, HEAR_TIMEOUT), HEAR_TIMEOUT);
+        assert_eq!(hear_limit(u64::MAX, HEAR_TIMEOUT), HEAR_TIMEOUT);
+    }
 
     #[test]
     fn load_time_is_read_from_the_timings_of_whisper() {

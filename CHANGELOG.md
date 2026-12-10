@@ -14,6 +14,7 @@ All notable changes to this project are in this file. The format follows [Keep a
 
 ### Changed
 
+- Hearing a voice message or an utterance of a call takes at most 10 s and twice the length of the audio, and never more than 2 minutes. A whisper that does not answer fails a short recording in seconds, not after 2 minutes.
 - The last message of a turn comes once, as a normal message that notifies. The bot no longer sends it again after it went out as progress, and no longer says `<name> is done; its answer is above.`. The newest message waits until the next message, the end of the turn, or a tool call after it, instead of 20 s. A pi agent's message shows when the next one comes. A turn that ends on a tool call after its last message ends with `Done.`.
 - When the media server rates the connection of each of your devices in a call as lost, the call helper says so (`not_listening`, then `listening`). The call goes on, and the answers go to the chat too, as messages that notify. Once a call, the chat says `I may have lost you in the call. My answers come here too. Open the call screen, or check your connection.`
 - The journal shows each change of the connection quality of your devices in a call: `call helper: {"event":"quality","participant":"<identity>","quality":"poor"}`.
