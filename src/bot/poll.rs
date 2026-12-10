@@ -255,6 +255,7 @@ impl Bot {
         self.let_go(agents, now)?;
         let away = self.away();
         let began = away && !self.was_away;
+        self.post_held_of_gone(agents)?;
         self.forget(&current, now)?;
         self.release_notes(agents);
         let mut seen = current.clone();
@@ -630,6 +631,29 @@ impl Bot {
         if gone.is_empty() { Ok(()) } else { self.save() }
     }
 
+    /// Posts the message held back of each agent that the last poll listed
+    /// and this one does not: no later message or end comes for it.
+    fn post_held_of_gone(&mut self, agents: &[Agent]) -> Result<()> {
+        let polled = std::mem::replace(&mut self.polled, agents.to_vec());
+        for a in polled {
+            let Some(waiting) = self.state.pending.get(&a.pane_id) else {
+                continue;
+            };
+            if waiting.held.is_none() || agents.iter().any(|b| b.pane_id == a.pane_id) {
+                continue;
+            }
+            let own = waiting.origin.own;
+            let chat = self
+                .state
+                .own_chats
+                .get(&a.pane_id)
+                .filter(|_| own)
+                .cloned();
+            self.flush(&a, agents, chat.as_ref())?;
+        }
+        Ok(())
+    }
+
     pub(super) fn waiting(&mut self, pane: &str) -> &mut Pending {
         self.state.pending.get_mut(pane).expect("a turn under way")
     }
@@ -723,6 +747,7 @@ impl Bot {
             }
             End::Wait => return Ok(false),
             End::Drop => {
+                self.flush(a, agents, chat)?;
                 self.done(pane)?;
                 return Ok(false);
             }

@@ -545,6 +545,8 @@ pub struct Bot {
     unqueued: Vec<crate::inbox::Prompt>,
     /// The agents herdr listed last
     listed: Vec<Agent>,
+    /// The agents of the last poll of the turns
+    polled: Vec<Agent>,
     /// The last turn read of each pane whose record was read
     last_read: HashMap<String, Turn>,
     turns: Turns,
@@ -667,6 +669,7 @@ impl Bot {
             prompts_taken: None,
             unqueued: Vec::new(),
             listed: Vec::new(),
+            polled: Vec::new(),
             last_read: HashMap::new(),
             turns: Turns::default(),
             retries: IndexMap::new(),

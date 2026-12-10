@@ -1688,6 +1688,20 @@ fn message_with_no_agent_running_waits_two_minutes() {
 }
 
 #[test]
+fn held_message_of_an_agent_whose_pane_goes_is_posted() {
+    let mut t = T::new();
+    t.prompted("Hello");
+    t.set("wA:p1", "working");
+    t.said("wA:p1", &[("u2", "Found it, fixing now.")], None);
+    t.poll();
+    assert!(t.new_msgs().is_empty());
+    t.herdr.remove("wA:p1");
+    t.poll();
+    assert_eq!(t.new_msgs(), ["repo-wA\n\nFound it, fixing now."]);
+    assert_eq!(t.matrix.sent_key("msgtype", None)[t.start..], ["m.notice"]);
+}
+
+#[test]
 fn turn_that_ends_on_a_tool_call_after_its_last_message_says_done() {
     let mut t = T::new();
     t.prompted("Hello");
