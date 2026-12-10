@@ -437,12 +437,14 @@ let
     '' + ''
       exec ${lib.getExe' pkgs.bubblewrap "bwrap"} \
         ${lib.escapeShellArgs args} ${lib.optionalString guided "\"\${guide[@]}\" "}\
-        ${lib.optionalString s.allow.network "--ro-bind ${resolvConf} \"$(readlink -f /etc/resolv.conf)\" "}--setenv PATH ${lib.escapeShellArg "${lib.getBin cfg.matrix.package}/bin"}:"$PATH" \
+        ${lib.optionalString s.allow.network "--ro-bind ${resolvConf} \"$(readlink -m /etc/resolv.conf)\" "}--setenv PATH ${lib.escapeShellArg "${lib.getBin cfg.matrix.package}/bin"}:"$PATH" \
         --setenv TERM "''${TERM:-dumb}" \
         --setenv LANG "''${LANG:-C.UTF-8}" \
         ${run} "$@"
     '');
   # pasta answers name lookups at this address with the host's resolver
+  # It goes on the target of `/etc/resolv.conf`, also a missing one, such
+  # as the stub of a systemd-resolved that does not run: bwrap creates it
   resolvConf = pkgs.writeText "herdr-matrix-resolv.conf" "nameserver 169.254.1.1\n";
   # Two to four words of letters, as the keyword model spells them
   keywordText = text: builtins.match "[A-Za-z]+( [A-Za-z]+){1,3}" text != null;

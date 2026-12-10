@@ -185,7 +185,7 @@
       plain=${wrapper plain}
       grep -qF -- "--unshare-all --unshare-user --info-fd 3 --userns-block-fd 4 --block-fd 4 --die-with-parent" "$plain"
       grep -qF -- "/bin/pasta --config-net --quiet -T none -U none -t none -u none --no-map-gw --dns-forward 169.254.1.1 \"\$pid\" || fail" "$plain"
-      grep -qF -- "-herdr-matrix-resolv.conf \"\$(readlink -f /etc/resolv.conf)\" --setenv PATH" "$plain"
+      grep -qF -- "-herdr-matrix-resolv.conf \"\$(readlink -m /etc/resolv.conf)\" --setenv PATH" "$plain"
       if grep -qF -- --share-net "$plain"; then exit 1; fi
       grep -qF -- "--setenv HERDR_MATRIX_UPLOADS" "$plain"
       if grep -qF -- /run/herdr-matrix-gate "$plain"; then exit 1; fi
