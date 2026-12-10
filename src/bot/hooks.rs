@@ -86,9 +86,12 @@ impl Bot {
             let dir = sandbox.events.clone()?;
             let mut started = self
                 .started_for
-                .keys()
-                .filter(|pane| self.started_in(pane, &s.cwd));
-            let pane = started.next().filter(|_| started.next().is_none()).cloned();
+                .iter()
+                .filter(|(_, started)| started.sandbox.as_ref() == Some(&sandbox.id));
+            let pane = started
+                .next()
+                .filter(|_| started.next().is_none())
+                .map(|(pane, _)| pane.clone());
             Some((format!("events of {}", sandbox.id), dir, Some(pane)))
         });
         // The pane of each queue: none for the shared one, whose entries

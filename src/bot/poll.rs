@@ -362,7 +362,8 @@ impl Bot {
     /// Forgets the panes the bot started that are missing from the list for
     /// a while, as `end_gone_chats` ends an own chat.
     fn forget_started(&mut self, agents: &[Agent], now: f64) {
-        self.started_for.retain(|pane, (_, missing)| {
+        self.started_for.retain(|pane, started| {
+            let missing = &mut started.missing;
             if agents.iter().any(|a| &a.pane_id == pane) {
                 *missing = None;
                 return true;

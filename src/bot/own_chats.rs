@@ -120,7 +120,7 @@ impl Bot {
     pub(super) fn started_in(&self, pane: &str, cwd: &str) -> bool {
         self.started_for
             .get(pane)
-            .is_some_and(|(started, _)| same_dir(started, cwd))
+            .is_some_and(|started| same_dir(&started.cwd, cwd))
     }
 
     /// Forgets the failed steps of the own chat in `pane` of `user`.
@@ -162,7 +162,7 @@ impl Bot {
             avatar,
             agent: self.started_for.get(&a.pane_id).map_or_else(
                 || self.agent_settings(a).map(|s| s.cwd.clone()),
-                |(cwd, _)| Some(cwd.clone()),
+                |started| Some(started.cwd.clone()),
             ),
             ..Chat::default()
         };

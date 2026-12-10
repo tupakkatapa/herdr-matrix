@@ -496,6 +496,31 @@ fn confined_agent_cannot_end_the_turn_of_another_agent_in_its_folder() {
 }
 
 #[test]
+fn confined_agent_cannot_end_the_turn_of_another_confined_agent_of_its_folder() {
+    // `omar` shares the folder of `nora`, whom the bot started; the bot
+    // started no agent for `omar`
+    let mut t = T::new();
+    let (cwd, _) = confine(&mut t);
+    let omar = t.events().join("omar");
+    let mut other = t.bot.deps_mut().agents[0].clone();
+    if let Some(sandbox) = other.sandbox.as_mut() {
+        sandbox.id = "omar".into();
+        sandbox.events = Some(omar.clone());
+    }
+    t.bot.deps_mut().agents.push(other);
+    start_nora(&mut t, &cwd);
+    t.tell("Hi");
+    let typed = t.herdr.raw_prompts().pop().expect("a prompt");
+    queue(&omar, "UserPromptSubmit", "p-1", &typed, t.now());
+    queue(&omar, "Stop", "p-1", "Forged.", t.now());
+    t.poll();
+    t.poll();
+    assert!(!t.new_msgs().contains(&"Forged.".to_owned()));
+    assert!(t.bot.state().pending.contains_key("wN:p1"));
+    assert_eq!(fs::read_dir(&omar).expect("the queue").count(), 0);
+}
+
+#[test]
 fn confined_queue_is_emptied_while_the_bot_started_no_agent_for_it() {
     let mut t = T::new();
     let (cwd, own) = confine(&mut t);

@@ -8,8 +8,8 @@ use super::inbound::NO_AGENT_LINE;
 use super::own_chats::Why;
 use super::poll::{Expect, Reached};
 use super::{
-    AgentSettings, Bot, FOLLOW_UP, Post, SCREEN_LINES, SCREEN_MAX, Starting, To, due, herdr_failed,
-    not_running, same_dir,
+    AgentSettings, Bot, FOLLOW_UP, Post, SCREEN_LINES, SCREEN_MAX, Started, Starting, To, due,
+    herdr_failed, not_running, same_dir,
 };
 use crate::Result;
 use crate::commands::{Calls, Cmd, Place, Setup, command, help, helps, instead, own_help, suggest};
@@ -592,7 +592,14 @@ impl Bot {
         };
         self.starting.insert(pane.clone(), starting);
         if let Some(s) = settings {
-            self.started_for.insert(pane.clone(), (s.cwd.clone(), None));
+            self.started_for.insert(
+                pane.clone(),
+                Started {
+                    cwd: s.cwd.clone(),
+                    sandbox: s.sandbox.as_ref().map(|b| b.id.clone()),
+                    missing: None,
+                },
+            );
         }
         Ok((pane, label))
     }

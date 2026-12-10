@@ -420,6 +420,15 @@ struct Starting {
     missing: Option<(u32, f64)>,
 }
 
+/// A pane the bot started in this run for a configured agent: the `cwd`
+/// and the sandbox id of its settings.
+struct Started {
+    cwd: String,
+    sandbox: Option<String>,
+    /// Polls and since when herdr no longer lists it
+    missing: Option<(u32, f64)>,
+}
+
 /// How an agent's message is posted: its text, else its screen; quiet as a
 /// notice; with how to answer it when another agent is attached; with a
 /// line under it; with a mention of a user on its last message, as a choice
@@ -559,9 +568,8 @@ pub struct Bot {
     attached_missing: Option<(u32, f64)>,
     /// Panes `!new` started that are not ready yet
     starting: IndexMap<String, Starting>,
-    /// Panes the bot started in this run for a configured agent: its `cwd`,
-    /// and polls and since when herdr no longer lists the pane
-    started_for: IndexMap<String, (String, Option<(u32, f64)>)>,
+    /// Panes the bot started in this run for a configured agent
+    started_for: IndexMap<String, Started>,
     /// The last message that found no agent
     kept: Option<inbound::Kept>,
     /// The panes of the agents as the chat last listed them, by number
