@@ -674,6 +674,9 @@ pub(super) struct Rtc {
     orphans: Vec<Orphan>,
     /// The files that ffmpeg makes music of, for a call
     making: Vec<music::Making>,
+    /// The file of each job of the voice that the bot dropped: a job that
+    /// already ran may still write it, and it goes when its result comes
+    unmade: Vec<(u64, PathBuf)>,
 }
 
 /// Where a call is, as the journal names it: the pane of an own chat, else
@@ -2758,6 +2761,11 @@ impl Bot {
         for (id, spoken) in made {
             if let Some((room, file)) = making(self, id) {
                 self.made(&room, &file, spoken);
+            } else if let Some(i) = self.rtc.unmade.iter().position(|(job, _)| *job == id) {
+                let (_, file) = self.rtc.unmade.swap_remove(i);
+                if let Err(err) = files::remove(&file) {
+                    self.log(&format!("error: {}: {err}", file.display()));
+                }
             }
         }
         let rooms: Vec<String> = self.rtc.joined.keys().cloned().collect();
@@ -2831,6 +2839,7 @@ impl Bot {
         };
         saying.making = None;
         let streamed = saying.audio;
+        let went = streamed && !joined.held.iter().any(|held| held == file);
         // The voice streamed into the file: there is no wav to write
         let write = |spoken: Result<(Vec<u8>, u64)>| {
             if streamed {
@@ -2842,6 +2851,7 @@ impl Bot {
         let Some(ends) = saying.ends else {
             match write(spoken) {
                 Ok(()) => (saying.made, saying.audio) = (true, true),
+                Err(err) if went => self.stream_failed(room, pane.as_deref(), file, &err),
                 Err(err) => {
                     let at = self.call_at(room);
                     self.log(&format!("error: {at} call say: {err}"));
@@ -2860,18 +2870,13 @@ impl Bot {
             return;
         }
         if let Err(err) = write(spoken) {
-            let went = streamed
-                && self
-                    .rtc
-                    .joined
-                    .get(room)
-                    .is_some_and(|j| !j.held.iter().any(|held| held == file));
             if went {
-                self.tell_helper(room, &Command::Hush);
+                self.stream_failed(room, pane.as_deref(), file, &err);
+            } else {
+                let chat = self.call_chat(pane.as_deref());
+                self.voice_failed(room, chat.as_ref(), &err);
+                self.drop_text(room, file);
             }
-            let chat = self.call_chat(pane.as_deref());
-            self.voice_failed(room, chat.as_ref(), &err);
-            self.drop_text(room, file);
             return;
         }
         let Some(joined) = self.rtc.joined.get_mut(room) else {
@@ -2887,6 +2892,21 @@ impl Bot {
         if !streamed {
             self.offer(room, file, over);
         }
+    }
+
+    /// The voice failed with `err` on the sentence of the file `file` of
+    /// the call in `room`, in `pane`, after it went to the helper as the
+    /// voice streamed it: the helper stops, and the rest of its text goes.
+    fn stream_failed(&mut self, room: &str, pane: Option<&str>, file: &Path, err: &Error) {
+        let now = self.now();
+        if self.tell_helper(room, &Command::Hush)
+            && let Some(joined) = self.rtc.joined.get_mut(room)
+        {
+            joined.stopped(now);
+        }
+        let chat = self.call_chat(pane);
+        self.voice_failed(room, chat.as_ref(), err);
+        self.drop_text(room, file);
     }
 
     /// The file `file` of the call in `room` holds audio, and `over` is
@@ -3193,9 +3213,15 @@ impl Bot {
         }
     }
 
-    /// Drops the jobs of the voice that makes `sayings`.
+    /// Drops the jobs of the voice that makes `sayings`; the file of one
+    /// that already runs goes when its result comes.
     fn stop_making(&mut self, sayings: &[Saying]) {
         let making: Vec<u64> = sayings.iter().filter_map(|s| s.making).collect();
+        self.rtc.unmade.extend(
+            sayings
+                .iter()
+                .filter_map(|s| Some((s.making?, s.file.clone()))),
+        );
         if let Some(voice) = self.deps.voice.as_mut().filter(|_| !making.is_empty()) {
             voice.drop_jobs(&making);
         }

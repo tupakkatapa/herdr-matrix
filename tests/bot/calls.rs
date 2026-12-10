@@ -2210,6 +2210,64 @@ fn stream_that_fails_midway_stops_the_helper_and_the_chat_gets_the_answer() {
     assert_eq!(last_msgtype(&t), "m.text");
 }
 
+#[test]
+fn stream_that_waited_out_a_hush_and_fails_midway_stops_the_helper_and_plays_the_tone() {
+    let (mut t, rtc) = in_call();
+    voice_stream_failing(&mut t, 0.4, Some(1));
+    heard(&mut t, &rtc, 1, "run the tests");
+    rtc.borrow_mut()
+        .lines
+        .extend([fixture("barge_in"), fixture("hushed")]);
+    t.sync();
+    answers(&mut t, &[("u2", SENTENCES)]);
+    assert!(says(&rtc).is_empty());
+    hear(&mut t, &rtc, 2, "Mm-hm.");
+    step(&mut t, 0.05);
+    step(&mut t, 0.0);
+    let wav = dir(&rtc).join("say-1.wav");
+    assert_eq!(says(&rtc), [json!({"say": wav})]);
+    step(&mut t, 0.35);
+    step(&mut t, 2.0);
+    let sent: Vec<Value> = rtc
+        .borrow()
+        .sent
+        .iter()
+        .filter(|l| l["cue"] != "working")
+        .cloned()
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            json!({"say": wav}),
+            json!({"hush": true}),
+            json!({"cue": "failed"})
+        ]
+    );
+    assert!(!wav.exists());
+    assert_eq!(
+        t.new_msgs(),
+        [
+            "Could not speak the answer: the voice server timed out",
+            SENTENCES
+        ]
+    );
+}
+
+#[test]
+fn file_of_a_sentence_dropped_before_its_stream_began_goes_once_the_voice_ends() {
+    let (mut t, rtc) = in_call();
+    voice_thread(&mut t, 0.4);
+    t.voice_streams(0.4, 0.2);
+    heard(&mut t, &rtc, 1, "run the tests");
+    answers(&mut t, &[("u2", SENTENCES)]);
+    step(&mut t, 0.05);
+    hear(&mut t, &rtc, 2, "stop");
+    assert!(t.new_msgs().contains(&SENTENCES.to_owned()));
+    step(&mut t, 2.0);
+    assert!(says(&rtc).is_empty());
+    assert!(!dir(&rtc).join("say-1.wav").exists());
+}
+
 /// The Say lines the helper got.
 fn says(rtc: &Rc<RefCell<Rtc>>) -> Vec<Value> {
     let rtc = rtc.borrow();
