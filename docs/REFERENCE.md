@@ -747,7 +747,9 @@ programs.herdr.matrix.record = {
   - It skips a voice message whose event a line holds. It also skips one sent at or after the first line without a `message`: the record holds the voice messages from then on. So a second run writes nothing twice.
   - It skips a voice message when a line without a `message` has the same text and was written up to 5 minutes after it was sent: the bot heard it then.
   - With `keepDays`, it skips a voice message older than that many days.
-  - It adds the new lines at the end of their month files, in the order of their times.
+  - It adds the new lines of each chat at the end of their month files, in the order of their times, once it has read that chat. It skips a line whose voice message the bot recorded meanwhile.
+  - It uses the whisper server of the bot. While it runs, an utterance of a call or a voice message may wait for the server and time out: run it outside a call.
+  - The bot, a backfill and the removal of old lines take turns on the file `lock` in the folder of the record, so that none loses a line of another.
   - With the module, run `systemctl --user start herdr-matrix-backfill`; the unit has the settings of the bot. `journalctl --user -u herdr-matrix-backfill` shows how many it recorded, and each one it could not hear. It needs `record.enable` and `transcribe.enable`.
 - The journal never shows the text of the record. [SECURITY.md](SECURITY.md#record-of-the-turns) says who can read it.
 

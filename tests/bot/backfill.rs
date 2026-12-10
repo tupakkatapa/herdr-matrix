@@ -6,6 +6,7 @@ use std::path::Path;
 
 use crate::fakes::{OWNER, T, text_ev};
 use herdr_matrix::bot::Record;
+use herdr_matrix::voice::{Heard, Runs};
 use serde_json::{Value, json};
 
 /// A voice message `id` of `sender`, `secs` after the epoch.
@@ -132,4 +133,58 @@ fn backfill_skips_what_the_record_no_longer_keeps_and_the_first_live_message() {
     let lines = recorded(&dir);
     assert_eq!(lines.len(), 2);
     assert_eq!(lines[1]["message"], "$kept");
+}
+
+/// A record in the private directory `record` of `t`.
+fn with_record(t: &mut T) -> std::path::PathBuf {
+    let dir = t.dir.path().join("record");
+    t.bot.deps_mut().record = Some(Record {
+        dir: dir.clone(),
+        keep_days: None,
+    });
+    fs::create_dir_all(&dir).expect("a record");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("a private record");
+    dir
+}
+
+#[test]
+fn backfill_writes_no_line_for_a_message_the_live_bot_recorded_meanwhile() {
+    let mut t = T::new();
+    let dir = with_record(&mut t);
+    let record = dir.join("1970-01.jsonl");
+    t.hear_by(Box::new(move |_, _| {
+        let live = json!({"at": "1970-01-01T00:10:01Z", "turn": "t", "medium": "voice",
+            "agent": null, "cwd": null, "event": "heard", "text": "run the tests",
+            "message": "$early"});
+        fs::write(&record, format!("{live}\n")).expect("a line");
+        Ok((
+            Heard {
+                text: "run the tests".into(),
+                ..Heard::default()
+            },
+            Runs::default(),
+        ))
+    }));
+    t.matrix
+        .0
+        .borrow_mut()
+        .pages
+        .push(json!({"chunk": [voice_ev("$early", OWNER, 600)]}));
+    let done = t.bot.backfill().expect("a backfill");
+    assert_eq!(done.written, 0);
+    assert_eq!(recorded(&dir).len(), 1);
+}
+
+#[test]
+fn backfill_reads_on_after_an_empty_page() {
+    let mut t = T::new();
+    let dir = with_record(&mut t);
+    *t.transcript.borrow_mut() = "run the tests".into();
+    t.matrix.0.borrow_mut().pages.extend([
+        json!({"chunk": [], "end": "p1"}),
+        json!({"chunk": [voice_ev("$early", OWNER, 600)]}),
+    ]);
+    let done = t.bot.backfill().expect("a backfill");
+    assert_eq!(done.written, 1);
+    assert_eq!(recorded(&dir)[0]["message"], "$early");
 }

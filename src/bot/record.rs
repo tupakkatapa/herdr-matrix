@@ -65,7 +65,28 @@ fn on(path: &Path) -> impl Fn(std::io::Error) -> Error {
 /// directory. The file is a regular file of mode 0600, opened without
 /// following a symlink.
 fn append(dir: &Path, at: &str, line: &Value) -> Result<()> {
+    locked(dir, || append_line(dir, at, line))
+}
+
+/// Runs `f` while this process holds the lock of the record in `dir`: the
+/// bot and a backfill append to it, and a prune rewrites its files.
+fn locked<T>(dir: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
     files::private_dir(dir)?;
+    let path = dir.join("lock");
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&path)
+        .map_err(on(&path))?;
+    file.lock().map_err(on(&path))?;
+    f()
+}
+
+/// `append`, with the lock of the record held.
+fn append_line(dir: &Path, at: &str, line: &Value) -> Result<()> {
     let path = dir.join(format!("{}.jsonl", &at[..7]));
     let mut file = fs::OpenOptions::new()
         .append(true)
@@ -121,6 +142,35 @@ fn lines(dir: &Path) -> Result<Vec<Value>> {
     Ok(lines)
 }
 
+/// The events of the voice messages that `lines` hold.
+fn messages(lines: &[Value]) -> BTreeSet<String> {
+    lines
+        .iter()
+        .filter_map(|l| l["message"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// Appends to the record in `dir` the lines `new` in the order of their
+/// times, but one whose voice message the bot recorded meanwhile; how many.
+fn write_new(dir: &Path, mut new: Vec<Value>) -> Result<usize> {
+    if new.is_empty() {
+        return Ok(0);
+    }
+    new.sort_by(|a, b| a["at"].as_str().cmp(&b["at"].as_str()));
+    locked(dir, || {
+        let known = messages(&lines(dir)?);
+        let mut written = 0;
+        for line in new
+            .iter()
+            .filter(|l| l["message"].as_str().is_none_or(|m| !known.contains(m)))
+        {
+            append_line(dir, line["at"].as_str().unwrap_or_default(), line)?;
+            written += 1;
+        }
+        Ok(written)
+    })
+}
+
 /// Adds to `line` the words of `said`, with their times, and its pauses
 /// longer than [`PAUSE_RECORDED`], when whisper gave the times.
 fn add_words(line: &mut Value, said: &Heard) {
@@ -152,6 +202,11 @@ fn prune(dir: &Path, cutoff: &str) -> Result<()> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         entries => entries.map_err(on(dir))?,
     };
+    locked(dir, || prune_files(dir, entries, cutoff))
+}
+
+/// `prune` of the `entries` of `dir`, with the lock of the record held.
+fn prune_files(dir: &Path, entries: fs::ReadDir, cutoff: &str) -> Result<()> {
     for entry in entries.flatten() {
         let path = entry.path();
         // What a prune that stopped before its rename left
@@ -263,7 +318,7 @@ impl Bot {
             ));
         }
         let old = lines(&record.dir)?;
-        let known: BTreeSet<&str> = old.iter().filter_map(|l| l["message"].as_str()).collect();
+        let known = messages(&old);
         let unkeyed: Vec<&Value> = old.iter().filter(|l| l.get("message").is_none()).collect();
         let since = unkeyed.iter().filter_map(|l| l["at"].as_str()).min();
         let kept_from = record
@@ -281,9 +336,9 @@ impl Bot {
         );
         let owner = self.deps.owner.clone();
         let mut done = Backfilled::default();
-        let mut new = Vec::new();
         for (room, chat) in rooms {
             let by = chat.as_ref().map_or(As::Bot, |c| As::User(&c.user));
+            let mut new = Vec::new();
             let mut from = None;
             loop {
                 let (page, end) = match self.matrix.messages(&room, by, from.as_deref(), None) {
@@ -340,16 +395,13 @@ impl Bot {
                     line["message"] = json!(id);
                     new.push(line);
                 }
+                // A page may be empty and still not the last
                 match end {
-                    Some(end) if !page.is_empty() => from = Some(end),
+                    Some(end) if from.as_ref() != Some(&end) => from = Some(end),
                     _ => break,
                 }
             }
-        }
-        new.sort_by(|a, b| a["at"].as_str().cmp(&b["at"].as_str()));
-        for line in &new {
-            append(&record.dir, line["at"].as_str().unwrap_or_default(), line)?;
-            done.written += 1;
+            done.written += write_new(&record.dir, new)?;
         }
         Ok(done)
     }
@@ -488,6 +540,23 @@ mod tests {
     }
 
     #[test]
+    fn append_waits_while_a_prune_holds_the_record() {
+        let dir = TempDir::new();
+        let spoken = dir.path().join("spoken");
+        let at = "2026-12-01T00:00:00Z";
+        let appending = locked(&spoken, || {
+            let spoken = spoken.clone();
+            let appending = std::thread::spawn(move || append(&spoken, at, &json!({"at": at})));
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(!appending.is_finished());
+            Ok(appending)
+        })
+        .expect("locked");
+        appending.join().expect("joined").expect("appended");
+        assert!(spoken.join("2026-12.jsonl").is_file());
+    }
+
+    #[test]
     fn prune_removes_stale_temporary_files() {
         let dir = TempDir::new();
         let spoken = dir.path().join("spoken");
@@ -531,7 +600,21 @@ mod tests {
             fs::read_to_string(spoken.join("2026-12.jsonl")).expect("read"),
             "{\"at\":\"2026-12-01T00:00:00Z\"}\n"
         );
-        assert_eq!(fs::read_dir(&spoken).expect("listed").count(), 2);
+        let names: BTreeSet<String> = fs::read_dir(&spoken)
+            .expect("listed")
+            .map(|e| {
+                e.expect("an entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(
+            names,
+            ["2026-11.jsonl", "2026-12.jsonl", "lock"]
+                .map(String::from)
+                .into()
+        );
         prune(&dir.path().join("missing"), "2026-11-25T00:00:00Z").expect("nothing to prune");
     }
 }
