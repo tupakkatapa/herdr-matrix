@@ -15,7 +15,7 @@ use crate::{Error, Result, files};
 /// How long ffmpeg and whisper-cli take at most for one voice message
 pub const HEAR_TIMEOUT: Duration = Duration::from_mins(2);
 /// The time to hear a recording beside twice its length
-const HEAR_BASE: Duration = Duration::from_secs(10);
+const HEAR_BASE: Duration = Duration::from_secs(20);
 /// How long the voice server and ffmpeg take at most for one voice message
 pub const SPEAK_TIMEOUT: Duration = Duration::from_mins(1);
 
@@ -1831,9 +1831,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hear_limit_is_ten_seconds_and_twice_the_length_at_most_the_cap() {
-        assert_eq!(hear_limit(0, HEAR_TIMEOUT), Duration::from_secs(10));
-        assert_eq!(hear_limit(1500, HEAR_TIMEOUT), Duration::from_secs(13));
+    fn hear_limit_is_twenty_seconds_and_twice_the_length_at_most_the_cap() {
+        assert_eq!(hear_limit(0, HEAR_TIMEOUT), Duration::from_secs(20));
+        assert_eq!(hear_limit(1500, HEAR_TIMEOUT), Duration::from_secs(23));
         assert_eq!(hear_limit(60_000, HEAR_TIMEOUT), HEAR_TIMEOUT);
         assert_eq!(hear_limit(u64::MAX, HEAR_TIMEOUT), HEAR_TIMEOUT);
     }

@@ -458,7 +458,7 @@ fn hung_whisper_server_times_out_by_the_length_of_the_utterance() {
     let took = started.elapsed();
     assert_eq!(err.to_string(), "the whisper server timed out");
     assert!(
-        (Duration::from_secs(11)..Duration::from_secs(20)).contains(&took),
+        (Duration::from_secs(21)..Duration::from_secs(30)).contains(&took),
         "{took:?}"
     );
 }
@@ -929,7 +929,7 @@ fn hung_whisper_cli_times_out_by_the_length_of_the_voice_message() {
     let took = started.elapsed();
     assert_eq!(err.to_string(), "whisper-cli timed out");
     assert!(
-        (Duration::from_secs(11)..Duration::from_secs(20)).contains(&took),
+        (Duration::from_secs(21)..Duration::from_secs(30)).contains(&took),
         "{took:?}"
     );
 }
