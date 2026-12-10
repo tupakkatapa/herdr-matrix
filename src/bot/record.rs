@@ -44,6 +44,10 @@ fn stamp(now: f64) -> String {
     )
 }
 
+/// Seconds after a voice message was sent by which the bot heard it, at
+/// most: the time whisper has, and the queue before it
+const HEARD_WITHIN: f64 = 300.0;
+
 /// The longest pause, in ms, that the record leaves out
 const PAUSE_RECORDED: u64 = 500;
 
@@ -239,8 +243,10 @@ impl Bot {
     /// Hears again the voice messages of the owner in the main chat and in
     /// the own chats, and records each as a `heard` line at the time he
     /// sent it, with its event as `message`. It skips a message whose
-    /// event the record holds, and one sent after the first line without
-    /// a `message`: the record holds the voice messages from then on. It
+    /// event the record holds, one sent after the first line without a
+    /// `message`, as the record holds the voice messages from then on, a
+    /// line without a `message` of the same text heard by `HEARD_WITHIN`
+    /// after it, and one older than the days the record keeps. It
     /// writes the lines in the order of their times, sends nothing, and
     /// changes no state.
     ///
@@ -258,11 +264,11 @@ impl Bot {
         }
         let old = lines(&record.dir)?;
         let known: BTreeSet<&str> = old.iter().filter_map(|l| l["message"].as_str()).collect();
-        let since = old
-            .iter()
-            .filter(|l| l.get("message").is_none())
-            .filter_map(|l| l["at"].as_str())
-            .min();
+        let unkeyed: Vec<&Value> = old.iter().filter(|l| l.get("message").is_none()).collect();
+        let since = unkeyed.iter().filter_map(|l| l["at"].as_str()).min();
+        let kept_from = record
+            .keep_days
+            .map(|days| stamp(self.now() - f64::from(days) * 86_400.0));
         let mut rooms: Vec<(String, Option<Chat>)> = Vec::new();
         if let Some(control) = self.state.control.clone() {
             rooms.push((control, None));
@@ -300,11 +306,25 @@ impl Bot {
                     let at = stamp(ts);
                     if known.contains(id.as_str())
                         || since.is_some_and(|since| at.as_str() >= since)
+                        || kept_from.as_ref().is_some_and(|from| at < *from)
                     {
                         continue;
                     }
+                    let heard_by = stamp(ts + HEARD_WITHIN);
                     let heard = match self.hear(&media) {
                         Ok(heard) if no_words(&heard.text) => continue,
+                        // The line the bot wrote when it heard the message
+                        Ok(heard)
+                            if unkeyed.iter().any(|l| {
+                                l["medium"] == "voice"
+                                    && l["text"] == heard.text.as_str()
+                                    && l["at"]
+                                        .as_str()
+                                        .is_some_and(|a| a >= at.as_str() && a <= heard_by.as_str())
+                            }) =>
+                        {
+                            continue;
+                        }
                         Ok(heard) => heard,
                         Err(err) => {
                             done.failed.push((id, err));

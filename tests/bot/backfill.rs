@@ -106,3 +106,30 @@ fn voice_message_records_its_event() {
             .is_some_and(|id| id.starts_with('$'))
     );
 }
+
+#[test]
+fn backfill_skips_what_the_record_no_longer_keeps_and_the_first_live_message() {
+    let mut t = T::new();
+    let dir = t.dir.path().join("record");
+    t.bot.deps_mut().record = Some(Record {
+        dir: dir.clone(),
+        keep_days: Some(1),
+    });
+    fs::create_dir_all(&dir).expect("a record");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("a private record");
+    t.advance(3.0 * 86_400.0);
+    let live = json!({"at": "1970-01-03T12:00:04Z", "turn": "t", "medium": "voice",
+        "agent": null, "cwd": null, "event": "heard", "text": "run the tests"});
+    fs::write(dir.join("1970-01.jsonl"), format!("{live}\n")).expect("a line");
+    *t.transcript.borrow_mut() = "run the tests".into();
+    t.matrix.0.borrow_mut().pages.push(json!({"chunk": [
+        voice_ev("$live", OWNER, 2 * 86_400 + 12 * 3600),
+        voice_ev("$kept", OWNER, 2 * 86_400 + 3600),
+        voice_ev("$pruned", OWNER, 600),
+    ]}));
+    let done = t.bot.backfill().expect("a backfill");
+    assert_eq!(done.written, 1);
+    let lines = recorded(&dir);
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[1]["message"], "$kept");
+}
