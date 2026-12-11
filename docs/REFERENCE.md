@@ -15,7 +15,7 @@ The detailed rules of the bot. [README.md](../README.md) explains the model and 
 - [Calls](#calls)
 - [Record of the turns](#record-of-the-turns)
 - [Settings](#settings)
-- [Prompts from the machine](#prompts-from-the-machine), [Wakes](#wakes)
+- [Prompts from the machine](#prompts-from-the-machine), [Wakes](#wakes), [Owner seen](#owner-seen)
 - [Agent kinds](#agent-kinds)
 - [Command line](#command-line)
 - [Troubleshooting](#troubleshooting)
@@ -892,6 +892,26 @@ herdr-matrix wake cancel <id>
 - The text loses its control characters but line breaks and tabs, and the controls of text direction, so the agent's terminal gets plain text.
 - `wakes.enable = false` stops the wakes of an agent. The bot refuses new ones, and drops each one when it comes.
 
+## Owner seen
+
+An agent reads what the bot saw of you in its chat:
+
+```sh
+herdr-matrix owner seen
+```
+
+- The chat is the agent's own chat when it has one, else the main chat. The first line says which.
+- Each line has a UTC time and how long ago, or `unknown` when the bot did not see it:
+  - `Last message or reaction`: your newest message, edit, deletion or reaction there.
+  - `Read receipt`: your public read receipt (`m.read`) there: its event, its time, and whether it is on the bot's newest message there. That is `unknown` while the bot saw no message of its own there.
+  - `Presence`: `online`, `unavailable` or `offline`, the time you were last active, whether you are active now, and when the bot got it.
+  - `Typing`: `yes` or `no`, since the bot saw that.
+- The bot takes all of it from its own sync: it asks the homeserver nothing more. It keeps only yours, and only of the chats of the agents.
+- The bot keeps the message, the receipt and the presence in its state, over a restart. It does not keep typing: after a restart, typing is `unknown` until it changes.
+- The bot writes a file for each agent within one poll (3 s) after a change: `$XDG_CACHE_HOME/herdr-matrix/seen/<pane>.json`, or `seen.json` in the read-only files folder of a confined agent, which `HERDR_MATRIX_SEEN` names. It writes the file whole, and replaces a symlink in its place.
+- The command only reads that file. It works only in a herdr pane, as `herdr-matrix react`. It prompts nothing: a change of what the bot saw does not start a turn.
+- A private read receipt (`m.read.private`) never reaches the bot. Element X Android sends public read receipts and typing only while its "Share presence" setting is on. Off, it sends private receipts. It may send no presence at all. So those lines may stay `unknown`, or go stale. A homeserver with presence off sends none either.
+
 ## Agent kinds
 
 The bot works with every agent that herdr knows: it sends prompts and keys, and it shows the status and the screen. It reads the answers of Claude Code and pi from their own session files, and those of OpenCode from its database. With `agents.<id>.hooks`, the last message of a Claude Code turn comes from its hooks. See [Hooks of Claude Code](#hooks-of-claude-code). An agent of another kind posts its screen at the end of a turn.
@@ -1019,6 +1039,7 @@ herdr-matrix wake at <when> <text>...       prompt this agent once, at the next 
 herdr-matrix wake every <when> <text>...    the same at each time of the expression, 15 minutes apart at least, such as "Mon..Fri 08:00"
 herdr-matrix wake list                      this agent's wakes, with their ids
 herdr-matrix wake cancel <id>               cancel a wake of this agent
+herdr-matrix owner seen                     when the bot last saw the owner in this agent's chat: message, read receipt, presence and typing
 herdr-matrix chats rooms|read|search|send   the owner's bridged chats, through the gate
 herdr-matrix guide                          print how the chat works, for an agent
 herdr-matrix backfill                       hear the owner's voice messages in the chats again, and record those the record lacks; sends nothing
@@ -1028,7 +1049,7 @@ herdr-matrix help                           this text
 ```
 
 - `herdr-matrix help`, `-h` and `--help` print this text and exit with code 0.
-- After `send`, `play`, `prompt`, `react`, `wake`, `guide` and `hook`, only `-h` and `--help` print it: `herdr-matrix send help` posts a file named `help`. `chats --help` prints the usage of `chats`.
+- After `send`, `play`, `prompt`, `react`, `wake`, `owner`, `guide` and `hook`, only `-h` and `--help` print it: `herdr-matrix send help` posts a file named `help`. `chats --help` prints the usage of `chats`.
 - `gate` takes no `--help`: the gate service runs it.
 - Arguments that fit no line print the text on stderr and exit with code 2.
 - The bot's own command without arguments does the same when `HERDR_MATRIX_HOMESERVER` and `HERDR_MATRIX_TOKEN` are not set.

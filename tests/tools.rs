@@ -3047,6 +3047,128 @@ fn wake_list_shows_the_wakes_of_this_agent() {
     assert!(out.ends_with(": Mine.\n"), "{out}");
 }
 
+/// `herdr-matrix owner` and `args` with `XDG_CACHE_HOME` and the
+/// variables `vars`; its exit code, stdout and stderr.
+fn owner(cache: &Path, vars: &[(&str, &str)], args: &[&str]) -> (Option<i32>, String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_herdr-matrix"))
+        .arg("owner")
+        .args(args)
+        .env_clear()
+        .env("XDG_CACHE_HOME", cache)
+        .envs(vars.iter().copied())
+        .output()
+        .expect("ran");
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn owner_seen_prints_what_the_bot_saw_or_unknown() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    let pane = [("HERDR_PANE_ID", "w1:p2")];
+    assert_eq!(
+        owner(dir.path(), &pane, &["seen"]),
+        (
+            Some(0),
+            "Chat: unknown\nLast message or reaction: unknown\nRead receipt: unknown\nPresence: unknown\nTyping: unknown\n".into(),
+            String::new()
+        )
+    );
+    let ago = |hours: f64| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("a clock")
+            .as_secs_f64()
+            - hours * 3600.0
+    };
+    let shared = dir.path().join("herdr-matrix/seen");
+    fs::create_dir_all(&shared).expect("mkdir");
+    let file = serde_json::json!({"own": true, "message": ago(1.0),
+        "receipt": {"event": "$b", "ts": ago(2.0), "newest": false},
+        "presence": {"presence": "online", "last_active": ago(3.0), "currently_active": null,
+            "got": ago(4.0)},
+        "typing": {"now": false, "since": ago(5.0)}});
+    fs::write(shared.join("w1:p2.json"), file.to_string()).expect("write");
+    let (code, out, err) = owner(dir.path(), &pane, &["seen"]);
+    assert_eq!((code, err.as_str()), (Some(0), ""));
+    let lines: Vec<&str> = out.lines().collect();
+    let shape = |line: &str, start: &str, end: &str| {
+        assert!(
+            line.starts_with(start) && line.contains(" UTC, ") && line.ends_with(end),
+            "{line}"
+        );
+    };
+    assert_eq!(lines.len(), 5, "{out}");
+    assert_eq!(lines[0], "Chat: own chat");
+    shape(lines[1], "Last message or reaction: ", ", 1 h 0 min ago");
+    shape(
+        lines[2],
+        "Read receipt: $b, ",
+        ", 2 h 0 min ago, at the bot's newest message: no",
+    );
+    shape(
+        lines[3],
+        "Presence: online, last active ",
+        ", 4 h 0 min ago",
+    );
+    assert!(
+        lines[3].contains(", 3 h 0 min ago, active now: unknown, got "),
+        "{out}"
+    );
+    shape(lines[4], "Typing: no since ", ", 5 h 0 min ago");
+    let own = dir.path().join("agents/nora/seen.json");
+    fs::create_dir_all(own.parent().expect("a folder")).expect("mkdir");
+    fs::write(&own, serde_json::json!({"own": false}).to_string()).expect("write");
+    let confined = [("HERDR_MATRIX_SEEN", own.to_str().expect("UTF-8"))];
+    let (code, out, _) = owner(dir.path(), &confined, &["seen"]);
+    assert_eq!(code, Some(0));
+    assert!(
+        out.starts_with("Chat: main chat\nLast message or reaction: unknown\n"),
+        "{out}"
+    );
+}
+
+#[test]
+fn owner_seen_refuses() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    assert_eq!(
+        owner(dir.path(), &[], &["seen"]),
+        (
+            Some(1),
+            String::new(),
+            "herdr-matrix: owner seen works only in a herdr pane: HERDR_PANE_ID is not set\n"
+                .into()
+        )
+    );
+    assert_eq!(
+        owner(dir.path(), &[("HERDR_PANE_ID", "../x")], &["seen"]),
+        (
+            Some(1),
+            String::new(),
+            "herdr-matrix: ../x: not a pane id\n".into()
+        )
+    );
+    for args in [&[][..], &["seen", "x"], &["gone"]] {
+        let (code, _, err) = owner(dir.path(), &[("HERDR_PANE_ID", "w1:p2")], args);
+        assert_eq!(code, Some(2), "{args:?}");
+        assert!(err.starts_with("usage: herdr-matrix"), "{args:?}: {err}");
+    }
+    let (code, out, _) = owner(dir.path(), &[], &["--help"]);
+    assert_eq!(code, Some(0));
+    assert!(out.contains("herdr-matrix owner seen"), "{out}");
+    let shared = dir.path().join("herdr-matrix/seen");
+    fs::create_dir_all(&shared).expect("mkdir");
+    fs::write(shared.join("w1:p2.json"), "not JSON").expect("write");
+    let (code, _, err) = owner(dir.path(), &[("HERDR_PANE_ID", "w1:p2")], &["seen"]);
+    assert_eq!(code, Some(1));
+    assert!(err.starts_with("herdr-matrix: "), "{err}");
+}
+
 /// `herdr-matrix hook` with `XDG_CACHE_HOME`, the variables `vars` and
 /// `input` on stdin; its exit code, stdout and stderr.
 fn hook(cache: &Path, vars: &[(&str, &str)], input: &[u8]) -> (Option<i32>, String, String) {
@@ -3417,7 +3539,7 @@ fn guide_names_each_marker_and_agent_command() {
     ] {
         assert!(GUIDE.contains(word), "{word}");
     }
-    for command in ["send", "react", "wake", "chats", "guide"] {
+    for command in ["send", "react", "wake", "owner seen", "chats", "guide"] {
         let command = format!("herdr-matrix {command}");
         assert!(usage.contains(&command), "{command}: {usage}");
         assert!(GUIDE.contains(&command), "{command}");

@@ -18,6 +18,7 @@ use crate::commands::emoji;
 use crate::helper::{self, Calls};
 use crate::inbox::{self, HookEvent, Prompt, Reaction, Upload, WakeAsk, WakeEntry};
 use crate::matrix::{Api as _, As, Http, SyncThreads, post_json};
+use crate::seen;
 use crate::state::Store;
 use crate::voice::{self, Hearing, Speaker, Speaking, Transcriber, Warm};
 use crate::wake::{self, Schedule};
@@ -966,6 +967,35 @@ fn wake_list(dir: &Path, shared: bool) -> Result<String> {
             .map(|r| format!("Refused {}: {}", r.id, r.why)),
     );
     Ok(lines.join("\n"))
+}
+
+/// What `herdr-matrix owner seen` prints: what the bot saw of the owner
+/// in the chat of the agent in the pane `HERDR_PANE_ID` names, from the
+/// file the bot writes for it. In a confined agent's sandbox,
+/// `HERDR_MATRIX_SEEN` is that file. Without the file, each source is
+/// unknown.
+///
+/// # Errors
+/// When neither `HERDR_MATRIX_SEEN` nor `HERDR_PANE_ID` is set, when the
+/// pane id cannot be a file name, when neither `XDG_CACHE_HOME` nor `HOME`
+/// is set, or when the file cannot be read.
+pub fn owner_seen(env: &dyn Fn(&str) -> Option<String>) -> Result<String> {
+    let (own, pane) = queue_owner(env, "HERDR_MATRIX_SEEN", "owner seen")?;
+    let path = if let Some(file) = own {
+        file
+    } else {
+        let name = seen::pane_file(&pane)
+            .ok_or_else(|| Error::Refused(format!("{pane}: not a pane id")))?;
+        need_files_dir(env)?.join(seen::DIR).join(name)
+    };
+    let file: Option<seen::File> = match fs::read(&path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        read => Some(serde_json::from_slice(&read?)?),
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64());
+    Ok(seen::show(file.as_ref(), now))
 }
 
 /// Queues the event of a hook of Claude Code for the running bot, from

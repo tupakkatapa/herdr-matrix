@@ -3,8 +3,8 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use herdr_matrix::app::{
-    Target, WakeCommand, from_env, nap, queue_file, queue_hook, queue_play, queue_prompt,
-    queue_reaction, serve, wake,
+    Target, WakeCommand, from_env, nap, owner_seen, queue_file, queue_hook, queue_play,
+    queue_prompt, queue_reaction, serve, wake,
 };
 use herdr_matrix::wake::Schedule;
 use herdr_matrix::{chats, gate};
@@ -20,6 +20,7 @@ const USAGE: &str = "usage: herdr-matrix                                run the 
        herdr-matrix wake every <when> <text>...    the same at each time of the expression, 15 minutes apart at least, such as \"Mon..Fri 08:00\"
        herdr-matrix wake list                      this agent's wakes, with their ids
        herdr-matrix wake cancel <id>               cancel a wake of this agent
+       herdr-matrix owner seen                     when the bot last saw the owner in this agent's chat: message, read receipt, presence and typing
        herdr-matrix chats rooms|read|search|send   the owner's bridged chats, through the gate
        herdr-matrix guide                          print how the chat works, for an agent
        herdr-matrix backfill                       hear the owner's voice messages in the chats again, and record those the record lacks; sends nothing
@@ -28,6 +29,11 @@ const USAGE: &str = "usage: herdr-matrix                                run the 
        herdr-matrix help                           this text";
 
 const GUIDE: &str = include_str!("../docs/guide.md");
+
+/// The commands after which `-h` and `--help` print the usage
+const HELPED: [&str; 9] = [
+    "send", "play", "prompt", "react", "wake", "owner", "guide", "hook", "backfill",
+];
 
 /// Set by SIGTERM and SIGINT: the bot hangs up its calls and stops
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -124,13 +130,7 @@ fn run() -> anyhow::Result<ExitCode> {
             println!("{USAGE}");
             return Ok(ExitCode::SUCCESS);
         }
-        [command, arg]
-            if help(arg)
-                && matches!(
-                    command.as_str(),
-                    "send" | "play" | "prompt" | "react" | "wake" | "guide" | "hook" | "backfill"
-                ) =>
-        {
+        [command, arg] if help(arg) && HELPED.contains(&command.as_str()) => {
             println!("{USAGE}");
             return Ok(ExitCode::SUCCESS);
         }
@@ -178,6 +178,10 @@ fn run() -> anyhow::Result<ExitCode> {
             return Ok(ExitCode::SUCCESS);
         }
         [command, rest @ ..] if command == "wake" => return wake_command(&env, rest),
+        [command, what] if command == "owner" && what == "seen" => {
+            println!("{}", owner_seen(&env)?);
+            return Ok(ExitCode::SUCCESS);
+        }
         [command, request @ ..] if command == "chats" => {
             let answer = chats::ask(&env, request)?;
             println!("{}", serde_json::to_string_pretty(&answer)?);
