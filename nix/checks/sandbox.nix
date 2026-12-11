@@ -174,7 +174,7 @@
         "--bind ${places.reactions} ${places.reactions}" \
         "--bind /run/herdr-matrix-gate/u.nora /run/herdr-matrix-gate/u.nora" \
         "--ro-bind '/r o' '/r o' --chdir '/w/n o'" \
-        "--setenv HOME /home/u --setenv CLAUDE_CONFIG_DIR ${places.state} --setenv HERDR_AGENT claude" \
+        "--setenv HOME /home/u --setenv CLAUDE_CONFIG_DIR ${places.state} --setenv HERDR_AGENT claude --setenv HERDR_MATRIX_SEEN ${places.files}/seen.json" \
         "--setenv HERDR_MATRIX_GATE_SOCKET /run/herdr-matrix-gate/u.nora/socket" \
         "--setenv HERDR_MATRIX_UPLOADS ${places.uploads}" \
         "--setenv HERDR_MATRIX_REACTIONS ${places.reactions}" \
@@ -257,7 +257,7 @@
         "mkdir -p -- ${piState} ${places.files} ${places.uploads}" \
         "${places.uploads} ${places.reactions}" \
         "--bind '/w/n o' '/w/n o' --bind ${piState} ${piState} --ro-bind ${places.files} ${places.files}" \
-        "--setenv HOME /home/u --setenv PI_CODING_AGENT_DIR ${piState} --setenv HERDR_AGENT pi --setenv HERDR_MATRIX_UPLOADS" \
+        "--setenv HOME /home/u --setenv PI_CODING_AGENT_DIR ${piState} --setenv HERDR_AGENT pi --setenv HERDR_MATRIX_SEEN ${places.files}/seen.json --setenv HERDR_MATRIX_UPLOADS" \
         "-- pi \"\$@\""
       do
         grep -qF -- "$want" "$pi" || { echo "missing: $want"; exit 1; }

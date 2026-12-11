@@ -362,6 +362,7 @@ let
         ++ setenv "HOME" home
         ++ lib.concatLists (lib.mapAttrsToList (name: path: setenv name (if path == "" then p.state else "${p.state}/${path}")) k.variables)
         ++ setenv "HERDR_AGENT" a.kind
+        ++ setenv "HERDR_MATRIX_SEEN" "${p.files}/seen.json"
         ++ lib.optionals (chats s) (setenv "HERDR_MATRIX_GATE_SOCKET" "${p.gate}/socket")
         ++ lib.optionals s.allow.sendFiles (setenv "HERDR_MATRIX_UPLOADS" p.uploads)
         ++ lib.optionals s.allow.react (setenv "HERDR_MATRIX_REACTIONS" p.reactions)
