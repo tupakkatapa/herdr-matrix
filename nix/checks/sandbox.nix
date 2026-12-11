@@ -30,6 +30,10 @@
       wakeless = nora { enable = true; allow.wake = true; } { wakes.enable = false; };
       unwoken = nora { } { wakes.enable = false; };
       wakesQueue = "/home/u/.cache/herdr-matrix/wakes/nora";
+      statused = nora { enable = true; allow.status = true; } { };
+      statusless = nora { enable = true; allow.status = true; } { status.enable = false; };
+      unstatused = nora { } { status.enable = false; };
+      statusQueue = "/home/u/.cache/herdr-matrix/status/nora";
       hooked = nora { enable = true; } { hooks = true; };
       events = "/home/u/.cache/herdr-matrix/events/nora";
       pi = nora { enable = true; } { kind = "pi"; };
@@ -97,6 +101,9 @@
       && unconfined "sandbox.allow.wake is set" (nora { allow.wake = true; } { })
       && ok woken
       && ok unwoken
+      && unconfined "sandbox.allow.status is set" (nora { allow.status = true; } { })
+      && ok statused
+      && ok unstatused
       && ok hooked
       && unconfined "sandbox.guide is set" (nora { guide = false; } { })
       && ok unguided
@@ -233,6 +240,23 @@
       done
       for launcher in "$full" "$bare" "$plain" "$mute" ${wrapper wakeless}; do
         for absent in HERDR_MATRIX_WAKES /wakes/; do
+          if grep -qF -- "$absent" "$launcher"; then echo "present in $launcher: $absent"; exit 1; fi
+        done
+      done
+      jq -e '.[0].sandbox == ${builtins.toJSON (places // { status = statusQueue; })}' ${file statused}
+      jq -e '.[0].sandbox == ${builtins.toJSON places} and (.[0] | has("status") | not)' ${file statusless}
+      jq -e '.[0].status == false and (.[0] | has("sandbox") | not) and (.[1] | has("status") | not)' ${file unstatused}
+      jq -e 'map(has("status")) == [false, false]' ${file plain}
+      statused=${wrapper statused}
+      for want in \
+        "${places.reactions} ${statusQueue})" \
+        "--bind ${statusQueue} ${statusQueue}" \
+        "--setenv HERDR_MATRIX_REACTIONS ${places.reactions} --setenv HERDR_MATRIX_STATUS ${statusQueue}"
+      do
+        grep -qF -- "$want" "$statused" || { echo "missing: $want"; exit 1; }
+      done
+      for launcher in "$full" "$bare" "$plain" "$mute" "$woken" ${wrapper statusless}; do
+        for absent in HERDR_MATRIX_STATUS /status/; do
           if grep -qF -- "$absent" "$launcher"; then echo "present in $launcher: $absent"; exit 1; fi
         done
       done
