@@ -383,6 +383,8 @@ impl Bot {
         }
         self.save()?;
         self.log(&format!("{pane} chat ended: {}", why.reason()));
+        self.end_room_polls(&chat.room);
+        self.clear_room_statuses(&chat.room);
         self.chat_ended(&chat.room);
         if let Err(err) = self.leave_chat(&chat, why) {
             self.log(&format!("error: kill {pane}: {err}"));

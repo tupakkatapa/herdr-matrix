@@ -258,6 +258,20 @@ impl Bot {
         Ok(())
     }
 
+    /// Clears each status notice in `room`, as of a chat that ends, and
+    /// forgets it, also when the clear fails.
+    pub(super) fn clear_room_statuses(&mut self, room: &str) {
+        while let Some(at) = self.state.status.iter().position(|p| p.room == room) {
+            if let Err(err) = self.drop_notice(at, "its chat ended") {
+                let post = self.state.status.remove(at);
+                self.log(&format!("error: status of \"{}\": {err}", post.owner));
+                if let Err(err) = self.save() {
+                    self.log(&format!("error: {err}"));
+                }
+            }
+        }
+    }
+
     /// Clears the notice of each status whose owner no agent of `agents`
     /// is for `GONE_POLLS` polls and `GONE_AFTER`, as `end_gone_chats`
     /// ends an own chat. One that fails for a while is tried again at the

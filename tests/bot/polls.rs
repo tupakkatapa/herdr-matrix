@@ -542,3 +542,24 @@ fn held_vote_lost_in_a_restart_opens_the_poll_again() {
     t.event_in(None, owner_vote("$v2", &poll, "1"));
     assert_eq!(t.prompts(), ["Poll \"Which one?\": Red"]);
 }
+
+#[test]
+fn own_chat_that_ends_ends_its_polls_before_it_leaves() {
+    let mut t = T::new();
+    idle(&mut t);
+    let chat = t.spawn("wA:p1", "repo-wA");
+    ask(&mut t);
+    let poll = poll_event(&t);
+    t.tell_in(&chat, "!leave");
+    let ended = sent(&t, &chat.room, END);
+    assert_eq!(ended.len(), 1);
+    assert_eq!(ended[0].0, chat.user);
+    assert_eq!(ended[0].1["m.relates_to"]["event_id"], poll.as_str());
+    assert!(t.bot.state().polls.is_empty());
+    let calls = t.matrix.calls();
+    let end = calls
+        .iter()
+        .position(|c| c.1.contains(&format!("/send/{END}/")));
+    let left = calls.iter().position(|c| c.1.ends_with("/leave"));
+    assert!(end < left, "{end:?} {left:?}");
+}

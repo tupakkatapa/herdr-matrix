@@ -269,6 +269,27 @@ impl Bot {
         }
     }
 
+    /// Ends each poll in `room`, as of a chat that ends, and forgets it.
+    pub(super) fn end_room_polls(&mut self, room: &str) {
+        let (gone, kept): (Vec<PollPost>, Vec<PollPost>) = std::mem::take(&mut self.state.polls)
+            .into_iter()
+            .partition(|p| p.room == room);
+        self.state.polls = kept;
+        if gone.is_empty() {
+            return;
+        }
+        if let Err(err) = self.save() {
+            self.log(&format!("error: {err}"));
+        }
+        for post in gone {
+            self.end_poll(&post, CLOSED);
+            self.log(&format!(
+                "poll of \"{}\" closed: its chat ended",
+                post.owner
+            ));
+        }
+    }
+
     /// Ends each poll open longer than `OPEN_MAX` at `now`.
     pub(super) fn end_old_polls(&mut self, now: f64) {
         let old = |p: &PollPost| now - p.at > OPEN_MAX.as_secs_f64();

@@ -629,3 +629,22 @@ fn only_the_newest_status_of_an_agent_in_one_take_is_set() {
         ]
     );
 }
+
+#[test]
+fn own_chat_that_ends_clears_its_notice_before_it_leaves() {
+    let mut t = T::new();
+    idle(&mut t);
+    let chat = t.spawn("wA:p1", "repo-wA");
+    status(&mut t, Some("Here."));
+    let event = status_event(&t);
+    t.tell_in(&chat, "!leave");
+    assert_eq!(
+        t.matrix.redactions(),
+        [(chat.room.clone(), chat.user.clone(), event)]
+    );
+    assert!(t.bot.state().status.is_empty());
+    let calls = t.matrix.calls();
+    let redact = calls.iter().position(|c| c.1.contains("/redact/"));
+    let left = calls.iter().position(|c| c.1.ends_with("/leave"));
+    assert!(redact < left, "{redact:?} {left:?}");
+}
