@@ -260,6 +260,7 @@ impl Bot {
         self.rename_own_chats(agents);
         self.forget_started(agents, now);
         self.post_held_of_gone(agents, now);
+        self.clear_gone_statuses(agents, now);
         self.end_gone_chats(agents, now)?;
         self.open_configured_chats(agents);
         self.watch_starting(agents, now)?;

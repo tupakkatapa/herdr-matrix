@@ -479,3 +479,43 @@ fn unpin_that_fails_redacts_nothing() {
     assert_eq!(t.matrix.redactions(), [(t.room.clone(), BOT.into(), event)]);
     assert!(t.bot.state().status.is_empty());
 }
+
+#[test]
+fn status_in_a_new_chat_clears_the_notice_in_the_old_one() {
+    let mut t = T::new();
+    idle(&mut t);
+    pinned_before(&t);
+    status(&mut t, Some("In the main chat."));
+    let old = status_event(&t);
+    let chat = t.spawn("wA:p1", "repo-wA");
+    status(&mut t, Some("In its own chat."));
+    assert_eq!(
+        pins(&t, &t.room).last(),
+        Some(&(json!({"pinned": ["$old"]}), BOT.to_owned()))
+    );
+    assert_eq!(t.matrix.redactions(), [(t.room.clone(), BOT.into(), old)]);
+    let post = &t.bot.state().status;
+    assert_eq!(post.len(), 1);
+    assert_eq!(post[0].room, chat.room);
+    assert_eq!(
+        sent(&t, &chat.room).last().expect("a status")["body"],
+        "repo-wA status: In its own chat."
+    );
+}
+
+#[test]
+fn notice_of_an_agent_that_is_gone_for_a_while_is_cleared() {
+    let mut t = T::new();
+    idle(&mut t);
+    status(&mut t, Some("Busy."));
+    let event = status_event(&t);
+    t.herdr.remove("wA:p1");
+    t.poll();
+    t.poll();
+    t.poll();
+    assert!(t.matrix.redactions().is_empty());
+    t.advance(61.0);
+    t.poll();
+    assert_eq!(t.matrix.redactions(), [(t.room.clone(), BOT.into(), event)]);
+    assert!(t.bot.state().status.is_empty());
+}

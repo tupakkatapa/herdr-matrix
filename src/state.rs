@@ -268,14 +268,16 @@ pub struct Reacted {
 }
 
 /// The status message of an agent in `room`: the event that the bot
-/// posted and edits. `owner` is the agent: the id of its sandbox, else its
-/// folder.
+/// posted and edits, as `user`, else as the bot. `owner` is the agent: the
+/// id of its sandbox, else its folder.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StatusPost {
     pub room: String,
     pub owner: String,
     pub event: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
 }
 
 /// A prompt whose answer the bot waits for.

@@ -1,13 +1,15 @@
 //! The status of each agent: one notice in its chat, pinned, that each
 //! next status edits in place, and that a clear unpins and redacts.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 
 use super::inbound::working_in;
-use super::{Bot, To, same_dir};
+use super::poll::{GONE_AFTER, GONE_POLLS};
+use super::{Bot, To, due, same_dir};
 use crate::herdr::Agent;
 use crate::inbox::{self, StatusEntry};
 use crate::matrix::{Api as _, As};
@@ -138,18 +140,15 @@ impl Bot {
         let (room, by) = self.room(chat.as_ref())?;
         let pane = a.pane_id.as_str();
         let owner = self.status_owner(a);
-        let at = self
-            .state
-            .status
-            .iter()
-            .position(|p| p.room == room && p.owner == owner);
+        let mut at = self.state.status.iter().position(|p| p.owner == owner);
         let Some(text) = text else {
             let Some(at) = at else {
                 self.log(&format!("{pane} status: none to clear"));
                 return Ok(());
             };
-            let event = self.state.status[at].event.clone();
-            self.clear_status(&room, by, &event)?;
+            let post = self.state.status[at].clone();
+            let by = post.user.as_deref().map_or(As::Bot, As::User);
+            self.clear_status(&post.room, by, &post.event)?;
             self.state.status.remove(at);
             self.save()?;
             self.log(&format!("{pane} status cleared"));
@@ -157,6 +156,12 @@ impl Bot {
         };
         let text = format!("**{} status:** {}", a.name, wake::checked_text(text)?);
         let (body, html) = (plain(&text), md(&text));
+        if let Some(i) = at
+            && self.state.status[i].room != room
+        {
+            self.drop_notice(i, "its chat moved")?;
+            at = None;
+        }
         let mut gone = None;
         if let Some(at) = at {
             let event = self.state.status[at].event.clone();
@@ -175,11 +180,67 @@ impl Bot {
             room: room.clone(),
             owner,
             event: event.clone(),
+            user: match by {
+                As::Bot => None,
+                As::User(user) => Some(user.to_owned()),
+            },
         });
         self.save()?;
         self.log(&format!("{pane} status posted"));
         self.pin_status(&room, by, &event, gone.as_deref(), chat.as_ref());
         Ok(())
+    }
+
+    /// Clears the notice of the status at `at` in its room, and forgets it;
+    /// `why` is for the journal. A notice that cannot be cleared for good,
+    /// as in a chat that the bot left, is forgotten all the same.
+    ///
+    /// # Errors
+    /// When Matrix fails for a while: the notice is kept.
+    fn drop_notice(&mut self, at: usize, why: &str) -> Result<()> {
+        let post = self.state.status[at].clone();
+        let by = post.user.as_deref().map_or(As::Bot, As::User);
+        match self.clear_status(&post.room, by, &post.event) {
+            Err(err) if err.transient() => return Err(err),
+            Err(err) => self.log(&format!("error: status of \"{}\": {err}", post.owner)),
+            Ok(()) => {}
+        }
+        self.state.status.remove(at);
+        self.save()?;
+        self.log(&format!("status of \"{}\" cleared: {why}", post.owner));
+        Ok(())
+    }
+
+    /// Clears the notice of each status whose owner no agent of `agents`
+    /// is for `GONE_POLLS` polls and `GONE_AFTER`, as `end_gone_chats`
+    /// ends an own chat. One that fails for a while is tried again at the
+    /// next poll.
+    pub(super) fn clear_gone_statuses(&mut self, agents: &[Agent], now: f64) {
+        let here: HashSet<String> = agents.iter().map(|a| self.status_owner(a)).collect();
+        let gone: Vec<String> = self
+            .state
+            .status
+            .iter()
+            .map(|p| p.owner.clone())
+            .filter(|owner| !here.contains(owner))
+            .collect();
+        self.status_missing.retain(|owner, _| gone.contains(owner));
+        for owner in gone {
+            let (polls, since) = self.status_missing.entry(owner.clone()).or_insert((0, now));
+            *polls += 1;
+            if *polls < GONE_POLLS || !due(now, *since, GONE_AFTER) {
+                continue;
+            }
+            let Some(at) = self.state.status.iter().position(|p| p.owner == owner) else {
+                continue;
+            };
+            match self.drop_notice(at, "its agent is gone") {
+                Ok(()) => {
+                    self.status_missing.remove(&owner);
+                }
+                Err(err) => self.log(&format!("error: status of \"{owner}\": {err}")),
+            }
+        }
     }
 
     /// Edits the status notice `event` in place to `body`, with `html` as

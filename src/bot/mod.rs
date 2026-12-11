@@ -726,6 +726,9 @@ pub struct Bot {
     /// The rooms where the chat said in this run that the bot cannot pin
     /// a status
     pins_refused: HashSet<String>,
+    /// Polls and since when no listed agent is the owner of a status
+    /// notice, by owner
+    status_missing: HashMap<String, (u32, f64)>,
 }
 
 impl Bot {
@@ -808,6 +811,7 @@ impl Bot {
             seen_missing: HashMap::new(),
             stuck: HashMap::new(),
             pins_refused: HashSet::new(),
+            status_missing: HashMap::new(),
             state,
         }
     }
