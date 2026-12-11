@@ -2997,7 +2997,7 @@ fn wake_list_shows_the_wakes_of_this_agent() {
     let pane = [("HERDR_PANE_ID", "w1:p2")];
     assert_eq!(
         wake(dir.path(), &pane, &["list"]),
-        (Some(0), "No wakes.\n".into(), String::new())
+        (Some(0), "No wakes for this folder.\n".into(), String::new())
     );
     let (a, b) = (dir.path().join("a"), dir.path().join("b"));
     fs::create_dir_all(a.join("sub")).expect("mkdir");
@@ -3022,15 +3022,21 @@ fn wake_list_shows_the_wakes_of_this_agent() {
     assert!(lines[0].ends_with(": Look."), "{out}");
     assert_eq!(lines[1], "Refused x: the text is empty");
     let (_, out, _) = wake(dir.path(), &pane, &["list"]);
-    let folders: Vec<bool> = out
-        .lines()
-        .take(2)
-        .map(|line| {
-            line.contains(&format!(" in {}: ", a.display()))
-                || line.contains(&format!(" in {}: ", b.display()))
-        })
-        .collect();
-    assert_eq!(folders, [true, true], "{out}");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(
+        lines[..2],
+        ["No wakes for this folder.", "Wakes of other agents:"],
+        "{out}"
+    );
+    assert!(
+        lines[2].starts_with("w1: ") && lines[2].contains(&format!(" in {}: ", a.display())),
+        "{out}"
+    );
+    assert!(
+        lines[3].starts_with("w2: ") && lines[3].contains(&format!(" in {}: ", b.display())),
+        "{out}"
+    );
+    assert_eq!(lines[4..], ["Refused x: the text is empty"], "{out}");
     let own = dir.path().join("wakes/nora");
     fs::create_dir_all(&own).expect("mkdir");
     let list = serde_json::json!({"wakes": [wake_of("n1", Path::new("/w/n"), "Mine.")]});

@@ -915,7 +915,8 @@ pub fn wake(env: &dyn Fn(&str) -> Option<String>, command: WakeCommand) -> Resul
 
 /// The wakes and the refused entries that the list in `dir` holds, a line
 /// each. Of a `shared` list, the wakes of the deepest folder that holds
-/// the working directory, else all with their folders.
+/// the working directory; without one, a line that says so, then the
+/// wakes of the other agents with their folders, under a heading.
 ///
 /// # Errors
 /// When the list cannot be read.
@@ -931,6 +932,7 @@ fn wake_list(dir: &Path, shared: bool) -> Result<String> {
         .map(|w| Path::new(&w.cwd))
         .filter(|cwd| here.starts_with(cwd))
         .max_by_key(|cwd| cwd.components().count());
+    let others = shared && own.is_none();
     let wakes: Vec<&wake::Wake> = list
         .wakes
         .iter()
@@ -941,7 +943,7 @@ fn wake_list(dir: &Path, shared: bool) -> Result<String> {
         .iter()
         .zip(times)
         .map(|(w, next)| {
-            let folder = if shared && own.is_none() {
+            let folder = if others {
                 format!(" in {}", w.cwd)
             } else {
                 String::new()
@@ -950,7 +952,12 @@ fn wake_list(dir: &Path, shared: bool) -> Result<String> {
             format!("{id}: {how} {calendar}, next {next}{folder}: {text}")
         })
         .collect();
-    if lines.is_empty() {
+    if others && !lines.is_empty() {
+        lines.insert(0, "Wakes of other agents:".into());
+    }
+    if others {
+        lines.insert(0, "No wakes for this folder.".into());
+    } else if lines.is_empty() {
         lines.push("No wakes.".into());
     }
     lines.extend(
