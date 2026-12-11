@@ -563,3 +563,30 @@ fn own_chat_that_ends_ends_its_polls_before_it_leaves() {
     let left = calls.iter().position(|c| c.1.ends_with("/leave"));
     assert!(end < left, "{end:?} {left:?}");
 }
+
+#[test]
+fn agent_has_5_open_polls_at_most() {
+    let mut t = T::new();
+    idle(&mut t);
+    for i in 1..=6 {
+        queue(
+            &t,
+            &t.polls(),
+            "wA:p1",
+            &format!("Poll {i}?"),
+            &["Yes", "No"],
+        );
+        t.advance(0.1);
+        t.bot.local().expect("local");
+    }
+    let polls = &t.bot.state().polls;
+    assert_eq!(polls.len(), 5);
+    assert_eq!(polls[4].question, "Poll 5?");
+    assert_eq!(sent(&t, &t.room, START).len(), 5);
+    assert!(sent(&t, &t.room, END).is_empty());
+    assert!(
+        t.log_lines()
+            .iter()
+            .any(|l| l == "error: wA:p1 poll: the agent has 5 open polls")
+    );
+}

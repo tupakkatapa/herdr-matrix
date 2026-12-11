@@ -22,6 +22,8 @@ const OPTIONS_MAX: usize = 6;
 const QUESTION_MAX: usize = 300;
 /// Characters of an option of a poll at most
 const OPTION_MAX: usize = 100;
+/// Open polls of an agent at most
+const OPEN_POLLS_MAX: usize = 5;
 /// How long a poll stays open at most
 const OPEN_MAX: Duration = Duration::from_hours(24 * 7);
 /// The event types of the start and the end of a poll. Room versions
@@ -187,9 +189,16 @@ impl Bot {
     /// them go: false then.
     ///
     /// # Errors
-    /// When the poll is not valid, or Matrix fails.
+    /// When the poll is not valid, when the agent has `OPEN_POLLS_MAX`
+    /// open polls, or when Matrix fails.
     fn post_poll(&mut self, a: &Agent, entry: &PollEntry) -> Result<bool> {
         let (question, options) = checked_poll(&entry.question, &entry.options)?;
+        let owner = self.status_owner(a);
+        if self.state.polls.iter().filter(|p| p.owner == owner).count() >= OPEN_POLLS_MAX {
+            return Err(Error::Refused(format!(
+                "the agent has {OPEN_POLLS_MAX} open polls"
+            )));
+        }
         let chat = self.state.own_chats.get(&a.pane_id).cloned();
         let (room, by) = self.room(chat.as_ref())?;
         if self.holds(&room) || self.state.outbox.iter().any(|out| out.room == room) {
@@ -213,7 +222,7 @@ impl Bot {
                 As::Bot => None,
                 As::User(user) => Some(user.to_owned()),
             },
-            owner: self.status_owner(a),
+            owner,
             pane: a.pane_id.clone(),
             name: a.name.clone(),
             question,
