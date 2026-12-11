@@ -20,8 +20,12 @@ const WAKE_RETRY: Duration = Duration::from_mins(1);
 const WAKE_RETRY_MAX: Duration = Duration::from_hours(1);
 /// Refused entries a list keeps
 const REFUSED_KEPT: usize = 10;
-/// Characters of the id of a refused entry that a list shows at most
+/// Characters of the id of a refused entry that a list and the journal
+/// show at most
 const REFUSED_ID_MAX: usize = 64;
+/// Characters of why an entry is refused that a list and the journal show
+/// at most
+const REFUSED_WHY_MAX: usize = 300;
 
 impl Bot {
     /// Queues the prompt of each wake whose time came, as
@@ -185,12 +189,13 @@ impl Bot {
             });
             for entry in taken {
                 changed = true;
-                let id = entry.id.clone();
+                let id: String = entry.id.chars().take(REFUSED_ID_MAX).collect();
                 if let Err(why) = self.wake_entry(entry, &dir, cwd.as_deref(), agents) {
+                    let why: String = why.chars().take(REFUSED_WHY_MAX).collect();
                     self.log(&format!("wake {id} refused: {why}"));
                     let refused = self.wakes_refused.entry(dir.clone()).or_default();
                     refused.push(Refused {
-                        id: id.chars().take(REFUSED_ID_MAX).collect(),
+                        id,
                         why,
                         at: (self.deps.now)(),
                     });
@@ -233,6 +238,9 @@ impl Bot {
             return Err("wakes are off for this agent".into());
         }
         let id = entry.id;
+        if !wake::valid_id(&id) {
+            return Err("not an id of a wake".into());
+        }
         let of = format!("wake {id} of \"{cwd}\"");
         let (schedule, calendar, text) = match entry.ask {
             WakeAsk::Cancel => {
@@ -253,9 +261,6 @@ impl Bot {
                 text,
             } => (schedule, calendar, text),
         };
-        if !wake::valid_id(&id) {
-            return Err("not an id of a wake".into());
-        }
         if self.state.wakes.iter().any(|w| w.id == id) {
             return Err(format!("the id {id} is taken"));
         }

@@ -17,6 +17,8 @@ pub const WAKES_MAX: usize = 50;
 pub const REPEAT_MIN: Duration = Duration::from_mins(15);
 /// Characters of the text of a wake at most
 pub const TEXT_MAX: usize = 2000;
+/// Characters of the calendar expression of a wake at most
+pub const CALENDAR_MAX: usize = 256;
 /// Characters of the id of a wake at most
 const ID_MAX: usize = 16;
 /// The file in a queue of wakes that lists the wakes of its agents
@@ -101,7 +103,7 @@ pub fn valid_id(id: &str) -> bool {
 ///
 /// # Errors
 /// When the text is empty or longer than `TEXT_MAX`, the expression is
-/// none or never comes, a repeating one comes only once or more often than
+/// longer than `CALENDAR_MAX`, none or never comes, a repeating one comes only once or more often than
 /// `REPEAT_MIN`, or `times` fails.
 pub fn check(
     schedule: Schedule,
@@ -116,6 +118,11 @@ pub fn check(
     }
     if text.chars().count() > TEXT_MAX {
         return refused(format!("the text is longer than {TEXT_MAX} characters"));
+    }
+    if calendar.chars().count() > CALENDAR_MAX {
+        return refused(format!(
+            "the expression is longer than {CALENDAR_MAX} characters"
+        ));
     }
     match (schedule, &times(calendar, now)?[..]) {
         (_, []) => refused(format!("{calendar} never comes")),
@@ -316,6 +323,12 @@ mod tests {
             refused(Schedule::At, "never", "t", &hourly),
             "never never comes"
         );
+        let long = "x".repeat(CALENDAR_MAX + 1);
+        assert_eq!(
+            refused(Schedule::At, &long, "t", &hourly),
+            "the expression is longer than 256 characters"
+        );
+        assert!(check(Schedule::At, &"x".repeat(CALENDAR_MAX), "t", &hourly, NOW).is_ok());
         assert_eq!(
             refused(Schedule::At, "bad", "t", &hourly),
             "bad: not a systemd calendar expression"

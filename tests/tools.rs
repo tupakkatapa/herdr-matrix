@@ -2964,6 +2964,10 @@ fn wake_command_refuses() {
             "2099-01-01 09:00 comes once: use wake at",
         ),
         (&["at", "hourly", " "], "the text is empty"),
+        (
+            &["at", &"x".repeat(257), "x"],
+            "the expression is longer than 256 characters",
+        ),
     ] {
         assert_eq!(
             wake(dir.path(), &pane, args),

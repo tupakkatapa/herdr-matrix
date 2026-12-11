@@ -496,3 +496,44 @@ fn repeating_wake_whose_next_time_fails_waits_alone() {
     assert_eq!(t.log_lines().iter().filter(|l| **l == failed).count(), 3);
     assert_eq!(ids(&t.bot.state().wakes), ["w1", "w2"]);
 }
+
+#[test]
+fn long_entries_of_a_confined_agent_make_short_refusals() {
+    let mut t = T::new();
+    agents(&mut t, &[("wA:p1", "/w/a")]);
+    let own = confine(&mut t);
+    let long = "x".repeat(10_000);
+    queue(&t, &own, "", &long, WakeAsk::Cancel);
+    queue(&t, &own, "", "w1", set(Schedule::At, &long, "Hi."));
+    queue(
+        &t,
+        &t.wakes(),
+        &long,
+        "w2",
+        set(Schedule::At, "hourly", "Hi."),
+    );
+    t.clear_log();
+    t.bot.local().expect("local");
+    let mut whys: Vec<String> = list(&own).refused.into_iter().map(|r| r.why).collect();
+    whys.sort();
+    assert_eq!(
+        whys,
+        [
+            "not an id of a wake",
+            "the expression is longer than 256 characters"
+        ]
+    );
+    let shared = list(&t.wakes()).refused;
+    assert!(shared[0].why.starts_with("no agent works in pane xxx"));
+    assert!(
+        shared[0].why.chars().count() <= 300,
+        "{}",
+        shared[0].why.len()
+    );
+    let lines = t.log_lines();
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert!(
+        lines.iter().all(|line| line.chars().count() <= 400),
+        "{lines:?}"
+    );
+}
