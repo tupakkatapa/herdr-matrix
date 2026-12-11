@@ -573,3 +573,31 @@ fn notice_that_the_owner_unpinned_stays_unpinned() {
     assert_eq!(pins(&t, &t.room).len(), 1);
     assert!(t.bot.state().status[0].pinned);
 }
+
+#[test]
+fn only_the_newest_status_of_an_agent_in_one_take_is_set() {
+    let mut t = T::new();
+    agents(&mut t, &[("wA:p1", "/w/a"), ("wB:p1", "/w/b")]);
+    for (pane, text) in [
+        ("wA:p1", "One."),
+        ("wB:p1", "Other."),
+        ("wA:p1", "Two."),
+        ("wA:p1", "Three."),
+    ] {
+        queue(&t, &t.status(), pane, Some(text));
+        t.advance(0.1);
+    }
+    t.bot.local().expect("local");
+    let bodies: Vec<Value> = sent(&t, &t.room)
+        .into_iter()
+        .map(|b| b["body"].clone())
+        .filter(|b| b.as_str().is_some_and(|b| b.contains(" status: ")))
+        .collect();
+    assert_eq!(
+        bodies,
+        [
+            json!("repo-wB status: Other."),
+            json!("repo-wA status: Three.")
+        ]
+    );
+}

@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use indexmap::IndexMap;
 use serde_json::{Map, Value, json};
 
 use super::inbound::working_in;
@@ -73,7 +74,8 @@ impl Bot {
     /// of the shared queue is of the agent in its pane, one of a confined
     /// agent's queue of that agent, whatever the entry names. A queue that
     /// cannot be read holds nothing. An entry that cannot be set is
-    /// logged. A new notice that waits goes back to its queue.
+    /// logged. Of the entries of one agent in a take, only the newest is
+    /// set. A new notice that waits goes back to its queue.
     pub(super) fn take_statuses(&mut self, agents: &[Agent]) {
         for (dir, cwd) in self.status_queues() {
             let label = format!("statuses in {}", dir.display());
@@ -82,15 +84,19 @@ impl Bot {
                 taken = inbox::take_statuses(&dir, bot.now(), &*bot.deps.log)?;
                 Ok(())
             });
+            let mut newest: IndexMap<String, (StatusEntry, &Agent)> = IndexMap::new();
             for entry in taken {
                 let of = cwd.as_deref().unwrap_or(&entry.pane);
-                let a = match self.status_agent(&entry, &dir, cwd.as_deref(), agents) {
-                    Ok(a) => a,
-                    Err(why) => {
-                        self.log(&format!("status for \"{of}\" dropped: {why}"));
-                        continue;
+                match self.status_agent(&entry, &dir, cwd.as_deref(), agents) {
+                    Ok(a) => {
+                        let owner = self.status_owner(a);
+                        newest.shift_remove(&owner);
+                        newest.insert(owner, (entry, a));
                     }
-                };
+                    Err(why) => self.log(&format!("status for \"{of}\" dropped: {why}")),
+                }
+            }
+            for (entry, a) in newest.into_values() {
                 match self.set_status(a, entry.text.as_deref()) {
                     Ok(true) => {}
                     Ok(false) => {
