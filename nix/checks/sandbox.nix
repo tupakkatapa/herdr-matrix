@@ -34,6 +34,10 @@
       statusless = nora { enable = true; allow.status = true; } { status.enable = false; };
       unstatused = nora { } { status.enable = false; };
       statusQueue = "/home/u/.cache/herdr-matrix/status/nora";
+      polled = nora { enable = true; allow.poll = true; } { };
+      pollless = nora { enable = true; allow.poll = true; } { poll.enable = false; };
+      unpolled = nora { } { poll.enable = false; };
+      pollsQueue = "/home/u/.cache/herdr-matrix/polls/nora";
       hooked = nora { enable = true; } { hooks = true; };
       events = "/home/u/.cache/herdr-matrix/events/nora";
       pi = nora { enable = true; } { kind = "pi"; };
@@ -104,6 +108,9 @@
       && unconfined "sandbox.allow.status is set" (nora { allow.status = true; } { })
       && ok statused
       && ok unstatused
+      && unconfined "sandbox.allow.poll is set" (nora { allow.poll = true; } { })
+      && ok polled
+      && ok unpolled
       && ok hooked
       && unconfined "sandbox.guide is set" (nora { guide = false; } { })
       && ok unguided
@@ -257,6 +264,23 @@
       done
       for launcher in "$full" "$bare" "$plain" "$mute" "$woken" ${wrapper statusless}; do
         for absent in HERDR_MATRIX_STATUS /status/; do
+          if grep -qF -- "$absent" "$launcher"; then echo "present in $launcher: $absent"; exit 1; fi
+        done
+      done
+      jq -e '.[0].sandbox == ${builtins.toJSON (places // { poll = pollsQueue; })}' ${file polled}
+      jq -e '.[0].sandbox == ${builtins.toJSON places} and (.[0] | has("poll") | not)' ${file pollless}
+      jq -e '.[0].poll == false and (.[0] | has("sandbox") | not) and (.[1] | has("poll") | not)' ${file unpolled}
+      jq -e 'map(has("poll")) == [false, false]' ${file plain}
+      polled=${wrapper polled}
+      for want in \
+        "${places.reactions} ${pollsQueue})" \
+        "--bind ${pollsQueue} ${pollsQueue}" \
+        "--setenv HERDR_MATRIX_REACTIONS ${places.reactions} --setenv HERDR_MATRIX_POLLS ${pollsQueue}"
+      do
+        grep -qF -- "$want" "$polled" || { echo "missing: $want"; exit 1; }
+      done
+      for launcher in "$full" "$bare" "$plain" "$mute" "$woken" "$statused" ${wrapper pollless}; do
+        for absent in HERDR_MATRIX_POLLS /polls/; do
           if grep -qF -- "$absent" "$launcher"; then echo "present in $launcher: $absent"; exit 1; fi
         done
       done
