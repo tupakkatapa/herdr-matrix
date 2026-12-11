@@ -364,14 +364,21 @@ impl Sync {
         })
     }
 
-    /// True when it names no room: nothing came before its wait ended.
+    /// True when it names no room and brings no presence: nothing came
+    /// before its wait ended. A room with ephemeral events alone counts.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.rooms.as_object().is_none_or(|kinds| {
-            kinds
-                .values()
-                .all(|rooms| rooms.as_object().is_none_or(serde_json::Map::is_empty))
-        })
+        let no_presence = self
+            .presence
+            .get("events")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty);
+        no_presence
+            && self.rooms.as_object().is_none_or(|kinds| {
+                kinds
+                    .values()
+                    .all(|rooms| rooms.as_object().is_none_or(serde_json::Map::is_empty))
+            })
     }
 
     fn invites(&self) -> impl Iterator<Item = (&String, &Value)> {
@@ -1184,6 +1191,21 @@ mod tests {
             "rooms": {"join": {"!r:e.org": {"timeline": {"events": timeline},
                 "ephemeral": {"events": ephemeral}}}}}))
         .expect("a sync")
+    }
+
+    #[test]
+    fn sync_with_presence_or_ephemeral_events_alone_is_not_empty() {
+        let empty = |resp: Value| Sync::parse(resp).expect("a sync").is_empty();
+        assert!(empty(json!({"next_batch": "n"})));
+        assert!(empty(
+            json!({"next_batch": "n", "presence": {"events": []}})
+        ));
+        assert!(!empty(json!({"next_batch": "n", "presence": {"events": [
+            {"type": "m.presence", "sender": "@o:e.org", "content": {"presence": "online"}}]}})));
+        assert!(!empty(
+            json!({"next_batch": "n", "rooms": {"join": {"!r:e.org": {
+            "ephemeral": {"events": [{"type": "m.typing", "content": {"user_ids": []}}]}}}}})
+        ));
     }
 
     #[test]

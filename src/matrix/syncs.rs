@@ -38,7 +38,8 @@ pub trait Syncs {
     fn keep_only(&mut self, users: &[Option<String>]);
 }
 
-/// True for a sync that failed or names a room, as `Syncs::came` counts.
+/// True for a sync that failed, names a room or brings presence, as
+/// `Syncs::came` counts.
 #[must_use]
 pub fn eventful((_, synced): &Synced) -> bool {
     synced.as_ref().map_or(true, |sync| !sync.is_empty())
