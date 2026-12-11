@@ -352,18 +352,21 @@ fn held_messages_of_a_main_chat_with_a_stranger_never_go_there() {
     );
 }
 
-#[test]
-fn status_goes_at_once_after_what_waits_and_its_edit_holds_nothing_back() {
-    let mut t = T::new();
-    let status = |t: &mut T, text: Option<&str>| {
-        let entry = herdr_matrix::inbox::StatusEntry {
-            pane: "wA:p1".into(),
-            text: text.map(str::to_owned),
-            at: t.now(),
-        };
-        herdr_matrix::inbox::queue_status(&t.status(), &entry).expect("queued");
-        t.bot.local().expect("local");
+/// The agent in `wA:p1` sets its status to `text`, and the bot takes its
+/// queues.
+fn status(t: &mut T, text: Option<&str>) {
+    let entry = herdr_matrix::inbox::StatusEntry {
+        pane: "wA:p1".into(),
+        text: text.map(str::to_owned),
+        at: t.now(),
     };
+    herdr_matrix::inbox::queue_status(&t.status(), &entry).expect("queued");
+    t.bot.local().expect("local");
+}
+
+#[test]
+fn new_status_waits_while_messages_wait_and_its_edit_holds_nothing_back() {
+    let mut t = T::new();
     t.prompted("Hello");
     status(&mut t, Some("One."));
     types(&mut t, true);
@@ -374,6 +377,25 @@ fn status_goes_at_once_after_what_waits_and_its_edit_holds_nothing_back() {
     assert_eq!(t.new_msgs(), said);
     status(&mut t, None);
     status(&mut t, Some("Three."));
+    assert_eq!(t.new_msgs(), said);
+    types(&mut t, false);
+    t.bot.local().expect("local");
     said.extend(["Hi.", "repo-wA status: Three."]);
     assert_eq!(t.new_msgs(), said);
+}
+
+#[test]
+fn new_status_waits_while_the_owner_types() {
+    let mut t = T::new();
+    t.set("wA:p1", "idle");
+    t.poll();
+    types(&mut t, true);
+    status(&mut t, Some("One."));
+    assert!(t.new_msgs().is_empty());
+    assert!(t.bot.state().status.is_empty());
+    t.bot.local().expect("local");
+    assert!(t.new_msgs().is_empty());
+    types(&mut t, false);
+    t.bot.local().expect("local");
+    assert_eq!(t.new_msgs(), ["repo-wA status: One."]);
 }

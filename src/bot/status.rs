@@ -73,7 +73,7 @@ impl Bot {
     /// of the shared queue is of the agent in its pane, one of a confined
     /// agent's queue of that agent, whatever the entry names. A queue that
     /// cannot be read holds nothing. An entry that cannot be set is
-    /// logged.
+    /// logged. A new notice that waits goes back to its queue.
     pub(super) fn take_statuses(&mut self, agents: &[Agent]) {
         for (dir, cwd) in self.status_queues() {
             let label = format!("statuses in {}", dir.display());
@@ -91,8 +91,14 @@ impl Bot {
                         continue;
                     }
                 };
-                if let Err(err) = self.set_status(a, entry.text.as_deref()) {
-                    self.log(&format!("error: {} status: {err}", a.pane_id));
+                match self.set_status(a, entry.text.as_deref()) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        if let Err(err) = inbox::queue_status(&dir, &entry) {
+                            self.log(&format!("error: {} status: {err}", a.pane_id));
+                        }
+                    }
+                    Err(err) => self.log(&format!("error: {} status: {err}", a.pane_id)),
                 }
             }
         }
@@ -141,11 +147,13 @@ impl Bot {
     /// Sets the status of `a` to `text`, or with none clears it, in its
     /// own chat, else in the main chat. The first status posts a notice
     /// and pins it; each next one edits that notice, and posts a new one
-    /// when the notice is gone.
+    /// when the notice is gone. A new notice waits while the owner types
+    /// in the chat or messages wait there, so that it lets none of them
+    /// go: false then.
     ///
     /// # Errors
     /// When the text cannot be a status, or Matrix fails.
-    fn set_status(&mut self, a: &Agent, text: Option<&str>) -> Result<()> {
+    fn set_status(&mut self, a: &Agent, text: Option<&str>) -> Result<bool> {
         let chat = self.state.own_chats.get(&a.pane_id).cloned();
         let (room, by) = self.room(chat.as_ref())?;
         let pane = a.pane_id.as_str();
@@ -154,7 +162,7 @@ impl Bot {
         let Some(text) = text else {
             let Some(at) = at else {
                 self.log(&format!("{pane} status: none to clear"));
-                return Ok(());
+                return Ok(true);
             };
             let post = self.state.status[at].clone();
             let by = post.user.as_deref().map_or(As::Bot, As::User);
@@ -162,7 +170,7 @@ impl Bot {
             self.state.status.remove(at);
             self.save()?;
             self.log(&format!("{pane} status cleared"));
-            return Ok(());
+            return Ok(true);
         };
         let text = format!("**{} status:** {}", a.name, wake::checked_text(text)?);
         let (body, html) = (plain(&text), md(&text));
@@ -181,11 +189,16 @@ impl Bot {
                     let pin = self.pin_status(&room, by, &event, None, chat.as_ref());
                     self.keep_pin(at, pin)?;
                 }
-                return Ok(());
+                return Ok(true);
             }
-            self.state.status.remove(at);
-            self.log(&format!("{pane} status: its message is gone"));
             gone = Some(event);
+        }
+        if self.holds(&room) || self.state.outbox.iter().any(|out| out.room == room) {
+            return Ok(false);
+        }
+        if let Some(event) = &gone {
+            self.state.status.retain(|p| p.event != *event);
+            self.log(&format!("{pane} status: its message is gone"));
         }
         let event = self
             .say_html(&body, &html, To::chat(chat.as_ref()).quiet())?
@@ -204,7 +217,8 @@ impl Bot {
         self.save()?;
         self.log(&format!("{pane} status posted"));
         let pin = self.pin_status(&room, by, &event, gone.as_deref(), chat.as_ref());
-        self.keep_pin(self.state.status.len() - 1, pin)
+        self.keep_pin(self.state.status.len() - 1, pin)?;
+        Ok(true)
     }
 
     /// Keeps what the pin of the notice of the status at `at` came to.
