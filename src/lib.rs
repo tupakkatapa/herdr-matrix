@@ -18,6 +18,7 @@ pub mod matrix;
 pub mod media;
 pub mod process;
 pub mod render;
+pub mod seen;
 pub mod state;
 #[cfg(test)]
 mod testutil;

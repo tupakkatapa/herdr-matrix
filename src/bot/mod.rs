@@ -11,6 +11,7 @@ mod own_chats;
 mod poll;
 mod record;
 mod route;
+mod seen;
 mod wakes;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -663,6 +664,9 @@ pub struct Bot {
     /// The last message of a turn that its hooks gave before the record
     /// had it, by pane, until the record shows it
     hook_said: HashMap<String, String>,
+    /// The file of each agent of what the bot saw of the owner, as the bot
+    /// wrote it in this run, by path
+    seen_written: HashMap<PathBuf, crate::seen::File>,
 }
 
 impl Bot {
@@ -741,6 +745,7 @@ impl Bot {
             hook_said: HashMap::new(),
             wakes_refused: HashMap::new(),
             wakes_failed: HashMap::new(),
+            seen_written: HashMap::new(),
             state,
         }
     }
@@ -1160,8 +1165,10 @@ impl Bot {
     }
 
     /// Removes the files from the chat older than `FILE_TTL`, the confined
-    /// agents' too.
+    /// agents' too. The next poll writes the files of what the bot saw of
+    /// the owner again, as the purge may have taken one.
     fn purge_files(&mut self, now: f64) {
+        self.seen_written.clear();
         let old = now - files::FILE_TTL.as_secs_f64();
         let sandboxes = self.deps.agents.iter().filter_map(|s| s.sandbox.as_ref());
         let dirs: Vec<PathBuf> = std::iter::once(self.deps.files.clone())

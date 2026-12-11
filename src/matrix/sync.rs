@@ -333,10 +333,21 @@ impl CallMember {
     }
 }
 
+/// A user's presence, as a sync gives it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Presence {
+    /// `online`, `unavailable` or `offline`
+    pub presence: String,
+    /// Seconds since the user was last active
+    pub last_active_ago: Option<f64>,
+    pub currently_active: Option<bool>,
+}
+
 /// The answer to a sync.
 pub struct Sync {
     pub next_batch: String,
     rooms: Value,
+    presence: Value,
 }
 
 impl Sync {
@@ -346,6 +357,10 @@ impl Sync {
         Ok(Self {
             next_batch: key_str(&resp, "next_batch")?.to_owned(),
             rooms: resp.get_mut("rooms").map(Value::take).unwrap_or_default(),
+            presence: resp
+                .get_mut("presence")
+                .map(Value::take)
+                .unwrap_or_default(),
         })
     }
 
@@ -441,6 +456,104 @@ impl Sync {
             .flatten()
             .filter_map(|ev| Inbound::parse(ev, owner))
             .collect()
+    }
+
+    /// The time of the newest message or reaction of `owner` in the
+    /// timeline of a joined room, in seconds since the epoch.
+    #[must_use]
+    pub fn owner_said(&self, room: &str, owner: &str) -> Option<f64> {
+        self.inbound(room, owner)
+            .iter()
+            .map(|ev| ev.ts)
+            .filter(|ts| *ts > 0.0)
+            .max_by(f64::total_cmp)
+    }
+
+    /// The newest message in the timeline of a joined room that `owner`
+    /// did not send; an edit is none.
+    #[must_use]
+    pub fn newest_not_of(&self, room: &str, owner: &str) -> Option<&str> {
+        self.rooms
+            .get("join")
+            .and_then(|j| j.get(room)?.get("timeline")?.get("events")?.as_array())
+            .into_iter()
+            .flatten()
+            .rev()
+            .filter(|ev| {
+                ev.get("type").and_then(Value::as_str) == Some("m.room.message")
+                    && ev.get("sender").and_then(Value::as_str) != Some(owner)
+                    && ev.get("state_key").is_none()
+                    && ev
+                        .pointer("/content/m.relates_to/rel_type")
+                        .and_then(Value::as_str)
+                        != Some("m.replace")
+            })
+            .find_map(|ev| ev.get("event_id")?.as_str())
+    }
+
+    /// The ephemeral events of the type `kind` in a joined room.
+    fn ephemeral<'a>(&'a self, room: &str, kind: &'a str) -> impl Iterator<Item = &'a Value> {
+        self.rooms
+            .get("join")
+            .and_then(|j| j.get(room)?.get("ephemeral")?.get("events")?.as_array())
+            .into_iter()
+            .flatten()
+            .filter(move |ev| ev.get("type").and_then(Value::as_str) == Some(kind))
+    }
+
+    /// The newest public read receipt of `user` in a joined room: the event
+    /// it is on, and its time in seconds since the epoch.
+    #[must_use]
+    pub fn read_receipt(&self, room: &str, user: &str) -> Option<(String, f64)> {
+        self.ephemeral(room, "m.receipt")
+            .filter_map(|ev| ev.get("content")?.as_object())
+            .flatten()
+            .filter_map(|(event, kinds)| {
+                let ts = kinds.get("m.read")?.get(user)?.get("ts")?.as_f64()?;
+                Some((event.clone(), ts / 1000.0))
+            })
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+    }
+
+    /// Whether `user` types in a joined room, by the last `m.typing` of
+    /// the sync; none when it has none.
+    #[must_use]
+    pub fn typing(&self, room: &str, user: &str) -> Option<bool> {
+        self.ephemeral(room, "m.typing").last().map(|ev| {
+            ev.pointer("/content/user_ids")
+                .and_then(Value::as_array)
+                .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(user)))
+        })
+    }
+
+    /// The last presence of `user` in the sync; one that is not `online`,
+    /// `unavailable` or `offline` is none.
+    #[must_use]
+    pub fn presence(&self, user: &str) -> Option<Presence> {
+        let content = self
+            .presence
+            .get("events")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .rev()
+            .find(|ev| {
+                ev.get("type").and_then(Value::as_str) == Some("m.presence")
+                    && ev.get("sender").and_then(Value::as_str) == Some(user)
+            })?
+            .get("content")?;
+        let presence = content.get("presence")?.as_str()?;
+        if !matches!(presence, "online" | "unavailable" | "offline") {
+            return None;
+        }
+        Some(Presence {
+            presence: presence.to_owned(),
+            last_active_ago: content
+                .get("last_active_ago")
+                .and_then(Value::as_f64)
+                .map(|ms| ms / 1000.0),
+            currently_active: content.get("currently_active").and_then(Value::as_bool),
+        })
     }
 
     /// The call memberships in a joined room, the room's state before its
@@ -1062,5 +1175,142 @@ mod tests {
             ));
         }
         assert!(!private_room(&[], &users));
+    }
+
+    /// A sync of the room `!r:e.org` with `timeline` and `ephemeral`
+    /// events, and `presence` events.
+    fn seen_sync(timeline: &Value, ephemeral: &Value, presence: &Value) -> Sync {
+        Sync::parse(json!({"next_batch": "n", "presence": {"events": presence},
+            "rooms": {"join": {"!r:e.org": {"timeline": {"events": timeline},
+                "ephemeral": {"events": ephemeral}}}}}))
+        .expect("a sync")
+    }
+
+    #[test]
+    fn read_receipt_is_the_owners_newest_public_one() {
+        let sync = seen_sync(
+            &json!([]),
+            &json!([
+                {"type": "m.receipt", "content": {
+                    "$a": {"m.read": {"@o:e.org": {"ts": 1000}, "@x:e.org": {"ts": 9000}}},
+                    "$b": {"m.read": {"@o:e.org": {"ts": 3000, "thread_id": "main"}},
+                           "m.read.private": {"@o:e.org": {"ts": 8000}}}}},
+                {"type": "m.receipt", "content": {
+                    "$c": {"m.read.private": {"@o:e.org": {"ts": 7000}}},
+                    "$d": {"m.read": {"@x:e.org": {"ts": 6000}}}}}
+            ]),
+            &json!([]),
+        );
+        assert_eq!(
+            sync.read_receipt("!r:e.org", "@o:e.org"),
+            Some(("$b".to_owned(), 3.0))
+        );
+        assert_eq!(sync.read_receipt("!x:e.org", "@o:e.org"), None);
+        let others = seen_sync(
+            &json!([]),
+            &json!([{"type": "m.receipt", "content": {
+                "$a": {"m.read": {"@x:e.org": {"ts": 1000}}},
+                "$b": {"m.read": {"@o:e.org": {}}}}}]),
+            &json!([]),
+        );
+        assert_eq!(others.read_receipt("!r:e.org", "@o:e.org"), None);
+    }
+
+    #[test]
+    fn typing_is_the_owners_in_the_last_typing_event() {
+        let typing = |ids: &[&str]| json!({"type": "m.typing", "content": {"user_ids": ids}});
+        let owner_types = |events: &Value| {
+            seen_sync(&json!([]), events, &json!([])).typing("!r:e.org", "@o:e.org")
+        };
+        let (owner, other) = ("@o:e.org", "@x:e.org");
+        assert_eq!(owner_types(&json!([typing(&[other, owner])])), Some(true));
+        assert_eq!(
+            owner_types(&json!([typing(&[owner]), typing(&[other])])),
+            Some(false)
+        );
+        assert_eq!(owner_types(&json!([typing(&[])])), Some(false));
+        let none = json!([{"type": "m.receipt", "content": {}}]);
+        assert_eq!(owner_types(&none), None);
+        let elsewhere = seen_sync(&json!([]), &json!([typing(&[owner])]), &json!([]));
+        assert_eq!(elsewhere.typing("!x:e.org", "@o:e.org"), None);
+    }
+
+    #[test]
+    fn presence_is_the_owners_last() {
+        let presence = |sender: &str, content: Value| json!({"type": "m.presence", "sender": sender, "content": content});
+        let sync = seen_sync(
+            &json!([]),
+            &json!([]),
+            &json!([
+                presence("@o:e.org", json!({"presence": "unavailable"})),
+                presence(
+                    "@o:e.org",
+                    json!({"presence": "online", "last_active_ago": 5000,
+                    "currently_active": true})
+                ),
+                presence("@x:e.org", json!({"presence": "offline"}))
+            ]),
+        );
+        assert_eq!(
+            sync.presence("@o:e.org"),
+            Some(Presence {
+                presence: "online".into(),
+                last_active_ago: Some(5.0),
+                currently_active: Some(true),
+            })
+        );
+        assert_eq!(sync.presence("@y:e.org"), None);
+        let odd = seen_sync(
+            &json!([]),
+            &json!([]),
+            &json!([presence("@o:e.org", json!({"presence": "away\u{1b}"}))]),
+        );
+        assert_eq!(odd.presence("@o:e.org"), None);
+        let bare = seen_sync(
+            &json!([]),
+            &json!([]),
+            &json!([presence("@o:e.org", json!({"presence": "offline"}))]),
+        );
+        assert_eq!(
+            bare.presence("@o:e.org"),
+            Some(Presence {
+                presence: "offline".into(),
+                last_active_ago: None,
+                currently_active: None,
+            })
+        );
+    }
+
+    #[test]
+    fn owner_said_and_the_newest_message_of_the_bot() {
+        let ev = |id: &str, sender: &str, ts: i64, kind: &str, content: Value| {
+            json!({"type": kind, "event_id": id, "sender": sender, "origin_server_ts": ts,
+                "content": content})
+        };
+        let text = json!({"msgtype": "m.text", "body": "hi"});
+        let notice = json!({"msgtype": "m.notice", "body": "hi"});
+        let edit = json!({"msgtype": "m.text", "body": "* hi",
+            "m.new_content": {"msgtype": "m.text", "body": "hi"},
+            "m.relates_to": {"rel_type": "m.replace", "event_id": "$b1"}});
+        let reaction = json!({"m.relates_to": {"rel_type": "m.annotation", "event_id": "$b1",
+            "key": "x"}});
+        let sync = seen_sync(
+            &json!([
+                ev("$o1", "@o:e.org", 1000, "m.room.message", text.clone()),
+                ev("$b1", "@bot:e.org", 2000, "m.room.message", notice),
+                ev("$o2", "@o:e.org", 3000, "m.reaction", reaction),
+                ev("$b2", "@bot:e.org", 4000, "m.reaction", json!({})),
+                ev("$b3", "@bot:e.org", 5000, "m.room.message", edit),
+                ev("$x", "@x:e.org", 6000, "m.room.message", text)
+            ]),
+            &json!([]),
+            &json!([]),
+        );
+        assert_eq!(sync.owner_said("!r:e.org", "@o:e.org"), Some(3.0));
+        assert_eq!(sync.newest_not_of("!r:e.org", "@o:e.org"), Some("$x"));
+        assert_eq!(sync.owner_said("!r:e.org", "@x:e.org"), Some(6.0));
+        let quiet = seen_sync(&json!([]), &json!([]), &json!([]));
+        assert_eq!(quiet.owner_said("!r:e.org", "@o:e.org"), None);
+        assert_eq!(quiet.newest_not_of("!r:e.org", "@o:e.org"), None);
     }
 }

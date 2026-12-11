@@ -251,6 +251,7 @@ impl Bot {
             self.save()?;
         }
         self.take_hooks();
+        self.write_seen(agents);
         let Some(statuses) = self.statuses.clone() else {
             self.end_unconfigured_chats()?;
             self.statuses = Some(current);

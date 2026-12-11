@@ -355,10 +355,14 @@ impl Bot {
             Some(room) if !first && !moved => resp.inbound(room, &self.deps.owner),
             _ => Vec::new(),
         };
+        let seen = match self.state.control.clone() {
+            Some(room) if !moved => self.note_seen(&resp, &room, true),
+            _ => false,
+        };
         let old = self.state.since.replace(resp.next_batch.clone());
         // Saved before acting, so a crash cannot prompt an agent twice;
         // unsaved, the batch comes again
-        if (first || resp.has_invites() || !todo.is_empty())
+        if (first || seen || resp.has_invites() || !todo.is_empty())
             && let Err(err) = self.save()
         {
             self.state.since = old;
@@ -414,10 +418,11 @@ impl Bot {
             } else {
                 resp.inbound(&chat.room, &self.deps.owner)
             };
+            let seen = self.note_seen(&resp, &chat.room, false);
             if let Some(chat) = self.state.own_chats.get_mut(&pane) {
                 chat.since = Some(resp.next_batch.clone());
             }
-            if (fresh || !todo.is_empty())
+            if (fresh || seen || !todo.is_empty())
                 && let Err(err) = self.save()
             {
                 if let Some(saved) = self.state.own_chats.get_mut(&pane) {

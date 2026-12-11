@@ -14,6 +14,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest as _, Sha256};
 
 use crate::Result;
+use crate::seen::Seen;
 use crate::wake::Wake;
 
 /// Away is on while the owner is not at the desk: every agent that stops
@@ -184,6 +185,9 @@ pub struct State {
     /// The wakes the agents set, in the order they came
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub wakes: Vec<Wake>,
+    /// What the bot saw of the owner in the chats of the agents
+    #[serde(skip_serializing_if = "is_default")]
+    pub seen: Seen,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }

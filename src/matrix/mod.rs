@@ -10,7 +10,8 @@ use serde_json::{Value, json};
 
 pub use self::http::{Http, Matrix, Source, post_json, quote, urlencode};
 pub use self::sync::{
-    CALL_EXPIRES, CALL_MEMBER, CallMember, ENCRYPTED, Inbound, Media, Sync, What, private_room,
+    CALL_EXPIRES, CALL_MEMBER, CallMember, ENCRYPTED, Inbound, Media, Presence, Sync, What,
+    private_room,
 };
 pub(crate) use self::sync::{member, present, unquoted};
 pub use self::syncs::{Connect, SyncJob, SyncThreads, Synced, Syncs, eventful};
