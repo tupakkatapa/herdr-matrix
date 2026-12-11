@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use crate::fakes::{OWNER, T, c, last_msgtype, reply_to};
+use crate::fakes::{OWNER, T, c, last_msgtype, ms, reply_to};
 use herdr_matrix::state::Chat;
 use serde_json::{Value, json};
 
@@ -305,4 +305,30 @@ fn reply_to_a_held_message_reaches_its_agent() {
     let prompts = t.herdr.did("prompt");
     assert_eq!(prompts.len(), 1, "{prompts:?}");
     assert_eq!(prompts[0][..3], c(&["agent", "prompt", "wB:p1"]));
+}
+
+#[test]
+fn held_messages_of_a_main_chat_with_a_stranger_never_go_there() {
+    let mut t = T::new();
+    t.prompted("Hello");
+    types(&mut t, true);
+    answers(&mut t, "wA:p1", &[("u2", "Hi.")]);
+    let old = t.room.clone();
+    t.queue(
+        json!({"next_batch": "n5", "rooms": {"join": {&old: {"timeline": {"events": [
+        {"type": "m.room.member", "sender": "@x:evil", "state_key": "@x:evil",
+         "content": {"membership": "join"}, "origin_server_ts": ms(t.now())}]}}}}}),
+    );
+    t.sync();
+    assert!(t.bot.state().outbox.is_empty());
+    assert!(t.log_lines().contains(&format!(
+        "held messages in {old} dropped: someone else is in it"
+    )));
+    t.advance(30.0);
+    t.bot.tick().expect("tick");
+    assert!(
+        !t.matrix
+            .sent_key("body", Some(&old))
+            .contains(&"Hi.".to_owned())
+    );
 }

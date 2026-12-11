@@ -202,4 +202,17 @@ impl Bot {
         };
         notices.push((text, chat));
     }
+
+    /// Drops what waits in `room`, which someone else is in: it never goes
+    /// there.
+    pub(super) fn drop_outbox(&mut self, room: &str) {
+        let before = self.state.outbox.len();
+        self.state.outbox.retain(|out| out.room != room);
+        self.stuck.remove(room);
+        if self.state.outbox.len() < before {
+            self.log(&format!(
+                "held messages in {room} dropped: someone else is in it"
+            ));
+        }
+    }
 }

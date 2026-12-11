@@ -110,6 +110,11 @@ impl Bot {
             self.typing.insert(Some(to.clone()), at);
         }
         self.move_held(from, &to);
+        for out in &mut self.state.outbox {
+            if out.pane.as_deref() == Some(from) {
+                out.pane = Some(to.clone());
+            }
+        }
         self.save()?;
         self.log(&format!("{from} chat moved to {to}"));
         Ok(())
@@ -373,6 +378,9 @@ impl Bot {
             .shift_remove(pane)
             .ok_or(Error::NoChat)?;
         self.forget_retries(pane, &chat.user);
+        if why == Why::Stranger {
+            self.drop_outbox(&chat.room);
+        }
         self.save()?;
         self.log(&format!("{pane} chat ended: {}", why.reason()));
         self.chat_ended(&chat.room);

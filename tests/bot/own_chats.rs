@@ -1630,3 +1630,85 @@ fn configured_chat_the_owner_left_stays_closed_until_dm() {
     t.poll();
     assert_eq!(rooms_made(&t), before + 3);
 }
+
+/// The owner types in the own chat `chat`.
+fn types_in(t: &mut T, chat: &herdr_matrix::state::Chat) {
+    let batch = json!({"next_batch": "v1", "rooms": {"join": {&chat.room: {
+        "ephemeral": {"events": [{"type": "m.typing", "content": {"user_ids": [OWNER]}}]}}}}});
+    t.matrix
+        .0
+        .borrow_mut()
+        .user_syncs
+        .entry(chat.user.clone())
+        .or_default()
+        .push(batch);
+    t.sync();
+}
+
+/// The owner says hi in `chat` while he types there, and the agent in
+/// `pane` answers: the answer waits.
+fn held_answer(t: &mut T, chat: &herdr_matrix::state::Chat, pane: &str) {
+    t.tell_in(chat, "hi");
+    types_in(t, chat);
+    t.set(pane, "working");
+    t.poll();
+    t.said(pane, &[("u1", "Hi there.")], None);
+    t.set(pane, "idle");
+    t.poll();
+    t.poll();
+    assert_eq!(t.bot.state().outbox.len(), 1);
+}
+
+#[test]
+fn held_message_of_a_chat_that_moves_reaches_the_new_pane() {
+    let mut t = T::new();
+    beta(&mut t);
+    t.set("wA:p1", "idle");
+    let chat = t.spawn("wA:p1", "repo-wA");
+    t.poll();
+    held_answer(&mut t, &chat, "wA:p1");
+    t.herdr.remove("wA:p1");
+    t.poll();
+    t.tell("!new beta");
+    t.set("wN:p1", "idle");
+    t.poll();
+    assert_eq!(t.bot.state().own_chats["wN:p1"].room, chat.room);
+    t.advance(20.0);
+    t.sync();
+    assert_eq!(
+        t.in_chat(&chat).last().map(String::as_str),
+        Some("Hi there.")
+    );
+    let event = t.matrix.last_id();
+    assert_eq!(
+        t.bot.state().sent.get(&event).map(String::as_str),
+        Some("wN:p1")
+    );
+}
+
+#[test]
+fn held_messages_of_an_own_chat_with_a_stranger_are_dropped() {
+    let mut t = T::new();
+    t.set("wA:p1", "idle");
+    let chat = t.spawn("wA:p1", "repo-wA");
+    held_answer(&mut t, &chat, "wA:p1");
+    let batch = json!({"next_batch": "v2", "rooms": {"join": {&chat.room: {"timeline": {"events": [
+        {"type": "m.room.member", "sender": "@x:evil", "state_key": "@x:evil",
+         "content": {"membership": "knock"}, "origin_server_ts": ms(t.now())}]}}}}});
+    t.matrix
+        .0
+        .borrow_mut()
+        .user_syncs
+        .entry(chat.user.clone())
+        .or_default()
+        .push(batch);
+    t.sync();
+    assert!(t.bot.state().outbox.is_empty());
+    assert!(t.log_lines().contains(&format!(
+        "held messages in {} dropped: someone else is in it",
+        chat.room
+    )));
+    t.advance(30.0);
+    t.sync();
+    assert!(!t.in_chat(&chat).contains(&"Hi there.".to_owned()));
+}
