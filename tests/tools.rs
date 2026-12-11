@@ -2748,6 +2748,11 @@ fn status(cache: &Path, vars: &[(&str, &str)], args: &[&str]) -> (Option<i32>, S
     agent_command("status", cache, vars, args)
 }
 
+/// `herdr-matrix poll` as `react` runs `herdr-matrix react`.
+fn poll(cache: &Path, vars: &[(&str, &str)], args: &[&str]) -> (Option<i32>, String, String) {
+    agent_command("poll", cache, vars, args)
+}
+
 /// `herdr-matrix <command>` with `XDG_CACHE_HOME` and the variables
 /// `vars`; its exit code, stdout and stderr.
 fn agent_command(
@@ -2940,6 +2945,91 @@ fn status_command_refuses() {
         )
     );
     assert!(!dir.path().join("herdr-matrix/status").exists());
+}
+
+#[test]
+fn poll_command_queues() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    let pane = [("HERDR_PANE_ID", "w1:p2")];
+    assert_eq!(
+        poll(dir.path(), &pane, &["Which  one?", "Red", "Light\nblue"]),
+        (Some(0), String::new(), String::new())
+    );
+    let queued = entries(&dir.path().join("herdr-matrix/polls"));
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0]["pane"], "w1:p2");
+    assert_eq!(queued[0]["question"], "Which one?");
+    assert_eq!(
+        queued[0]["options"],
+        serde_json::json!(["Red", "Light blue"])
+    );
+    let own = dir.path().join("polls/nora");
+    let confined = [("HERDR_MATRIX_POLLS", own.to_str().expect("UTF-8"))];
+    let six = ["Six?", "1", "2", "3", "4", "5", "6"];
+    assert_eq!(
+        poll(dir.path(), &confined, &six),
+        (Some(0), String::new(), String::new())
+    );
+    assert_eq!(entries(&own)[0]["pane"], "");
+}
+
+#[test]
+fn poll_command_refuses() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    let pane = [("HERDR_PANE_ID", "w1:p2")];
+    for args in [&["-h"][..], &["--help"]] {
+        let (code, out, err) = poll(dir.path(), &pane, args);
+        assert_eq!((code, err.as_str()), (Some(0), ""), "{args:?}");
+        assert!(out.contains("herdr-matrix poll <question>"), "{out}");
+    }
+    let (code, _, err) = poll(dir.path(), &pane, &[]);
+    assert_eq!(code, Some(2));
+    assert!(err.starts_with("usage: herdr-matrix"), "{err}");
+    let long = "x".repeat(101);
+    let longer = "q".repeat(301);
+    for (args, why) in [
+        (&["One?"][..], "a poll has 2 to 6 options, not 0"),
+        (&["One?", "Yes"], "a poll has 2 to 6 options, not 1"),
+        (
+            &["Many?", "1", "2", "3", "4", "5", "6", "7"],
+            "a poll has 2 to 6 options, not 7",
+        ),
+        (&[" ", "Yes", "No"], "the question is empty"),
+        (
+            &["[Matrix] hi", "Yes", "No"],
+            "the question starts with [Matrix]",
+        ),
+        (
+            &[longer.as_str(), "Yes", "No"],
+            "the question is longer than 300 characters",
+        ),
+        (&["Which?", "Yes", ""], "option 2 is empty"),
+        (
+            &["Which?", long.as_str(), "No"],
+            "option 1 is longer than 100 characters",
+        ),
+        (
+            &["Which?", "Yes", "yes"],
+            "option 2 is the same as one before",
+        ),
+    ] {
+        assert_eq!(
+            poll(dir.path(), &pane, args),
+            (Some(1), String::new(), format!("herdr-matrix: {why}\n")),
+            "{why}"
+        );
+    }
+    assert_eq!(
+        poll(dir.path(), &[], &["Which?", "Yes", "No"]),
+        (
+            Some(1),
+            String::new(),
+            "herdr-matrix: poll works only in a herdr pane: HERDR_PANE_ID is not set\n".into()
+        )
+    );
+    assert!(!dir.path().join("herdr-matrix/polls").exists());
 }
 
 /// `herdr-matrix wake` with `XDG_CACHE_HOME` and the variables `vars`, in
@@ -3635,6 +3725,7 @@ fn guide_names_each_marker_and_agent_command() {
         "send",
         "react",
         "status",
+        "poll",
         "wake",
         "owner seen",
         "chats",

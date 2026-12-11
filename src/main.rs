@@ -3,7 +3,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use herdr_matrix::app::{
-    Target, WakeCommand, from_env, nap, owner_seen, queue_file, queue_hook, queue_play,
+    Target, WakeCommand, from_env, nap, owner_seen, queue_file, queue_hook, queue_play, queue_poll,
     queue_prompt, queue_reaction, queue_status, serve, wake,
 };
 use herdr_matrix::wake::Schedule;
@@ -18,6 +18,7 @@ const USAGE: &str = "usage: herdr-matrix                                run the 
        herdr-matrix react --clear [--to <words>]   remove that reaction
        herdr-matrix status <text>...               set this agent's status: one message in its chat, pinned, that each next status edits; from a herdr pane
        herdr-matrix status --clear                 unpin and remove that message
+       herdr-matrix poll <question> <option>...    ask the owner a single choice of 2 to 6 options, as a poll in this agent's chat; the first vote comes back as a prompt; from a herdr pane
        herdr-matrix wake at <when> <text>...       prompt this agent once, at the next time of a systemd calendar expression, such as \"2026-12-24 09:00\"; from a herdr pane
        herdr-matrix wake every <when> <text>...    the same at each time of the expression, 15 minutes apart at least, such as \"Mon..Fri 08:00\"
        herdr-matrix wake list                      this agent's wakes, with their ids
@@ -33,8 +34,9 @@ const USAGE: &str = "usage: herdr-matrix                                run the 
 const GUIDE: &str = include_str!("../docs/guide.md");
 
 /// The commands after which `-h` and `--help` print the usage
-const HELPED: [&str; 10] = [
-    "send", "play", "prompt", "react", "status", "wake", "owner", "guide", "hook", "backfill",
+const HELPED: [&str; 11] = [
+    "send", "play", "prompt", "react", "status", "poll", "wake", "owner", "guide", "hook",
+    "backfill",
 ];
 
 /// Set by SIGTERM and SIGINT: the bot hangs up its calls and stops
@@ -127,6 +129,17 @@ fn status_command(
     Ok(ExitCode::SUCCESS)
 }
 
+/// Queues what `herdr-matrix poll` asks with `args`; no arguments print
+/// the usage.
+fn poll_command(env: &dyn Fn(&str) -> Option<String>, args: &[String]) -> anyhow::Result<ExitCode> {
+    let [question, options @ ..] = args else {
+        eprintln!("{USAGE}");
+        return Ok(ExitCode::from(2));
+    };
+    queue_poll(env, question, options)?;
+    Ok(ExitCode::SUCCESS)
+}
+
 fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
@@ -198,6 +211,7 @@ fn run() -> anyhow::Result<ExitCode> {
             return Ok(ExitCode::SUCCESS);
         }
         [command, rest @ ..] if command == "status" => return status_command(&env, rest),
+        [command, rest @ ..] if command == "poll" => return poll_command(&env, rest),
         [command, rest @ ..] if command == "wake" => return wake_command(&env, rest),
         [command, what] if command == "owner" && what == "seen" => {
             println!("{}", owner_seen(&env)?);

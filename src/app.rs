@@ -16,7 +16,9 @@ use crate::bot::{
 };
 use crate::commands::emoji;
 use crate::helper::{self, Calls};
-use crate::inbox::{self, HookEvent, Prompt, Reaction, StatusEntry, Upload, WakeAsk, WakeEntry};
+use crate::inbox::{
+    self, HookEvent, PollEntry, Prompt, Reaction, StatusEntry, Upload, WakeAsk, WakeEntry,
+};
 use crate::matrix::{Api as _, As, Http, SyncThreads, post_json};
 use crate::seen;
 use crate::state::Store;
@@ -874,6 +876,38 @@ pub fn queue_status(env: &dyn Fn(&str) -> Option<String>, text: Option<&str>) ->
         .duration_since(UNIX_EPOCH)
         .map_or(0.0, |d| d.as_secs_f64());
     inbox::queue_status(&dir, &StatusEntry { pane, text, at })
+}
+
+/// Queues a poll for the running bot, which posts `question` with
+/// `options` in the chat of the agent in the pane `HERDR_PANE_ID` names.
+/// In a confined agent's sandbox, `HERDR_MATRIX_POLLS` is the agent's own
+/// queue, which names the agent. The path of its entry.
+///
+/// # Errors
+/// When the question and options cannot be a poll, when neither
+/// `HERDR_MATRIX_POLLS` nor `HERDR_PANE_ID` is set, when neither
+/// `XDG_CACHE_HOME` nor `HOME` is set, or when the entry cannot be written.
+pub fn queue_poll(
+    env: &dyn Fn(&str) -> Option<String>,
+    question: &str,
+    options: &[String],
+) -> Result<PathBuf> {
+    let (question, options) = crate::bot::checked_poll(question, options)?;
+    let (own, pane) = queue_owner(env, "HERDR_MATRIX_POLLS", "poll")?;
+    let dir = match own {
+        Some(dir) => dir,
+        None => need_files_dir(env)?.join("polls"),
+    };
+    let at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64());
+    let entry = PollEntry {
+        pane,
+        question,
+        options,
+        at,
+    };
+    inbox::queue_poll(&dir, &entry)
 }
 
 /// What `herdr-matrix wake` asks: a wake at the next time of a calendar
@@ -1945,6 +1979,38 @@ mod tests {
         assert_eq!(
             bot.deps().status.as_deref(),
             Some(dir.path().join(".cache/herdr-matrix/status").as_path())
+        );
+    }
+
+    #[test]
+    fn agent_posts_its_polls_through_its_own_queue_or_the_shared_one() {
+        let dir = TempDir::new();
+        let file = dir.path().join("agents.json");
+        fs::write(
+            &file,
+            r#"[{"cwd": "/w/n", "sandbox": {"id": "nora", "state": "/s", "uploads": "/u",
+                 "files": "/f", "poll": "/c/polls/nora"}},
+                {"cwd": "/w/q", "poll": false},
+                {"cwd": "/w/r"}]"#,
+        )
+        .expect("write");
+        let env = env(
+            dir.path(),
+            &[("HERDR_MATRIX_AGENTS", file.display().to_string())],
+        );
+        let bot = from_env(&|k| env.get(k).cloned(), &std::sync::mpsc::channel().0).expect("bot");
+        let agents = &bot.deps().agents;
+        assert_eq!(
+            agents[0].sandbox.as_ref().and_then(|s| s.poll.as_deref()),
+            Some(Path::new("/c/polls/nora"))
+        );
+        assert_eq!(
+            agents.iter().map(|a| a.poll).collect::<Vec<_>>(),
+            [None, Some(false), None]
+        );
+        assert_eq!(
+            bot.deps().poll.as_deref(),
+            Some(dir.path().join(".cache/herdr-matrix/polls").as_path())
         );
     }
 

@@ -15,7 +15,7 @@ The detailed rules of the bot. [README.md](../README.md) explains the model and 
 - [Calls](#calls)
 - [Record of the turns](#record-of-the-turns)
 - [Settings](#settings)
-- [Prompts from the machine](#prompts-from-the-machine), [Wakes](#wakes), [Status](#status), [Owner seen](#owner-seen)
+- [Prompts from the machine](#prompts-from-the-machine), [Wakes](#wakes), [Status](#status), [Polls](#polls), [Owner seen](#owner-seen)
 - [Agent kinds](#agent-kinds)
 - [Command line](#command-line)
 - [Troubleshooting](#troubleshooting)
@@ -836,6 +836,7 @@ These options of `programs.herdr.matrix` set voice messages, spoken answers, cal
 - Each `prompts.<name>` is a user service and timer `herdr-matrix-prompt-<id>-<name>`. See [Prompts from the machine](#prompts-from-the-machine).
 - `wakes.enable`, on by default, lets the agent set prompts to itself with `herdr-matrix wake`. A confined agent needs `sandbox.allow.wake` too. See [Wakes](#wakes).
 - `status.enable`, on by default, lets the agent keep a pinned status message with `herdr-matrix status`. A confined agent needs `sandbox.allow.status` too. See [Status](#status).
+- `poll.enable`, on by default, lets the agent ask you a single choice as a poll with `herdr-matrix poll`. A confined agent needs `sandbox.allow.poll` too. See [Polls](#polls).
 - `call.keyword` is what you say first in a call with the agent in keyword mode. See [Keyword mode](#keyword-mode).
 - `hooks = true`, off by default, makes Claude Code report the begin and the end of each turn to the bot. Only for `kind = "claude"`. See [Hooks of Claude Code](#hooks-of-claude-code).
 - `kind` and `sandbox` are in [Agent kinds](#agent-kinds) and [Confined agents](SECURITY.md#confined-agents).
@@ -852,6 +853,7 @@ programs.herdr.matrix.agents.assistant = {
   hooks = true; # default: false
   wakes.enable = false; # default: true
   status.enable = false; # default: true
+  poll.enable = false; # default: true
   prompts.wake = {
     text = "Check the mail. When nothing is new, answer NOOP only.";
     onCalendar = "hourly";
@@ -927,6 +929,27 @@ herdr-matrix status --clear
 - To pin, the user who speaks in the chat needs the power level of `m.room.pinned_events`: the bot in the main chat, the user of the agent's own chat there. The bot creates the own chats, so it has that level there. In a room of version 12 or later, a creator that the power levels do not list may pin. In an older room, such a user has `users_default`. In a main chat that you created, give the bot the level, or the notice stays unpinned. When the level is too low, or the homeserver refuses the pin, the bot says so once in a run in that chat, quietly: `Could not pin the status: <why>. It shows unpinned.` The journal says `status not pinned in <room>: <why>`.
 - The journal shows `<pane> status posted`, `edited` or `cleared`. A dropped entry shows as `status for "<pane>" dropped: <why>`, and a status that fails as `error: <pane> status: <error>`.
 - `status.enable = false` stops the status of an agent. The bot drops its entries.
+
+## Polls
+
+An agent asks you a single choice as a poll in its chat:
+
+```sh
+herdr-matrix poll <question> <option>...
+```
+
+- The poll has 2 to 6 options, and you pick one. It goes to the agent's own chat, else to the main chat, where the question starts with the agent's name: `<name>: <question>`.
+- The bot sends the event type `org.matrix.msc3381.poll.start`, which Element X sends and reads. Room versions without extensible events permit only the unstable types of MSC3381. The content holds the unstable block, the stable `m.poll` block, and the question with numbered options as text, for clients without polls. The id of each option is its number. The poll is disclosed: you see the votes while it is open.
+- Your first vote goes to the agent as a note, as a reaction does: `[Matrix]` on the first line, then `Poll "<question>": <option>`. It starts a turn, and its answer comes to the chat. While the agent waits on a choice, the note waits too, as other notes do. The bot then ends the poll (`org.matrix.msc3381.poll.end`), with the text `The poll is closed. Answer: <option>`.
+- The bot reads votes in both forms, `m.poll.response` and `org.matrix.msc3381.poll.response`. It counts only a vote of yours, in the chat of the poll, for an option of the poll. It ignores a vote of anyone else, a vote after the end, and a vote with no option. You cannot change your vote: the first ends the poll.
+- When the agent is gone at your vote, the chat says so quietly: `<name> is gone; your vote was not sent.` The bot ends the poll with the text `The poll is closed.`
+- The bot keeps each open poll in its state, with its agent, by the id of its sandbox, else by its folder, as for a status. So a vote after a restart still reaches the agent. A poll open for 7 days is closed: the bot ends it with the text `The poll is closed.`, and the journal says `poll of "<owner>" closed: it is old`.
+- The command works only in a herdr pane: the bot finds the agent by `HERDR_PANE_ID`, as for `herdr-matrix react`. A confined agent uses its own queue. See [Confined agents](SECURITY.md#confined-agents).
+- The command checks the poll at once. Each text loses its control characters, and its spaces and line breaks become one space. It refuses fewer than 2 or more than 6 options, an empty question or option, a question longer than 300 characters, an option longer than 100, a question or option that starts with `[Matrix]`, and two options that are the same but for case: one line on stderr with exit code 1. Else it queues the poll and exits 0. It prints nothing.
+- The bot takes the queue within one poll (3 s), 5 entries at a time, in order, and checks each poll again. A poll waits while you type in the chat, or while messages wait there for your typing, as a new status does. It stays in the queue with the polls after it, and comes at a later poll.
+- The bot shows no choice of an agent as a poll by itself: the numbered choices of an agent, and its approval prompts, show as text. See [Choices](#choices).
+- The journal shows `<pane> poll posted`, and `poll of "<owner>" voted dropped: it is not running`. A dropped entry shows as `poll for "<pane>" dropped: <why>`, a poll that fails as `error: <pane> poll: <error>`, and an end that fails as `error: end of poll <event>: <error>`.
+- `poll.enable = false` stops the polls of an agent. The bot drops its entries.
 
 ## Owner seen
 
@@ -1075,6 +1098,7 @@ herdr-matrix react <emoji> [--to <words>]   react to the owner's newest message 
 herdr-matrix react --clear [--to <words>]   remove that reaction
 herdr-matrix status <text>...               set this agent's status: one message in its chat, pinned, that each next status edits; from a herdr pane
 herdr-matrix status --clear                 unpin and remove that message
+herdr-matrix poll <question> <option>...    ask the owner a single choice of 2 to 6 options, as a poll in this agent's chat; the first vote comes back as a prompt; from a herdr pane
 herdr-matrix wake at <when> <text>...       prompt this agent once, at the next time of a systemd calendar expression, such as "2026-12-24 09:00"; from a herdr pane
 herdr-matrix wake every <when> <text>...    the same at each time of the expression, 15 minutes apart at least, such as "Mon..Fri 08:00"
 herdr-matrix wake list                      this agent's wakes, with their ids
@@ -1089,7 +1113,7 @@ herdr-matrix help                           this text
 ```
 
 - `herdr-matrix help`, `-h` and `--help` print this text and exit with code 0.
-- After `send`, `play`, `prompt`, `react`, `status`, `wake`, `owner`, `guide` and `hook`, only `-h` and `--help` print it: `herdr-matrix send help` posts a file named `help`. `chats --help` prints the usage of `chats`.
+- After `send`, `play`, `prompt`, `react`, `status`, `poll`, `wake`, `owner`, `guide` and `hook`, only `-h` and `--help` print it: `herdr-matrix send help` posts a file named `help`. `chats --help` prints the usage of `chats`.
 - `gate` takes no `--help`: the gate service runs it.
 - Arguments that fit no line print the text on stderr and exit with code 2.
 - The bot's own command without arguments does the same when `HERDR_MATRIX_HOMESERVER` and `HERDR_MATRIX_TOKEN` are not set.
