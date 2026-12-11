@@ -2740,8 +2740,24 @@ fn play_command_refuses_as_send_does_and_a_file_over_64_mib() {
 /// `herdr-matrix react` with `XDG_CACHE_HOME` and the variables `vars`;
 /// its exit code, stdout and stderr.
 fn react(cache: &Path, vars: &[(&str, &str)], args: &[&str]) -> (Option<i32>, String, String) {
+    agent_command("react", cache, vars, args)
+}
+
+/// `herdr-matrix status` as `react` runs `herdr-matrix react`.
+fn status(cache: &Path, vars: &[(&str, &str)], args: &[&str]) -> (Option<i32>, String, String) {
+    agent_command("status", cache, vars, args)
+}
+
+/// `herdr-matrix <command>` with `XDG_CACHE_HOME` and the variables
+/// `vars`; its exit code, stdout and stderr.
+fn agent_command(
+    command: &str,
+    cache: &Path,
+    vars: &[(&str, &str)],
+    args: &[&str],
+) -> (Option<i32>, String, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_herdr-matrix"))
-        .arg("react")
+        .arg(command)
         .args(args)
         .env_clear()
         .env("XDG_CACHE_HOME", cache)
@@ -2848,6 +2864,82 @@ fn react_command_refuses() {
         )
     );
     assert!(!dir.path().join("herdr-matrix/reactions").exists());
+}
+
+#[test]
+fn status_command_queues() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    let pane = [("HERDR_PANE_ID", "w1:p2")];
+    for args in [
+        &["Planning", " the day."][..],
+        &["--clear"],
+        &["a\u{202e}b"],
+    ] {
+        assert_eq!(
+            status(dir.path(), &pane, args),
+            (Some(0), String::new(), String::new()),
+            "{args:?}"
+        );
+    }
+    let mut queued: Vec<String> = entries(&dir.path().join("herdr-matrix/status"))
+        .into_iter()
+        .map(|e| format!("{} {}", e["pane"], e["text"]))
+        .collect();
+    queued.sort_unstable();
+    assert_eq!(
+        queued,
+        [
+            "\"w1:p2\" \"Planning  the day.\"",
+            "\"w1:p2\" \"ab\"",
+            "\"w1:p2\" null",
+        ]
+    );
+    let own = dir.path().join("status/nora");
+    let confined = [("HERDR_MATRIX_STATUS", own.to_str().expect("UTF-8"))];
+    assert_eq!(
+        status(dir.path(), &confined, &["Mine."]),
+        (Some(0), String::new(), String::new())
+    );
+    assert_eq!(entries(&own)[0]["pane"], "");
+}
+
+#[test]
+fn status_command_refuses() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    let pane = [("HERDR_PANE_ID", "w1:p2")];
+    for args in [&["-h"][..], &["--help"]] {
+        let (code, out, err) = status(dir.path(), &pane, args);
+        assert_eq!((code, err.as_str()), (Some(0), ""), "{args:?}");
+        assert!(out.contains("herdr-matrix status <text>"), "{out}");
+    }
+    for args in [&[][..], &["--clear", "now"]] {
+        let (code, _, err) = status(dir.path(), &pane, args);
+        assert_eq!(code, Some(2), "{args:?}");
+        assert!(err.starts_with("usage: herdr-matrix"), "{args:?}: {err}");
+    }
+    let long = "x".repeat(2001);
+    for (text, why) in [
+        (" ", "the text is empty"),
+        ("[Matrix] hi", "a line of the text starts with [Matrix]"),
+        (long.as_str(), "the text is longer than 2000 characters"),
+    ] {
+        assert_eq!(
+            status(dir.path(), &pane, &[text]),
+            (Some(1), String::new(), format!("herdr-matrix: {why}\n")),
+            "{why}"
+        );
+    }
+    assert_eq!(
+        status(dir.path(), &[], &["Busy."]),
+        (
+            Some(1),
+            String::new(),
+            "herdr-matrix: status works only in a herdr pane: HERDR_PANE_ID is not set\n".into()
+        )
+    );
+    assert!(!dir.path().join("herdr-matrix/status").exists());
 }
 
 /// `herdr-matrix wake` with `XDG_CACHE_HOME` and the variables `vars`, in
@@ -3539,7 +3631,15 @@ fn guide_names_each_marker_and_agent_command() {
     ] {
         assert!(GUIDE.contains(word), "{word}");
     }
-    for command in ["send", "react", "wake", "owner seen", "chats", "guide"] {
+    for command in [
+        "send",
+        "react",
+        "status",
+        "wake",
+        "owner seen",
+        "chats",
+        "guide",
+    ] {
         let command = format!("herdr-matrix {command}");
         assert!(usage.contains(&command), "{command}: {usage}");
         assert!(GUIDE.contains(&command), "{command}");

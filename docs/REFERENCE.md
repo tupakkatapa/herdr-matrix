@@ -15,7 +15,7 @@ The detailed rules of the bot. [README.md](../README.md) explains the model and 
 - [Calls](#calls)
 - [Record of the turns](#record-of-the-turns)
 - [Settings](#settings)
-- [Prompts from the machine](#prompts-from-the-machine), [Wakes](#wakes), [Owner seen](#owner-seen)
+- [Prompts from the machine](#prompts-from-the-machine), [Wakes](#wakes), [Status](#status), [Owner seen](#owner-seen)
 - [Agent kinds](#agent-kinds)
 - [Command line](#command-line)
 - [Troubleshooting](#troubleshooting)
@@ -835,6 +835,7 @@ These options of `programs.herdr.matrix` set voice messages, spoken answers, cal
   - When `cwd` is missing, the bot logs it and does not start the agent.
 - Each `prompts.<name>` is a user service and timer `herdr-matrix-prompt-<id>-<name>`. See [Prompts from the machine](#prompts-from-the-machine).
 - `wakes.enable`, on by default, lets the agent set prompts to itself with `herdr-matrix wake`. A confined agent needs `sandbox.allow.wake` too. See [Wakes](#wakes).
+- `status.enable`, on by default, lets the agent keep a pinned status message with `herdr-matrix status`. A confined agent needs `sandbox.allow.status` too. See [Status](#status).
 - `call.keyword` is what you say first in a call with the agent in keyword mode. See [Keyword mode](#keyword-mode).
 - `hooks = true`, off by default, makes Claude Code report the begin and the end of each turn to the bot. Only for `kind = "claude"`. See [Hooks of Claude Code](#hooks-of-claude-code).
 - `kind` and `sandbox` are in [Agent kinds](#agent-kinds) and [Confined agents](SECURITY.md#confined-agents).
@@ -850,6 +851,7 @@ programs.herdr.matrix.agents.assistant = {
   call.keyword = "Hey Kate"; # default: null
   hooks = true; # default: false
   wakes.enable = false; # default: true
+  status.enable = false; # default: true
   prompts.wake = {
     text = "Check the mail. When nothing is new, answer NOOP only.";
     onCalendar = "hourly";
@@ -900,6 +902,28 @@ herdr-matrix wake cancel <id>
 - The prompt gives no consent. The agent can only prompt itself.
 - The text loses its control characters but line breaks and tabs, and the controls of text direction, so the agent's terminal gets plain text.
 - `wakes.enable = false` stops the wakes of an agent. The bot refuses new ones, and drops each one when it comes.
+
+## Status
+
+An agent shows what it does in one pinned message of its chat:
+
+```sh
+herdr-matrix status <text>...
+herdr-matrix status --clear
+```
+
+- The first status posts a notice, `<name> status: <text>`, in the agent's own chat, else in the main chat, and pins it. The pins already there stay.
+- Each next status edits that notice in place. The default push rules of Matrix do not notify on an edit (`.m.rule.suppress_edits`). Whether Element X keeps an edit silent is not verified yet.
+- `--clear` unpins the notice and deletes it. The next status posts a new one.
+- The command works only in a herdr pane: the bot finds the agent by `HERDR_PANE_ID`, as for `herdr-matrix react`. A confined agent uses its own queue. See [Confined agents](SECURITY.md#confined-agents).
+- The command checks the text at once. It refuses a text that is empty or longer than 2000 characters, or that has a line that starts with `[Matrix]`: one line on stderr with exit code 1. Else it queues the status and exits 0. It prints nothing.
+- The bot takes the queue within one poll (3 s), 5 entries at a time, in order. It checks each text again. The text loses its control characters but line breaks and tabs, and the controls of text direction. It shows as Markdown, as an answer does.
+- The notice is a notice: clients do not push it. It goes at once, also while you type. Messages that wait for your typing go before it. An edit or a clear does not wait and lets nothing go.
+- The bot keeps the notice of each agent and chat in its state, so a status after a restart edits the same notice. Two agents in the main chat have a notice each.
+- When you delete the notice, the next status posts a new one and pins it in place of the deleted one. When you only unpin it, the next status edits it and leaves it unpinned.
+- To pin, the user who speaks in the chat needs the power level of `m.room.pinned_events`: the bot in the main chat, the user of the agent's own chat there. The bot creates the own chats, so it has that level there. In a main chat that you created, give the bot the level, or the notice stays unpinned. When the level is too low, or the homeserver refuses the pin, the bot says so once in a run in that chat, quietly: `Could not pin the status: <why>. It shows unpinned.` The journal says `status not pinned in <room>: <why>`.
+- The journal shows `<pane> status posted`, `edited` or `cleared`. A dropped entry shows as `status for "<pane>" dropped: <why>`, and a status that fails as `error: <pane> status: <error>`.
+- `status.enable = false` stops the status of an agent. The bot drops its entries.
 
 ## Owner seen
 
@@ -1046,6 +1070,8 @@ herdr-matrix send <file> [caption]...       post a file to the owner's chat, fro
 herdr-matrix play <file> [caption]...       play an audio file in the owner's call, from a herdr pane
 herdr-matrix react <emoji> [--to <words>]   react to the owner's newest message this agent got, or to the newest that holds the words; from a herdr pane
 herdr-matrix react --clear [--to <words>]   remove that reaction
+herdr-matrix status <text>...               set this agent's status: one message in its chat, pinned, that each next status edits; from a herdr pane
+herdr-matrix status --clear                 unpin and remove that message
 herdr-matrix wake at <when> <text>...       prompt this agent once, at the next time of a systemd calendar expression, such as "2026-12-24 09:00"; from a herdr pane
 herdr-matrix wake every <when> <text>...    the same at each time of the expression, 15 minutes apart at least, such as "Mon..Fri 08:00"
 herdr-matrix wake list                      this agent's wakes, with their ids
@@ -1060,7 +1086,7 @@ herdr-matrix help                           this text
 ```
 
 - `herdr-matrix help`, `-h` and `--help` print this text and exit with code 0.
-- After `send`, `play`, `prompt`, `react`, `wake`, `owner`, `guide` and `hook`, only `-h` and `--help` print it: `herdr-matrix send help` posts a file named `help`. `chats --help` prints the usage of `chats`.
+- After `send`, `play`, `prompt`, `react`, `status`, `wake`, `owner`, `guide` and `hook`, only `-h` and `--help` print it: `herdr-matrix send help` posts a file named `help`. `chats --help` prints the usage of `chats`.
 - `gate` takes no `--help`: the gate service runs it.
 - Arguments that fit no line print the text on stderr and exit with code 2.
 - The bot's own command without arguments does the same when `HERDR_MATRIX_HOMESERVER` and `HERDR_MATRIX_TOKEN` are not set.
