@@ -175,6 +175,7 @@ programs.herdr.matrix.agents.nora.sandbox = {
     chats.rooms = [ ]; # default: [ ], which means every bridged chat
     sendFiles = true; # default: true
     react = true; # default: true
+    wake = false; # default: false
   };
 };
 ```
@@ -214,6 +215,7 @@ Each grant is one path that only this sandbox holds:
   - They need `gate.enable`. The rules of the [chat gate](#chats-for-the-agents) apply first.
 - `allow.sendFiles`, on by default, gives `herdr-matrix send` and `herdr-matrix play`. You already get every text of the agent. The file goes to the queue `$XDG_CACHE_HOME/herdr-matrix/uploads/nora`, and the bot posts it as the agent working in `cwd`. The queue names the agent, never what the agent writes in it.
 - `allow.react`, on by default, gives `herdr-matrix react`. The reaction goes to the queue `$XDG_CACHE_HOME/herdr-matrix/reactions/nora`, and the bot puts it as the agent working in `cwd`, on a message that this agent got. The queue names the agent, never what the agent writes in it. The bot checks the emoji again.
+- `allow.wake`, off by default, gives `herdr-matrix wake`, with `wakes.enable`. The wake goes to the queue `$XDG_CACHE_HOME/herdr-matrix/wakes/nora`, and the bot keeps it for the agent working in `cwd`. The queue names the agent, never what the agent writes in it. The bot checks the expression and the limits again. A wake prompts only this agent, as a prompt from the machine, which gives no consent. The bot writes the list of the agent's wakes, `wakes.list`, in that queue, with no wake of another agent. See [Wakes](REFERENCE.md#wakes).
 - `hooks`, off by default and only for Claude Code, is not a grant of `sandbox.allow`, but it gives the agent one more queue: `$XDG_CACHE_HOME/herdr-matrix/events/nora`, for `herdr-matrix hook`. The bot takes an event only for the pane that it started for the agent. The queue names the agent, never what the agent writes in it. See [Hooks of Claude Code](#hooks-of-claude-code).
 
 The bot reads the agent's answers from the newest session file in its state directory. It reads what the agent writes there and in its queue as untrusted: it follows no symlink and opens only regular files.

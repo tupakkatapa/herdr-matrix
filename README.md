@@ -19,6 +19,7 @@ A Matrix chat with the coding agents that [herdr](https://github.com/ogulcanceli
 - **Own chats**: an agent can have a direct chat of its own, as a user named after the agent.
 - **Silent turns**: an agent that answers `NOOP` posts nothing, so a routine check can stay quiet.
 - **Prompts from the machine**: `herdr-matrix prompt` prompts an agent, for example on a schedule.
+- **Wakes**: an agent sets prompts to itself for later with `herdr-matrix wake`, once or on a schedule. See [For the agent](#for-the-agent).
 - **Settings per agent**: the name, picture, own chat and start of the agent that works in a folder.
 - **Chats for the agents**: agents read, search and send in your bridged chats, through a gate that alone holds your token. See [SECURITY.md](docs/SECURITY.md#chats-for-the-agents).
 - **Confined agents**: an agent in a bubblewrap sandbox gets only what you grant. See [SECURITY.md](docs/SECURITY.md#confined-agents).
@@ -224,10 +225,23 @@ Calls are experimental. The bot joins a call that you start in Element X, hears 
 
 ## For the agent
 
-[`docs/guide.md`](docs/guide.md) tells an agent how the chat works: what `[Matrix]` means, how to answer and to ask in the chat, the notes of the bot, and the commands `herdr-matrix send`, `play`, `react`, `chats` and `guide`.
+[`docs/guide.md`](docs/guide.md) tells an agent how the chat works: what `[Matrix]` means, how to answer and to ask in the chat, the notes of the bot, and the commands `herdr-matrix send`, `play`, `react`, `wake`, `chats` and `guide`.
 The marks after `[Matrix]` tell the agent two facts. `[voice]` means that the words are a transcript: the agent confirms a word that changes what it does. `[spoken]` and `[call]` mean that you hear the answer.
 `herdr-matrix guide` prints it.
 To give it to an agent, see [Agent guide](docs/REFERENCE.md#agent-guide).
+
+### Wakes
+
+An agent can ask to be woken later, for example to check on a build, or each morning:
+
+```sh
+herdr-matrix wake at "2026-12-24 09:00" Remind the owner of the call.
+herdr-matrix wake every "Mon..Fri 08:00" Check the mail. Answer NOOP when nothing is new.
+herdr-matrix wake list
+herdr-matrix wake cancel <id>
+```
+
+The time is a systemd calendar expression. The bot keeps the wakes over a restart, and gives each as a prompt from the machine: `[Wake you set <time>] <text>`. A wake that the bot missed while it was down comes once at its start, marked late. Each agent has 50 wakes at most, 15 minutes apart at least. `agents.<id>.wakes.enable = false` turns them off. A confined agent needs `sandbox.allow.wake = true`. See [Wakes](docs/REFERENCE.md#wakes).
 
 ## More
 
