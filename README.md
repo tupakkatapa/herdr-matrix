@@ -20,6 +20,7 @@ A Matrix chat with the coding agents that [herdr](https://github.com/ogulcanceli
 - **Silent turns**: an agent that answers `NOOP` posts nothing, so a routine check can stay quiet.
 - **Prompts from the machine**: `herdr-matrix prompt` prompts an agent, for example on a schedule.
 - **Wakes**: an agent sets prompts to itself for later with `herdr-matrix wake`, once or on a schedule. See [For the agent](#for-the-agent).
+- **Owner seen**: `herdr-matrix owner seen` tells an agent when you last wrote, read or typed in its chat, and your presence. See [Owner seen](#owner-seen).
 - **Settings per agent**: the name, picture, own chat and start of the agent that works in a folder.
 - **Chats for the agents**: agents read, search and send in your bridged chats, through a gate that alone holds your token. See [SECURITY.md](docs/SECURITY.md#chats-for-the-agents).
 - **Confined agents**: an agent in a bubblewrap sandbox gets only what you grant. See [SECURITY.md](docs/SECURITY.md#confined-agents).
@@ -225,7 +226,7 @@ Calls are experimental. The bot joins a call that you start in Element X, hears 
 
 ## For the agent
 
-[`docs/guide.md`](docs/guide.md) tells an agent how the chat works: what `[Matrix]` means, how to answer and to ask in the chat, the notes of the bot, and the commands `herdr-matrix send`, `play`, `react`, `wake`, `chats` and `guide`.
+[`docs/guide.md`](docs/guide.md) tells an agent how the chat works: what `[Matrix]` means, how to answer and to ask in the chat, the notes of the bot, and the commands `herdr-matrix send`, `play`, `react`, `wake`, `owner seen`, `chats` and `guide`.
 The marks after `[Matrix]` tell the agent two facts. `[voice]` means that the words are a transcript: the agent confirms a word that changes what it does. `[spoken]` and `[call]` mean that you hear the answer.
 `herdr-matrix guide` prints it.
 To give it to an agent, see [Agent guide](docs/REFERENCE.md#agent-guide).
@@ -242,6 +243,16 @@ herdr-matrix wake cancel <id>
 ```
 
 The time is a systemd calendar expression. The bot keeps the wakes over a restart, and gives each as a prompt from the machine: `[Wake you set <time>] <text>`. A wake waits while its agent does not run, or the bot is down, and comes once when both run again, marked late. Each agent has 50 wakes at most. A repeating wake comes at most every 15 minutes. `agents.<id>.wakes.enable = false` turns them off. A confined agent needs `sandbox.allow.wake = true`. See [Wakes](docs/REFERENCE.md#wakes).
+
+### Owner seen
+
+An agent can check whether you are around before it asks you something:
+
+```sh
+herdr-matrix owner seen
+```
+
+It prints, for the agent's own chat or else the main chat, each with a UTC time and how long ago, or `unknown`: your last message or reaction, your read receipt and whether it is on the bot's newest message, your presence, and whether you type now. The bot takes all of it from its own sync. It keeps all but typing over a restart. Element X Android sends public read receipts and typing only while its "Share presence" setting is on. Off, it sends private receipts, which the bot never sees. It may send no presence at all. So those lines may stay `unknown` or go stale. See [Owner seen](docs/REFERENCE.md#owner-seen).
 
 ## More
 
