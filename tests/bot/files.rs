@@ -517,6 +517,7 @@ fn old_files_are_removed_hourly() {
             reactions: None,
             events: None,
             wakes: None,
+            status: None,
         }),
         ..herdr_matrix::bot::AgentSettings::default()
     }];

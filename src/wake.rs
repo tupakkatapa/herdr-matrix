@@ -17,7 +17,7 @@ use crate::{Error, Result};
 pub const WAKES_MAX: usize = 50;
 /// The shortest time between two times of a repeating wake
 pub const REPEAT_MIN: Duration = Duration::from_mins(15);
-/// Characters of the text of a wake at most
+/// Characters of the text of a wake or a status at most
 pub const TEXT_MAX: usize = 2000;
 /// Characters of the calendar expression of a wake at most
 pub const CALENDAR_MAX: usize = 256;
@@ -111,6 +111,27 @@ pub fn clean_text(text: &str) -> String {
         .collect()
 }
 
+/// A text from an agent, of a wake or a status, as `clean_text` makes
+/// it.
+///
+/// # Errors
+/// When the text is empty, longer than `TEXT_MAX` or has a line that
+/// starts with the mark of the bot.
+pub fn checked_text(text: &str) -> Result<String> {
+    let refused = |why: String| Err(Error::Refused(why));
+    let text = clean_text(text);
+    if text.lines().any(|line| line.trim().starts_with(MARK)) {
+        return refused(format!("a line of the text starts with {MARK}"));
+    }
+    if text.trim().is_empty() {
+        return refused("the text is empty".into());
+    }
+    if text.chars().count() > TEXT_MAX {
+        return refused(format!("the text is longer than {TEXT_MAX} characters"));
+    }
+    Ok(text)
+}
+
 /// The first time of a wake by the calendar expression `calendar`, after
 /// `now`, as `times` gives the times of an expression after a time, and
 /// its text as `clean_text` makes it.
@@ -128,16 +149,7 @@ pub fn check(
     now: f64,
 ) -> Result<(f64, String)> {
     let refused = |why: String| Err(Error::Refused(why));
-    let text = clean_text(text);
-    if text.lines().any(|line| line.trim().starts_with(MARK)) {
-        return refused(format!("a line of the text starts with {MARK}"));
-    }
-    if text.trim().is_empty() {
-        return refused("the text is empty".into());
-    }
-    if text.chars().count() > TEXT_MAX {
-        return refused(format!("the text is longer than {TEXT_MAX} characters"));
-    }
+    let text = checked_text(text)?;
     if calendar.chars().count() > CALENDAR_MAX {
         return refused(format!(
             "the expression is longer than {CALENDAR_MAX} characters"

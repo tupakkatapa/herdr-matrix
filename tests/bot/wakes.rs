@@ -82,6 +82,7 @@ fn confine(t: &mut T) -> PathBuf {
             reactions: None,
             events: None,
             wakes: Some(own.clone()),
+            status: None,
         }),
         ..AgentSettings::default()
     }];

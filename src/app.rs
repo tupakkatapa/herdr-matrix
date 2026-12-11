@@ -16,7 +16,7 @@ use crate::bot::{
 };
 use crate::commands::emoji;
 use crate::helper::{self, Calls};
-use crate::inbox::{self, HookEvent, Prompt, Reaction, Upload, WakeAsk, WakeEntry};
+use crate::inbox::{self, HookEvent, Prompt, Reaction, StatusEntry, Upload, WakeAsk, WakeEntry};
 use crate::matrix::{Api as _, As, Http, SyncThreads, post_json};
 use crate::seen;
 use crate::state::Store;
@@ -495,6 +495,7 @@ pub fn from_env(env: &dyn Fn(&str) -> Option<String>, wake: &Sender<()>) -> Resu
         reactions: Some(s.files.join("reactions")),
         events: Some(s.files.join("events")),
         wakes: Some(s.files.join("wakes")),
+        status: Some(s.files.join("status")),
         files: s.files,
         name: Some(s.name),
         avatar: s.avatar,
@@ -850,6 +851,28 @@ pub fn queue_reaction(
             at,
         },
     )
+}
+
+/// Queues a status for the running bot, which posts `text` as the status
+/// of the agent in the pane `HERDR_PANE_ID` names, pinned in its chat, or
+/// with none clears it. In a confined agent's sandbox, `HERDR_MATRIX_STATUS`
+/// is the agent's own queue, which names the agent. The path of its entry.
+///
+/// # Errors
+/// When the text cannot be a status, when neither `HERDR_MATRIX_STATUS`
+/// nor `HERDR_PANE_ID` is set, when neither `XDG_CACHE_HOME` nor `HOME` is
+/// set, or when the entry cannot be written.
+pub fn queue_status(env: &dyn Fn(&str) -> Option<String>, text: Option<&str>) -> Result<PathBuf> {
+    let text = text.map(wake::checked_text).transpose()?;
+    let (own, pane) = queue_owner(env, "HERDR_MATRIX_STATUS", "status")?;
+    let dir = match own {
+        Some(dir) => dir,
+        None => need_files_dir(env)?.join("status"),
+    };
+    let at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64());
+    inbox::queue_status(&dir, &StatusEntry { pane, text, at })
 }
 
 /// What `herdr-matrix wake` asks: a wake at the next time of a calendar
@@ -1811,6 +1834,7 @@ mod tests {
                 reactions: None,
                 events: None,
                 wakes: None,
+                status: None,
             })
         );
         assert_eq!(s.agents[0].hooks, None);
@@ -1887,6 +1911,38 @@ mod tests {
         assert_eq!(
             bot.deps().wakes.as_deref(),
             Some(dir.path().join(".cache/herdr-matrix/wakes").as_path())
+        );
+    }
+
+    #[test]
+    fn agent_sets_its_status_through_its_own_queue_or_the_shared_one() {
+        let dir = TempDir::new();
+        let file = dir.path().join("agents.json");
+        fs::write(
+            &file,
+            r#"[{"cwd": "/w/n", "sandbox": {"id": "nora", "state": "/s", "uploads": "/u",
+                 "files": "/f", "status": "/c/status/nora"}},
+                {"cwd": "/w/q", "status": false},
+                {"cwd": "/w/r"}]"#,
+        )
+        .expect("write");
+        let env = env(
+            dir.path(),
+            &[("HERDR_MATRIX_AGENTS", file.display().to_string())],
+        );
+        let bot = from_env(&|k| env.get(k).cloned(), &std::sync::mpsc::channel().0).expect("bot");
+        let agents = &bot.deps().agents;
+        assert_eq!(
+            agents[0].sandbox.as_ref().and_then(|s| s.status.as_deref()),
+            Some(Path::new("/c/status/nora"))
+        );
+        assert_eq!(
+            agents.iter().map(|a| a.status).collect::<Vec<_>>(),
+            [None, Some(false), None]
+        );
+        assert_eq!(
+            bot.deps().status.as_deref(),
+            Some(dir.path().join(".cache/herdr-matrix/status").as_path())
         );
     }
 

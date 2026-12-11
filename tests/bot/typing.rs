@@ -351,3 +351,29 @@ fn held_messages_of_a_main_chat_with_a_stranger_never_go_there() {
             .contains(&"Hi.".to_owned())
     );
 }
+
+#[test]
+fn status_goes_at_once_after_what_waits_and_its_edit_holds_nothing_back() {
+    let mut t = T::new();
+    let status = |t: &mut T, text: Option<&str>| {
+        let entry = herdr_matrix::inbox::StatusEntry {
+            pane: "wA:p1".into(),
+            text: text.map(str::to_owned),
+            at: t.now(),
+        };
+        herdr_matrix::inbox::queue_status(&t.status(), &entry).expect("queued");
+        t.bot.local().expect("local");
+    };
+    t.prompted("Hello");
+    status(&mut t, Some("One."));
+    types(&mut t, true);
+    answers(&mut t, "wA:p1", &[("u2", "Hi.")]);
+    assert_eq!(t.new_msgs(), ["repo-wA status: One."]);
+    status(&mut t, Some("Two."));
+    let mut said = vec!["repo-wA status: One.", "* repo-wA status: Two."];
+    assert_eq!(t.new_msgs(), said);
+    status(&mut t, None);
+    status(&mut t, Some("Three."));
+    said.extend(["Hi.", "repo-wA status: Three."]);
+    assert_eq!(t.new_msgs(), said);
+}

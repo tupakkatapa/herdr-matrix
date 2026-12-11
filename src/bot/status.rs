@@ -1,0 +1,339 @@
+//! The status of each agent: one notice in its chat, pinned, that each
+//! next status edits in place, and that a clear unpins and redacts.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use serde_json::{Map, Value, json};
+
+use super::inbound::working_in;
+use super::{Bot, To, same_dir};
+use crate::herdr::Agent;
+use crate::inbox::{self, StatusEntry};
+use crate::matrix::{Api as _, As};
+use crate::render::{md, plain};
+use crate::state::{Chat, StatusPost};
+use crate::{Error, Result, wake};
+
+/// The state event of the pinned events of a room
+const PINS: &str = "m.room.pinned_events";
+
+impl Bot {
+    /// The queue of statuses of the agent working in `cwd`: its own for a
+    /// confined agent, else the shared one; none when it may set no
+    /// status.
+    fn status_queue(&self, cwd: Option<&str>) -> Option<&PathBuf> {
+        let settings = cwd.and_then(|cwd| self.deps.agents.iter().find(|s| same_dir(&s.cwd, cwd)));
+        match settings {
+            Some(s) => match &s.sandbox {
+                Some(sandbox) => sandbox.status.as_ref(),
+                None if s.status == Some(false) => None,
+                None => self.deps.status.as_ref(),
+            },
+            None => self.deps.status.as_ref(),
+        }
+    }
+
+    /// The queues of statuses: the shared one, and those of the confined
+    /// agents, each with the folder of its agent.
+    fn status_queues(&self) -> Vec<(PathBuf, Option<String>)> {
+        let confined = self.deps.agents.iter().filter_map(|s| {
+            let dir = s.sandbox.as_ref()?.status.clone()?;
+            Some((dir, Some(s.cwd.clone())))
+        });
+        self.deps
+            .status
+            .clone()
+            .map(|dir| (dir, None))
+            .into_iter()
+            .chain(confined)
+            .collect()
+    }
+
+    /// True when a queue of statuses holds an entry.
+    pub(super) fn statuses_queued(&self) -> bool {
+        self.status_queues()
+            .iter()
+            .any(|(dir, _)| inbox::queued(dir))
+    }
+
+    /// Sets and clears the statuses the agents queued, in order. An entry
+    /// of the shared queue is of the agent in its pane, one of a confined
+    /// agent's queue of that agent, whatever the entry names. A queue that
+    /// cannot be read holds nothing. An entry that cannot be set is
+    /// logged.
+    pub(super) fn take_statuses(&mut self, agents: &[Agent]) {
+        for (dir, cwd) in self.status_queues() {
+            let label = format!("statuses in {}", dir.display());
+            let mut taken = Vec::new();
+            self.retry(&label, Duration::ZERO, |bot| {
+                taken = inbox::take_statuses(&dir, bot.now(), &*bot.deps.log)?;
+                Ok(())
+            });
+            for entry in taken {
+                let of = cwd.as_deref().unwrap_or(&entry.pane);
+                let a = match self.status_agent(&entry, &dir, cwd.as_deref(), agents) {
+                    Ok(a) => a,
+                    Err(why) => {
+                        self.log(&format!("status for \"{of}\" dropped: {why}"));
+                        continue;
+                    }
+                };
+                if let Err(err) = self.set_status(a, entry.text.as_deref()) {
+                    self.log(&format!("error: {} status: {err}", a.pane_id));
+                }
+            }
+        }
+    }
+
+    /// The agent of an entry from the queue `dir`: the one working in
+    /// `cwd`, else the one in the pane it names. Why, when the entry is
+    /// not of an agent that may set a status by this queue.
+    fn status_agent<'a>(
+        &self,
+        entry: &StatusEntry,
+        dir: &PathBuf,
+        cwd: Option<&str>,
+        agents: &'a [Agent],
+    ) -> std::result::Result<&'a Agent, String> {
+        let a = match cwd {
+            Some(cwd) => working_in(agents, cwd).map_err(|n| format!("it matches {n} agents"))?,
+            None => agents
+                .iter()
+                .find(|a| a.pane_id == entry.pane)
+                .ok_or("no agent works there")?,
+        };
+        if self.status_queue(a.cwd.as_deref()) != Some(dir) {
+            return Err("status is off for this agent".into());
+        }
+        Ok(a)
+    }
+
+    /// Sets the status of `a` to `text`, or with none clears it, in its
+    /// own chat, else in the main chat. The first status posts a notice
+    /// and pins it; each next one edits that notice, and posts a new one
+    /// when the notice is gone.
+    ///
+    /// # Errors
+    /// When the text cannot be a status, or Matrix fails.
+    fn set_status(&mut self, a: &Agent, text: Option<&str>) -> Result<()> {
+        let chat = self.state.own_chats.get(&a.pane_id).cloned();
+        let (room, by) = self.room(chat.as_ref())?;
+        let pane = a.pane_id.as_str();
+        let at = self
+            .state
+            .status
+            .iter()
+            .position(|p| p.room == room && p.agent == a.name);
+        let Some(text) = text else {
+            let Some(at) = at else {
+                self.log(&format!("{pane} status: none to clear"));
+                return Ok(());
+            };
+            let event = self.state.status.remove(at).event;
+            self.save()?;
+            self.clear_status(&room, by, &event)?;
+            self.log(&format!("{pane} status cleared"));
+            return Ok(());
+        };
+        let text = format!("**{} status:** {}", a.name, wake::checked_text(text)?);
+        let (body, html) = (plain(&text), md(&text));
+        let mut gone = None;
+        if let Some(at) = at {
+            let event = self.state.status[at].event.clone();
+            if self.edit_status(&room, by, &event, &body, &html)? {
+                self.log(&format!("{pane} status edited"));
+                return Ok(());
+            }
+            self.state.status.remove(at);
+            self.log(&format!("{pane} status: its message is gone"));
+            gone = Some(event);
+        }
+        let event = self
+            .say_html(&body, &html, To::chat(chat.as_ref()).quiet())?
+            .ok_or_else(|| Error::Malformed("a sent status without an event id".into()))?;
+        self.state.status.push(StatusPost {
+            room: room.clone(),
+            agent: a.name.clone(),
+            event: event.clone(),
+        });
+        self.save()?;
+        self.log(&format!("{pane} status posted"));
+        self.pin_status(&room, by, &event, gone.as_deref(), chat.as_ref());
+        Ok(())
+    }
+
+    /// Edits the status notice `event` in place to `body`, with `html` as
+    /// its formatted body. False when the notice is gone: the owner
+    /// deleted it, or the homeserver no longer gives it.
+    ///
+    /// # Errors
+    /// When Matrix fails otherwise.
+    fn edit_status(
+        &mut self,
+        room: &str,
+        by: As,
+        event: &str,
+        body: &str,
+        html: &str,
+    ) -> Result<bool> {
+        match self.matrix.event(room, by, event) {
+            Ok(ev) if !redacted(&ev) => {}
+            Ok(_)
+            | Err(Error::Http {
+                status: 403 | 404, ..
+            }) => return Ok(false),
+            Err(err) => return Err(err),
+        }
+        let new = json!({"msgtype": "m.notice", "body": body,
+            "format": "org.matrix.custom.html", "formatted_body": html});
+        let edit = json!({"msgtype": "m.notice", "body": format!("* {body}"),
+            "format": "org.matrix.custom.html", "formatted_body": format!("* {html}"),
+            "m.new_content": new,
+            "m.relates_to": {"rel_type": "m.replace", "event_id": event}});
+        let key = format!("status {room} {edit}");
+        match self.send_once(&key, |bot, txn| bot.matrix.send(room, by, txn, &edit)) {
+            Ok(_) => Ok(true),
+            Err(Error::Http {
+                status: 403 | 404, ..
+            }) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Unpins the status notice `event` and redacts it. One that is gone
+    /// already is fine.
+    ///
+    /// # Errors
+    /// When Matrix fails.
+    fn clear_status(&mut self, room: &str, by: As, event: &str) -> Result<()> {
+        let state = self.matrix.room_state(room, by)?;
+        let mut pins = pinned(&state);
+        let before = pins.len();
+        pins.retain(|pin| pin != event);
+        if pins.len() < before {
+            let content = json!({"pinned": pins});
+            if let Err(err) = self.matrix.put_state(room, by, PINS, "", &content) {
+                self.log(&format!("error: status unpin: {err}"));
+            }
+        }
+        let label = format!("redact {event}");
+        match self.send_once(&label, |bot, txn| bot.matrix.redact(room, by, txn, event)) {
+            Err(Error::Http { status: 404, .. }) | Ok(()) => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Pins the status notice `event`, beside the pins of the room, in
+    /// place of the notice `gone`. When the user who speaks in the room
+    /// lacks the power level to pin, or
+    /// the homeserver refuses the pin, the notice stays unpinned, and the
+    /// journal and the chat say why, once in a run for each room.
+    fn pin_status(
+        &mut self,
+        room: &str,
+        by: As,
+        event: &str,
+        gone: Option<&str>,
+        chat: Option<&Chat>,
+    ) {
+        let why = match self.pin(room, by, event, gone) {
+            Ok(None) => return,
+            Ok(Some(why)) => why,
+            Err(Error::Http { status: 403, .. }) => "the homeserver refused it".to_owned(),
+            Err(err) => {
+                self.log(&format!("error: status pin: {err}"));
+                return;
+            }
+        };
+        if !self.pins_refused.insert(room.to_owned()) {
+            return;
+        }
+        self.log(&format!("status not pinned in {room}: {why}"));
+        let text = format!("Could not pin the status: {why}. It shows unpinned.");
+        self.notice(&text, To::chat(chat).quiet());
+    }
+
+    /// Adds `event` to the pinned events of a room, keeping the pins there
+    /// but `gone`. Why, when the user who speaks there lacks the power
+    /// level for it.
+    ///
+    /// # Errors
+    /// When Matrix fails.
+    fn pin(
+        &mut self,
+        room: &str,
+        by: As,
+        event: &str,
+        gone: Option<&str>,
+    ) -> Result<Option<String>> {
+        let me = match by {
+            As::Bot => self.me()?,
+            As::User(user) => user.to_owned(),
+        };
+        let state = self.matrix.room_state(room, by)?;
+        if let Some(why) = pin_refused(&state, &me) {
+            return Ok(Some(why));
+        }
+        let before = pinned(&state);
+        let mut pins = before.clone();
+        pins.retain(|pin| pin != event && Some(pin.as_str()) != gone);
+        pins.push(event.to_owned());
+        if pins != before {
+            let content = json!({"pinned": pins});
+            self.matrix.put_state(room, by, PINS, "", &content)?;
+        }
+        Ok(None)
+    }
+}
+
+/// The content of the state event of the type `kind` and an empty key.
+fn content<'a>(state: &'a [Value], kind: &str) -> Option<&'a Value> {
+    state
+        .iter()
+        .find(|ev| ev["type"] == kind && ev["state_key"] == "")
+        .map(|ev| &ev["content"])
+}
+
+/// The pinned events of a room, in order.
+fn pinned(state: &[Value]) -> Vec<String> {
+    content(state, PINS)
+        .and_then(|c| c["pinned"].as_array())
+        .map(|pins| {
+            pins.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Why `user` may not pin in a room with the state `state`, as its power
+/// levels say; none when it may. A creator that the levels do not list
+/// may, as in a room of version 12.
+fn pin_refused(state: &[Value], user: &str) -> Option<String> {
+    let levels = content(state, "m.room.power_levels")?;
+    let create = state.iter().find(|ev| ev["type"] == "m.room.create");
+    let created = create.is_some_and(|ev| {
+        let more = ev["content"]["additional_creators"].as_array();
+        ev["sender"] == user || more.is_some_and(|more| more.iter().any(|u| u == user))
+    });
+    let mine = match levels["users"].get(user).and_then(Value::as_i64) {
+        Some(level) => level,
+        None if created => return None,
+        None => levels["users_default"].as_i64().unwrap_or(0),
+    };
+    let needed = levels["events"]
+        .get(PINS)
+        .and_then(Value::as_i64)
+        .or_else(|| levels["state_default"].as_i64())
+        .unwrap_or(50);
+    (mine < needed).then(|| format!("pins need power level {needed}, and {user} has {mine}"))
+}
+
+/// True for an event that was redacted: the homeserver gives it without
+/// its content.
+fn redacted(ev: &Value) -> bool {
+    ev["unsigned"].get("redacted_because").is_some()
+        || ev["content"].as_object().is_none_or(Map::is_empty)
+}

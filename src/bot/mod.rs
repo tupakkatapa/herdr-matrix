@@ -13,9 +13,10 @@ mod poll;
 mod record;
 mod route;
 mod seen;
+mod status;
 mod wakes;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -148,6 +149,9 @@ pub struct AgentSettings {
     /// `herdr-matrix wake` of an agent without a sandbox: off with `false`.
     /// A confined agent has it with `sandbox.wakes` alone.
     pub wakes: Option<bool>,
+    /// `herdr-matrix status` of an agent without a sandbox: off with
+    /// `false`. A confined agent has it with `sandbox.status` alone.
+    pub status: Option<bool>,
 }
 
 /// The keyword of an agent: as the owner says it, and the file of its
@@ -178,6 +182,9 @@ pub struct Sandbox {
     /// Its queue of `herdr-matrix wake`, when it may set wakes
     #[serde(default)]
     pub wakes: Option<PathBuf>,
+    /// Its queue of `herdr-matrix status`, when it may set a status
+    #[serde(default)]
+    pub status: Option<PathBuf>,
 }
 
 /// What the bot works with; the tests swap each part.
@@ -227,6 +234,8 @@ pub struct Deps {
     pub events: Option<PathBuf>,
     /// Where `herdr-matrix wake` queues the wakes of the agents
     pub wakes: Option<PathBuf>,
+    /// Where `herdr-matrix status` queues the statuses of the agents
+    pub status: Option<PathBuf>,
     /// The next two times of a calendar expression after a time, in seconds
     /// since the epoch
     pub calendar: Calendar,
@@ -279,6 +288,7 @@ impl Default for Deps {
             reactions: None,
             events: None,
             wakes: None,
+            status: None,
             calendar: Box::new(crate::wake::times),
             local_times: Box::new(crate::wake::local),
             agents: Vec::new(),
@@ -713,6 +723,9 @@ pub struct Bot {
     seen_missing: HashMap<String, (u32, f64)>,
     /// The rooms whose outbox failed to send its first message
     stuck: HashMap<String, outbox::Stuck>,
+    /// The rooms where the chat said in this run that the bot cannot pin
+    /// a status
+    pins_refused: HashSet<String>,
 }
 
 impl Bot {
@@ -794,6 +807,7 @@ impl Bot {
             seen_written: HashMap::new(),
             seen_missing: HashMap::new(),
             stuck: HashMap::new(),
+            pins_refused: HashSet::new(),
             state,
         }
     }

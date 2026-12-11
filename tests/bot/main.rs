@@ -17,6 +17,7 @@ mod own_chats;
 mod reactions;
 mod restarts;
 mod seen;
+mod status;
 mod syncs;
 #[path = "../../src/testutil.rs"]
 mod testutil;

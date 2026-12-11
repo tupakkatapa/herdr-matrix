@@ -24,6 +24,8 @@ use serde_json::{Value, json};
 
 pub const OWNER: &str = "@alice:example.org";
 pub const BOT: &str = "@herdr:example.org";
+/// The state event of the pinned events of a room
+pub const PINS: &str = "m.room.pinned_events";
 
 /// The next two times of a calendar expression after `base`, as
 /// systemd-analyze gives them: `hourly` and `minutely` at each full hour or
@@ -396,6 +398,15 @@ impl MatrixState {
         }
         if let Some(err) = self.forbidden(path, user) {
             return Err(err);
+        }
+        if let ["", "rooms", room, "state", PINS, key] = path.split('/').collect::<Vec<_>>()[..] {
+            let events = self.state.entry(unquote(room)).or_default();
+            events.retain(|ev| ev["type"] != PINS);
+            events.push(
+                json!({"type": PINS, "state_key": unquote(key), "sender": user,
+                "content": body.cloned().unwrap_or_default()}),
+            );
+            return Ok(json!({"event_id": "$pins"}));
         }
         if path.contains("/send/") {
             let id = self.keep_sent(path, user, body);
@@ -1247,6 +1258,7 @@ impl T {
                 reactions: Some(self.reactions()),
                 events: Some(self.events()),
                 wakes: Some(self.wakes()),
+                status: Some(self.status()),
                 calendar: Box::new(calendar),
                 local_times: Box::new(|times| times.iter().map(|t| utc(*t)).collect()),
                 agents: Vec::new(),
@@ -1572,6 +1584,10 @@ impl T {
 
     pub fn wakes(&self) -> std::path::PathBuf {
         self.dir.path().join("wakes")
+    }
+
+    pub fn status(&self) -> std::path::PathBuf {
+        self.dir.path().join("status")
     }
 
     pub fn events(&self) -> std::path::PathBuf {

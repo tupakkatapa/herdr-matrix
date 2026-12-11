@@ -223,6 +223,7 @@ fn confine(t: &mut T) -> PathBuf {
             reactions: None,
             events: None,
             wakes: None,
+            status: None,
         }),
         ..AgentSettings::default()
     }];
@@ -499,6 +500,7 @@ fn confined_opencode_turn_comes_from_its_data_directory() {
             reactions: None,
             events: None,
             wakes: None,
+            status: None,
         }),
         ..AgentSettings::default()
     }];

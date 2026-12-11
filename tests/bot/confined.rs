@@ -25,6 +25,7 @@ fn confine(t: &mut T) -> Sandbox {
         reactions: None,
         events: None,
         wakes: None,
+        status: None,
     };
     for dir in [&sandbox.state, &sandbox.uploads] {
         fs::DirBuilder::new()
@@ -325,6 +326,7 @@ fn new_starts_a_confined_agent_through_its_command() {
             reactions: None,
             events: None,
             wakes: None,
+            status: None,
         }),
         ..AgentSettings::default()
     }];
@@ -370,6 +372,7 @@ fn confine_beta(t: &mut T, cwd: &str) {
             reactions: None,
             events: None,
             wakes: None,
+            status: None,
         }),
         ..AgentSettings::default()
     }];

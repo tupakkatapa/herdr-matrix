@@ -176,6 +176,28 @@ pub trait Api: Matrix {
         }
     }
 
+    /// Puts the state event of the type `kind` and the key `key` in a room.
+    ///
+    /// # Errors
+    /// When the request fails.
+    fn put_state(
+        &mut self,
+        room: &str,
+        by: As,
+        kind: &str,
+        key: &str,
+        content: &Value,
+    ) -> Result<()> {
+        self.call(
+            "PUT",
+            &format!("/rooms/{}/state/{kind}/{}", quote(room), quote(key)),
+            Some(content),
+            &by.query(),
+            DEFAULT_TIMEOUT,
+        )?;
+        Ok(())
+    }
+
     /// An event of a room, as the homeserver holds it.
     ///
     /// # Errors

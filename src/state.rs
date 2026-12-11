@@ -191,6 +191,9 @@ pub struct State {
     /// The agents' messages that wait while the owner types, oldest first
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub outbox: Vec<Outgoing>,
+    /// The status message of each agent, by room
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub status: Vec<StatusPost>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -261,6 +264,16 @@ const VERSION: u64 = 1;
 #[serde(default)]
 pub struct Reacted {
     pub key: String,
+    pub event: String,
+}
+
+/// The status message of the agent `agent`, by its name, in `room`: the
+/// event that the bot posted and edits.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StatusPost {
+    pub room: String,
+    pub agent: String,
     pub event: String,
 }
 

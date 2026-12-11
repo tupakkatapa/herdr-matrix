@@ -1,5 +1,5 @@
-//! Prompts, files, reactions, wakes and hook events from the machine for
-//! the running bot: one JSON file each in a private directory, taken in the
+//! Prompts, files, reactions, wakes, statuses and hook events from the
+//! machine for the running bot: one JSON file each in a private directory, taken in the
 //! order they came.
 
 use std::ffi::OsString;
@@ -30,6 +30,8 @@ const QUEUE_MAX: usize = 1000;
 const EVENTS_TAKEN: usize = 20;
 /// Wakes taken from a queue at once; the rest wait for the next take
 const WAKES_TAKEN: usize = 5;
+/// Statuses taken from a queue at once; the rest wait for the next take
+const STATUSES_TAKEN: usize = 5;
 /// The hooks of Claude Code whose events the bot takes
 pub const HOOKS: [&str; 3] = ["UserPromptSubmit", "Stop", "StopFailure"];
 /// Characters of the id of a prompt at most
@@ -83,6 +85,16 @@ pub struct WakeEntry {
     pub id: String,
     #[serde(flatten)]
     pub ask: WakeAsk,
+    pub at: f64,
+}
+
+/// The status of the agent in `pane`: `text`, else none to clear it.
+/// `at` is in seconds since the epoch.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StatusEntry {
+    pub pane: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
     pub at: f64,
 }
 
@@ -176,6 +188,14 @@ pub fn queue_reaction(dir: &Path, reaction: &Reaction) -> Result<PathBuf> {
 /// When `dir` is not private or the file cannot be written.
 pub fn queue_wake(dir: &Path, wake: &WakeEntry) -> Result<PathBuf> {
     enqueue(dir, wake.at, wake)
+}
+
+/// Queues a status in `dir`, a private directory; the path of its file.
+///
+/// # Errors
+/// When `dir` is not private or the file cannot be written.
+pub fn queue_status(dir: &Path, status: &StatusEntry) -> Result<PathBuf> {
+    enqueue(dir, status.at, status)
 }
 
 /// Writes `entry` as the file `name` in `dir`, a private directory, whole
@@ -322,6 +342,22 @@ pub fn take_wakes(dir: &Path, now: f64, log: &dyn Fn(&str)) -> Result<Vec<WakeEn
         .map(|(mut wake, _): (WakeEntry, PathBuf)| {
             wake.at = wake.at.min(now);
             wake
+        })
+        .collect())
+}
+
+/// The oldest `STATUSES_TAKEN` statuses queued in `dir`, oldest first,
+/// each with its time no later than `now`, and removed before it is
+/// returned. `now` is in seconds since the epoch.
+///
+/// # Errors
+/// When `dir` is not private or cannot be read.
+pub fn take_statuses(dir: &Path, now: f64, log: &dyn Fn(&str)) -> Result<Vec<StatusEntry>> {
+    Ok(take_all(dir, "status", STATUSES_TAKEN, log)?
+        .into_iter()
+        .map(|(mut status, _): (StatusEntry, PathBuf)| {
+            status.at = status.at.min(now);
+            status
         })
         .collect())
 }

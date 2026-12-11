@@ -627,6 +627,7 @@ fn confine(t: &mut T) -> std::path::PathBuf {
             reactions: Some(own.clone()),
             events: None,
             wakes: None,
+            status: None,
         }),
         ..AgentSettings::default()
     }];
