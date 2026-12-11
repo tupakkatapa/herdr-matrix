@@ -13,6 +13,8 @@ pub const FILE: &str = "seen.json";
 /// The folder, in the bot's folder of files, of the files of the agents
 /// that are not confined, one per pane
 pub const DIR: &str = "seen";
+/// Events from the bot's newest message on that a room keeps at most
+pub const AFTER_MAX: usize = 200;
 
 /// What the bot keeps of the owner: by room, and his presence.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -34,9 +36,10 @@ pub struct Room {
     pub message: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub receipt: Option<Receipt>,
-    /// The bot's newest message
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub newest: Option<String>,
+    /// The bot's newest message and the events after it, in timeline
+    /// order, `AFTER_MAX` at most
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<String>,
     #[serde(skip)]
     pub typing: Option<Typing>,
 }
@@ -66,7 +69,8 @@ pub struct Typing {
 }
 
 /// The read receipt in a file: with whether it is on the bot's newest
-/// message, none when the bot does not know its newest message.
+/// message or an event after it, none when the bot does not know its
+/// newest message.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FileReceipt {
     pub event: String,
@@ -95,7 +99,7 @@ impl File {
             own,
             message: room.message,
             receipt: room.receipt.map(|r| FileReceipt {
-                newest: room.newest.as_ref().map(|newest| *newest == r.event),
+                newest: (!room.after.is_empty()).then(|| room.after.contains(&r.event)),
                 event: r.event,
                 ts: r.ts,
             }),
@@ -208,7 +212,7 @@ Typing: unknown";
                 event: "$b".into(),
                 ts: NOW - 2.0 * 86_400.0 - 3600.0,
             }),
-            newest: Some("$b".into()),
+            after: vec!["$a".into(), "$b".into()],
             typing: Some(Typing {
                 now: true,
                 since: NOW - 5.0,
@@ -224,7 +228,7 @@ Presence: online, last active 2025-12-06 03:43 UTC, 2 h 3 min ago, active now: n
 Typing: yes since 2025-12-06 05:46 UTC, 5 s ago"
         );
         let older = Room {
-            newest: Some("$c".into()),
+            after: vec!["$c".into()],
             ..room.clone()
         };
         assert_eq!(
@@ -234,7 +238,7 @@ Typing: yes since 2025-12-06 05:46 UTC, 5 s ago"
             Some(false)
         );
         let unread = Room {
-            newest: None,
+            after: Vec::new(),
             ..room
         };
         let shown = show(Some(&File::of(&seen, Some(&unread), true)), NOW);

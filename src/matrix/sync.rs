@@ -476,26 +476,26 @@ impl Sync {
             .max_by(f64::total_cmp)
     }
 
-    /// The newest message in the timeline of a joined room that `owner`
-    /// did not send; an edit is none.
+    /// The events in the timeline of a joined room, in order, each with
+    /// whether it is a message that `owner` did not send; an edit is none.
     #[must_use]
-    pub fn newest_not_of(&self, room: &str, owner: &str) -> Option<&str> {
+    pub fn timeline_ids(&self, room: &str, owner: &str) -> Vec<(&str, bool)> {
         self.rooms
             .get("join")
             .and_then(|j| j.get(room)?.get("timeline")?.get("events")?.as_array())
             .into_iter()
             .flatten()
-            .rev()
-            .filter(|ev| {
-                ev.get("type").and_then(Value::as_str) == Some("m.room.message")
+            .filter_map(|ev| {
+                let message = ev.get("type").and_then(Value::as_str) == Some("m.room.message")
                     && ev.get("sender").and_then(Value::as_str) != Some(owner)
                     && ev.get("state_key").is_none()
                     && ev
                         .pointer("/content/m.relates_to/rel_type")
                         .and_then(Value::as_str)
-                        != Some("m.replace")
+                        != Some("m.replace");
+                Some((ev.get("event_id")?.as_str()?, message))
             })
-            .find_map(|ev| ev.get("event_id")?.as_str())
+            .collect()
     }
 
     /// The ephemeral events of the type `kind` in a joined room.
@@ -508,16 +508,21 @@ impl Sync {
             .filter(move |ev| ev.get("type").and_then(Value::as_str) == Some(kind))
     }
 
-    /// The newest public read receipt of `user` in a joined room: the event
-    /// it is on, and its time in seconds since the epoch.
+    /// The newest public read receipt of `user` in the main timeline of a
+    /// joined room: the event it is on, and its time in seconds since the
+    /// epoch. A receipt of a thread is none.
     #[must_use]
     pub fn read_receipt(&self, room: &str, user: &str) -> Option<(String, f64)> {
         self.ephemeral(room, "m.receipt")
             .filter_map(|ev| ev.get("content")?.as_object())
             .flatten()
             .filter_map(|(event, kinds)| {
-                let ts = kinds.get("m.read")?.get(user)?.get("ts")?.as_f64()?;
-                Some((event.clone(), ts / 1000.0))
+                let read = kinds.get("m.read")?.get(user)?;
+                let thread = read.get("thread_id").and_then(Value::as_str);
+                if thread.is_some_and(|thread| thread != "main") {
+                    return None;
+                }
+                Some((event.clone(), read.get("ts")?.as_f64()? / 1000.0))
             })
             .max_by(|a, b| a.1.total_cmp(&b.1))
     }
@@ -1219,7 +1224,8 @@ mod tests {
                            "m.read.private": {"@o:e.org": {"ts": 8000}}}}},
                 {"type": "m.receipt", "content": {
                     "$c": {"m.read.private": {"@o:e.org": {"ts": 7000}}},
-                    "$d": {"m.read": {"@x:e.org": {"ts": 6000}}}}}
+                    "$d": {"m.read": {"@x:e.org": {"ts": 6000}}},
+                    "$t": {"m.read": {"@o:e.org": {"ts": 5000, "thread_id": "$root"}}}}}
             ]),
             &json!([]),
         );
@@ -1329,10 +1335,20 @@ mod tests {
             &json!([]),
         );
         assert_eq!(sync.owner_said("!r:e.org", "@o:e.org"), Some(3.0));
-        assert_eq!(sync.newest_not_of("!r:e.org", "@o:e.org"), Some("$x"));
+        assert_eq!(
+            sync.timeline_ids("!r:e.org", "@o:e.org"),
+            [
+                ("$o1", false),
+                ("$b1", true),
+                ("$o2", false),
+                ("$b2", false),
+                ("$b3", false),
+                ("$x", true)
+            ]
+        );
         assert_eq!(sync.owner_said("!r:e.org", "@x:e.org"), Some(6.0));
         let quiet = seen_sync(&json!([]), &json!([]), &json!([]));
         assert_eq!(quiet.owner_said("!r:e.org", "@o:e.org"), None);
-        assert_eq!(quiet.newest_not_of("!r:e.org", "@o:e.org"), None);
+        assert!(quiet.timeline_ids("!r:e.org", "@o:e.org").is_empty());
     }
 }

@@ -7,12 +7,12 @@ use super::{Bot, RETRY_MAX};
 use crate::herdr::Agent;
 use crate::inbox;
 use crate::matrix::Sync;
-use crate::seen::{self, DIR, FILE, File, Presence, Receipt, Room, Typing};
+use crate::seen::{self, AFTER_MAX, DIR, FILE, File, Presence, Receipt, Room, Typing};
 
 impl Bot {
     /// Keeps what `resp` shows of the owner in `room`: his newest message
-    /// or reaction, his read receipt, the bot's newest message and whether
-    /// he types; with `presence`, his presence too. True when what the
+    /// or reaction, his read receipt, the bot's newest message and the
+    /// events after it, and whether he types; with `presence`, his presence too. True when what the
     /// state saves changed.
     pub(super) fn note_seen(&mut self, resp: &Sync, room: &str, presence: bool) -> bool {
         let now = self.now();
@@ -38,8 +38,12 @@ impl Bot {
         {
             now_room.receipt = Some(Receipt { event, ts });
         }
-        if let Some(newest) = resp.newest_not_of(room, &owner) {
-            now_room.newest = Some(newest.to_owned());
+        for (id, message) in resp.timeline_ids(room, &owner) {
+            if message {
+                now_room.after = vec![id.to_owned()];
+            } else if !now_room.after.is_empty() && now_room.after.len() < AFTER_MAX {
+                now_room.after.push(id.to_owned());
+            }
         }
         if let Some(typing) = resp.typing(room, &owner)
             && was.typing.is_none_or(|t| t.now != typing)

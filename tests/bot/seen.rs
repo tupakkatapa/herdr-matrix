@@ -291,3 +291,73 @@ fn file_of_a_confined_agent_comes_again_after_the_purge_of_its_files() {
     t.bot.tick().expect("tick");
     assert_eq!(read(&path), File::default());
 }
+
+#[test]
+fn receipt_after_the_newest_message_of_the_bot_reads_it() {
+    let mut t = T::new();
+    agents(&mut t, &[("wA:p1", "/w/a")]);
+    let (room, at) = (t.room.clone(), t.ts());
+    let state = json!({"type": "m.room.topic", "event_id": "$s1", "sender": OWNER,
+        "state_key": "", "origin_server_ts": at, "content": {"topic": "x"}});
+    deliver(
+        &mut t,
+        None,
+        batch(
+            &room,
+            &json!([message("$b1", BOT, at), reaction("$o1", OWNER, at)]),
+            &json!([]),
+            &json!([]),
+        ),
+    );
+    let newest = |t: &T| {
+        read(&of_pane(t, "wA:p1"))
+            .receipt
+            .map(|r| (r.event, r.newest))
+    };
+    deliver(
+        &mut t,
+        None,
+        batch(
+            &room,
+            &json!([state]),
+            &json!([receipt("$o1", OWNER, at + 1)]),
+            &json!([]),
+        ),
+    );
+    assert_eq!(newest(&t), Some(("$o1".into(), Some(true))));
+    deliver(
+        &mut t,
+        None,
+        batch(
+            &room,
+            &json!([]),
+            &json!([receipt("$s1", OWNER, at + 2)]),
+            &json!([]),
+        ),
+    );
+    assert_eq!(newest(&t), Some(("$s1".into(), Some(true))));
+    let threaded = json!({"type": "m.receipt", "content": {"$b0": {"m.read": {
+        OWNER: {"ts": at + 3, "thread_id": "$root"}}}}});
+    deliver(
+        &mut t,
+        None,
+        batch(
+            &room,
+            &json!([message("$b2", BOT, at + 4)]),
+            &json!([threaded]),
+            &json!([]),
+        ),
+    );
+    assert_eq!(newest(&t), Some(("$s1".into(), Some(false))));
+    deliver(
+        &mut t,
+        None,
+        batch(
+            &room,
+            &json!([]),
+            &json!([receipt("$o1", OWNER, at + 5)]),
+            &json!([]),
+        ),
+    );
+    assert_eq!(newest(&t), Some(("$o1".into(), Some(false))));
+}
