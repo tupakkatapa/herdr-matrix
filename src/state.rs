@@ -191,7 +191,7 @@ pub struct State {
     /// The agents' messages that wait while the owner types, oldest first
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub outbox: Vec<Outgoing>,
-    /// The status message of each agent, by room
+    /// The status message of each agent
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub status: Vec<StatusPost>,
     #[serde(flatten)]
@@ -267,13 +267,14 @@ pub struct Reacted {
     pub event: String,
 }
 
-/// The status message of the agent `agent`, by its name, in `room`: the
-/// event that the bot posted and edits.
+/// The status message of an agent in `room`: the event that the bot
+/// posted and edits. `owner` is the agent: the id of its sandbox, else its
+/// folder.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StatusPost {
     pub room: String,
-    pub agent: String,
+    pub owner: String,
     pub event: String,
 }
 

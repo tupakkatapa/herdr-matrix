@@ -109,6 +109,23 @@ impl Bot {
         Ok(a)
     }
 
+    /// Who the status of `a` is of, as names do not last: the id of the
+    /// sandbox of a confined agent, else the folder of the agent, else its
+    /// pane.
+    fn status_owner(&self, a: &Agent) -> String {
+        if let Some(sandbox) = self.agent_settings(a).and_then(|s| s.sandbox.as_ref()) {
+            return sandbox.id.clone();
+        }
+        match a.cwd.as_deref() {
+            Some(cwd) => cwd
+                .strip_suffix('/')
+                .filter(|c| !c.is_empty())
+                .unwrap_or(cwd)
+                .to_owned(),
+            None => a.pane_id.clone(),
+        }
+    }
+
     /// Sets the status of `a` to `text`, or with none clears it, in its
     /// own chat, else in the main chat. The first status posts a notice
     /// and pins it; each next one edits that notice, and posts a new one
@@ -120,11 +137,12 @@ impl Bot {
         let chat = self.state.own_chats.get(&a.pane_id).cloned();
         let (room, by) = self.room(chat.as_ref())?;
         let pane = a.pane_id.as_str();
+        let owner = self.status_owner(a);
         let at = self
             .state
             .status
             .iter()
-            .position(|p| p.room == room && p.agent == a.name);
+            .position(|p| p.room == room && p.owner == owner);
         let Some(text) = text else {
             let Some(at) = at else {
                 self.log(&format!("{pane} status: none to clear"));
@@ -154,7 +172,7 @@ impl Bot {
             .ok_or_else(|| Error::Malformed("a sent status without an event id".into()))?;
         self.state.status.push(StatusPost {
             room: room.clone(),
-            agent: a.name.clone(),
+            owner,
             event: event.clone(),
         });
         self.save()?;

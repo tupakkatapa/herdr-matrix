@@ -333,7 +333,7 @@ fn confined_agent_sets_the_status_of_the_agent_of_its_queue() {
         sent(&t, &t.room).pop().expect("a status")["body"],
         "repo-wA status: Confined."
     );
-    assert_eq!(t.bot.state().status[0].agent, "repo-wA");
+    assert_eq!(t.bot.state().status[0].owner, "nora");
     queue(&t, &t.status(), "wA:p1", Some("Shared."));
     t.bot.local().expect("local");
     assert!(
@@ -389,4 +389,41 @@ fn agent_with_status_off_sets_none() {
             "status for \"wZ:p9\" dropped: no agent works there"
         ]
     );
+}
+
+/// Agents idle in their panes, each in its folder.
+fn agents(t: &mut T, panes: &[(&str, &str)]) {
+    for (pane, cwd) in panes {
+        t.herdr
+            .0
+            .borrow_mut()
+            .cwd
+            .insert((*pane).into(), (*cwd).into());
+        t.set(pane, "idle");
+    }
+    t.poll();
+}
+
+/// The agent in `pane` sets its status to `text`, and the bot takes it.
+fn status_of(t: &mut T, pane: &str, text: Option<&str>) {
+    queue(t, &t.status(), pane, text);
+    t.bot.local().expect("local");
+}
+
+#[test]
+fn notice_stays_with_its_agent_when_the_names_shift() {
+    let mut t = T::new();
+    agents(&mut t, &[("wA:p1", "/w/a")]);
+    status_of(&mut t, "wA:p1", Some("First."));
+    let first = status_event(&t);
+    agents(&mut t, &[("wA:p2", "/w/b")]);
+    status_of(&mut t, "wA:p2", Some("Second."));
+    let second = t.matrix.last_id();
+    assert_ne!(second, first);
+    t.herdr.remove("wA:p1");
+    t.poll();
+    status_of(&mut t, "wA:p2", Some("Again."));
+    let edit = sent(&t, &t.room).pop().expect("an edit");
+    assert_eq!(edit["m.relates_to"]["event_id"], second.as_str());
+    assert_eq!(edit["m.new_content"]["body"], "repo-wA status: Again.");
 }
