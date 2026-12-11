@@ -664,3 +664,38 @@ fn closed_poll_stays_while_the_state_cannot_be_saved() {
     t.poll();
     assert!(t.bot.state().polls.is_empty());
 }
+
+#[test]
+fn redacted_vote_does_nothing() {
+    let mut t = T::new();
+    idle(&mut t);
+    ask(&mut t);
+    let poll = poll_event(&t);
+    let mut gone = owner_vote("$v1", &poll, "1");
+    gone["unsigned"] = json!({"redacted_because": {"type": "m.room.redaction"}});
+    t.event_in(None, gone);
+    assert!(t.prompts().is_empty());
+    t.event_in(None, owner_vote("$v2", &poll, "2"));
+    let before = t.matrix.calls().len();
+    t.event_in(None, crate::fakes::redaction_ev("$v2"));
+    assert_eq!(t.prompts(), ["Poll \"Which one?\": Blue"]);
+    assert!(
+        !t.matrix.calls()[before..]
+            .iter()
+            .any(|c| c.0 == "PUT" && c.1.contains("/send/")),
+        "{:?}",
+        &t.matrix.calls()[before..]
+    );
+}
+
+#[test]
+fn vote_counts_as_what_the_owner_last_did_in_the_chat() {
+    let mut t = T::new();
+    idle(&mut t);
+    ask(&mut t);
+    let poll = poll_event(&t);
+    t.advance(30.0);
+    t.event_in(None, owner_vote("$v1", &poll, "1"));
+    let ts = (t.now() * 1000.0).round() / 1000.0;
+    assert_eq!(t.bot.state().seen.rooms[&t.room].message, Some(ts));
+}
