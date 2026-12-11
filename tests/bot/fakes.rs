@@ -263,6 +263,9 @@ pub struct MatrixState {
     pub members: HashMap<String, Vec<String>>,
     /// Who made a room; the owner by default
     pub creators: HashMap<String, String>,
+    /// The version of a room, which its `m.room.create` says; none by
+    /// default
+    pub versions: HashMap<String, String>,
     /// How a room is joined; by invite by default
     pub join_rules: HashMap<String, String>,
     /// More state events of a room
@@ -459,6 +462,38 @@ impl MatrixState {
         } else {
             json!({"delay_id": format!("d{}", self.calls.len())})
         })
+    }
+
+    /// The answer to a read of the whole state of a room: its creation,
+    /// its join rule, its members and the state the test added. None for
+    /// another request.
+    fn room_state(&self, method: &str, path: &str) -> Option<Value> {
+        if !(path.starts_with("/rooms/") && path.ends_with("/state") && method == "GET") {
+            return None;
+        }
+        let room = unquote(path.split('/').nth(2).unwrap_or_default());
+        let members = self
+            .members
+            .get(&room)
+            .cloned()
+            .unwrap_or_else(|| vec![OWNER.into(), BOT.into()]);
+        let creator = self.creators.get(&room).map_or(OWNER, String::as_str);
+        let rule = self.join_rules.get(&room).map_or("invite", String::as_str);
+        let create = self
+            .versions
+            .get(&room)
+            .map_or_else(|| json!({}), |v| json!({"room_version": v}));
+        let mut events = vec![
+            json!({"type": "m.room.create", "sender": creator, "state_key": "", "content": create}),
+            json!({"type": "m.room.join_rules", "sender": creator, "state_key": "",
+                   "content": {"join_rule": rule}}),
+        ];
+        events.extend(members.into_iter().map(|m| {
+            json!({"type": "m.room.member", "sender": creator, "state_key": m,
+                   "content": {"membership": "join"}})
+        }));
+        events.extend(self.state.get(&room).into_iter().flatten().cloned());
+        Some(Value::Array(events))
     }
 
     /// The answer to `/messages`: the next page the test queued, else an
@@ -663,26 +698,8 @@ impl Matrix for FakeMatrix {
         if let Some(answer) = fixed(path) {
             return Ok(answer);
         }
-        if path.starts_with("/rooms/") && path.ends_with("/state") && method == "GET" {
-            let room = unquote(path.split('/').nth(2).unwrap_or_default());
-            let members = s
-                .members
-                .get(&room)
-                .cloned()
-                .unwrap_or_else(|| vec![OWNER.into(), BOT.into()]);
-            let creator = s.creators.get(&room).map_or(OWNER, String::as_str);
-            let rule = s.join_rules.get(&room).map_or("invite", String::as_str);
-            let mut events = vec![
-                json!({"type": "m.room.create", "sender": creator, "state_key": "", "content": {}}),
-                json!({"type": "m.room.join_rules", "sender": creator, "state_key": "",
-                       "content": {"join_rule": rule}}),
-            ];
-            events.extend(members.into_iter().map(|m| {
-                json!({"type": "m.room.member", "sender": creator, "state_key": m,
-                       "content": {"membership": "join"}})
-            }));
-            events.extend(s.state.get(&room).into_iter().flatten().cloned());
-            return Ok(Value::Array(events));
+        if let Some(events) = s.room_state(method, path) {
+            return Ok(events);
         }
         if let Some(answer) = s.event(method, path).or_else(|| s.page(path).map(Ok)) {
             return answer;

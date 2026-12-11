@@ -442,14 +442,18 @@ fn content<'a>(state: &'a [Value], kind: &str) -> Option<&'a Value> {
 }
 
 /// Why `user` may not pin in a room with the state `state`, as its power
-/// levels say; none when it may. A creator that the levels do not list
-/// may, as in a room of version 12.
+/// levels say; none when it may. From room version 12, a creator that
+/// the levels do not list may: a creator has no level there.
 fn pin_refused(state: &[Value], user: &str) -> Option<String> {
     let levels = content(state, "m.room.power_levels")?;
     let create = state.iter().find(|ev| ev["type"] == "m.room.create");
     let created = create.is_some_and(|ev| {
+        let version = ev["content"]["room_version"].as_str();
         let more = ev["content"]["additional_creators"].as_array();
-        ev["sender"] == user || more.is_some_and(|more| more.iter().any(|u| u == user))
+        version
+            .and_then(|v| v.parse::<u32>().ok())
+            .is_some_and(|v| v >= 12)
+            && (ev["sender"] == user || more.is_some_and(|more| more.iter().any(|u| u == user)))
     });
     let mine = match levels["users"].get(user).and_then(Value::as_i64) {
         Some(level) => level,

@@ -203,19 +203,46 @@ fn pin_without_the_power_level_is_skipped_and_said_once() {
     assert!(pins(&t, &t.room).is_empty());
 }
 
-#[test]
-fn creator_whom_the_levels_do_not_list_pins() {
-    let mut t = T::new();
-    idle(&mut t);
+/// The bot made the main chat, of the room version `version`, and the
+/// power levels there do not list it.
+fn made_by_the_bot(t: &T, version: Option<&str>) {
     let levels = json!({"type": "m.room.power_levels", "state_key": "",
         "content": {"users": {OWNER: 100}, "state_default": 50}});
     let room = t.room.clone();
     let mut s = t.matrix.0.borrow_mut();
     s.state.insert(room.clone(), vec![levels]);
-    s.creators.insert(room, BOT.into());
-    drop(s);
-    status(&mut t, Some("Mine."));
-    assert_eq!(pins(&t, &t.room).len(), 1);
+    s.creators.insert(room.clone(), BOT.into());
+    if let Some(version) = version {
+        s.versions.insert(room, version.into());
+    }
+}
+
+#[test]
+fn creator_whom_the_levels_do_not_list_pins_from_room_version_12() {
+    for version in ["12", "13"] {
+        let mut t = T::new();
+        idle(&mut t);
+        made_by_the_bot(&t, Some(version));
+        status(&mut t, Some("Mine."));
+        assert_eq!(pins(&t, &t.room).len(), 1, "{version}");
+    }
+}
+
+#[test]
+fn creator_whom_the_levels_do_not_list_before_room_version_12_has_the_default() {
+    for version in [Some("11"), Some("org.example.12"), None] {
+        let mut t = T::new();
+        idle(&mut t);
+        made_by_the_bot(&t, version);
+        status(&mut t, Some("Mine."));
+        assert!(pins(&t, &t.room).is_empty(), "{version:?}");
+        assert!(
+            t.new_msgs()
+                .iter()
+                .any(|m| m.contains("pins need power level 50, and @herdr:example.org has 0")),
+            "{version:?}"
+        );
+    }
 }
 
 #[test]
