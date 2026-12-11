@@ -231,6 +231,11 @@ fn vote_for_an_agent_that_is_gone_ends_the_poll_and_says_so() {
     t.event_in(None, owner_vote("$v1", &poll, "1"));
     assert!(t.prompts().is_empty());
     assert_eq!(t.last_msg(), "repo-wA is gone; your vote was not sent.");
+    assert!(
+        t.log_lines()
+            .iter()
+            .any(|l| l == "poll of \"wA:p1\" closed: its agent is not running")
+    );
     assert_eq!(sent(&t, &t.room, END)[0].1["body"], "The poll is closed.");
     assert!(t.bot.state().polls.is_empty());
 }
@@ -383,4 +388,19 @@ fn agent_with_polls_off_posts_none() {
             .iter()
             .any(|l| l == "poll for \"wA:p1\" dropped: polls are off for this agent")
     );
+}
+
+#[test]
+fn vote_while_herdr_fails_keeps_the_poll_open_for_the_next_vote() {
+    let mut t = T::new();
+    idle(&mut t);
+    ask(&mut t);
+    let poll = poll_event(&t);
+    t.herdr.0.borrow_mut().fail = 1;
+    t.event_in(None, owner_vote("$v1", &poll, "1"));
+    assert!(t.prompts().is_empty());
+    assert_eq!(t.bot.state().polls.len(), 1);
+    assert!(sent(&t, &t.room, END).is_empty());
+    t.event_in(None, owner_vote("$v2", &poll, "2"));
+    assert_eq!(t.prompts(), ["Poll \"Which one?\": Blue"]);
 }

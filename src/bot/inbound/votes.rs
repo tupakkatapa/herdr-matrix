@@ -10,7 +10,8 @@ impl Bot {
     /// the own chat of the agent in `own_pane` or the main chat, ends it
     /// and goes to its agent as a note: `Poll "<question>": <option>`. A
     /// vote with no answer, or with an answer that is not an option, does
-    /// nothing. When the agent is gone, the chat says so quietly.
+    /// nothing. When the agent is gone, the chat says so quietly. While
+    /// herdr cannot list the agents, the poll stays open.
     pub(super) fn vote(
         &mut self,
         poll: &str,
@@ -36,14 +37,13 @@ impl Bot {
         else {
             return Ok(());
         };
+        let agents = self.agents()?;
         let post = self.state.polls.remove(at);
         self.save()?;
-        let agents = self.agents()?;
         let Some(a) = agents.iter().find(|a| self.status_owner(a) == post.owner) else {
             self.log(&format!(
-                "poll of \"{}\" {} dropped: it is not running",
-                post.owner,
-                Delivery::Vote
+                "poll of \"{}\" closed: its agent is not running",
+                post.owner
             ));
             self.end_poll(&post, CLOSED);
             let said = format!("**{}** is gone; your vote was not sent.", post.name);
