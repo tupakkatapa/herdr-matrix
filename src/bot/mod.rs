@@ -657,6 +657,9 @@ pub struct Bot {
     hooked: HashMap<String, hooks::Hooked>,
     /// The entries of wakes refused in this run, newest last, by queue
     wakes_refused: HashMap<PathBuf, Vec<crate::wake::Refused>>,
+    /// The failures in a row to read the next time of a repeating wake,
+    /// and when the last was, by id
+    wakes_failed: HashMap<String, (u32, f64)>,
     /// The last message of a turn that its hooks gave before the record
     /// had it, by pane, until the record shows it
     hook_said: HashMap<String, String>,
@@ -737,6 +740,7 @@ impl Bot {
             hooked: HashMap::new(),
             hook_said: HashMap::new(),
             wakes_refused: HashMap::new(),
+            wakes_failed: HashMap::new(),
             state,
         }
     }

@@ -14,6 +14,10 @@ use crate::wake::{self, LIST, List, REPEAT_MIN, Refused, Schedule, WAKES_MAX, Wa
 const LATE: Duration = Duration::from_mins(1);
 /// How long a wake waits for the one agent of its folder at most
 const WAIT_MAX: Duration = Duration::from_hours(24);
+/// The wait of a wake whose next time could not be read, after its first
+/// failure, and at most
+const WAKE_RETRY: Duration = Duration::from_mins(1);
+const WAKE_RETRY_MAX: Duration = Duration::from_hours(1);
 /// Refused entries a list keeps
 const REFUSED_KEPT: usize = 10;
 /// Characters of the id of a refused entry that a list shows at most
@@ -25,29 +29,22 @@ impl Bot {
     /// than `LATE`. A wake waits while not one of `agents` works in its
     /// folder, `WAIT_MAX` at most. A wake at a time then goes; a repeating
     /// one comes next at its first time after now, and `REPEAT_MIN` after
-    /// this time at the soonest. A wake of an agent that may set none
-    /// goes.
-    ///
-    /// # Errors
-    /// When the next time of a repeating wake cannot be read: it and the
-    /// wakes after it wait for the next try.
-    pub(super) fn fire_wakes(&mut self, agents: &[Agent]) -> Result<()> {
+    /// this time at the soonest. A repeating wake whose next time cannot
+    /// be read waits alone, as `wake_waits` says. A wake of an agent that
+    /// may set none goes.
+    pub(super) fn fire_wakes(&mut self, agents: &[Agent]) {
         if !self.wakes_due() {
-            return Ok(());
+            return;
         }
         let now = self.now();
-        let mut done = Ok(());
         let mut kept = Vec::new();
         for wake in std::mem::take(&mut self.state.wakes) {
-            if wake.next > now || done.is_err() {
-                kept.push(wake);
-                continue;
-            }
             let here = agents
                 .iter()
                 .filter(|a| a.cwd.as_deref().is_some_and(|cwd| same_dir(cwd, &wake.cwd)))
                 .count();
-            if here != 1 && now - wake.next <= WAIT_MAX.as_secs_f64() {
+            let waits = here != 1 && now - wake.next <= WAIT_MAX.as_secs_f64();
+            if wake.next > now || waits || self.wake_waits(&wake.id, now) {
                 kept.push(wake);
                 continue;
             }
@@ -56,20 +53,17 @@ impl Bot {
                 self.log(&format!("{of} dropped: wakes are off for its agent"));
                 continue;
             }
-            let next = match wake.schedule {
-                Schedule::At => None,
-                Schedule::Every => {
-                    let base = now.max(wake.next + REPEAT_MIN.as_secs_f64() - 1.0);
-                    match (self.deps.calendar)(&wake.calendar, base) {
-                        Ok(times) => times.first().copied(),
-                        Err(err) => {
-                            done = Err(err);
-                            kept.push(wake);
-                            continue;
-                        }
-                    }
+            let next = match self.next_wake(&wake, now) {
+                Ok(next) => next,
+                Err(err) => {
+                    self.log(&format!("error: wake {}: {err}", wake.id));
+                    let failed = self.wakes_failed.entry(wake.id.clone()).or_default();
+                    *failed = (failed.0.saturating_add(1), now);
+                    kept.push(wake);
+                    continue;
                 }
             };
+            self.wakes_failed.remove(&wake.id);
             let late = now - wake.next > LATE.as_secs_f64();
             self.queue_wake_prompt(&wake, now, late);
             if here == 1 {
@@ -82,9 +76,37 @@ impl Bot {
             }
         }
         self.state.wakes = kept;
-        self.save()?;
+        if let Err(err) = self.save() {
+            self.log(&format!("error: {err}"));
+        }
         self.write_wake_lists();
-        done
+    }
+
+    /// The next time of `wake` after it came at `now`; none for a wake at
+    /// a time.
+    ///
+    /// # Errors
+    /// When the next time of a repeating wake cannot be read.
+    fn next_wake(&self, wake: &Wake, now: f64) -> Result<Option<f64>> {
+        match wake.schedule {
+            Schedule::At => Ok(None),
+            Schedule::Every => {
+                let base = now.max(wake.next + REPEAT_MIN.as_secs_f64() - 1.0);
+                Ok((self.deps.calendar)(&wake.calendar, base)?.first().copied())
+            }
+        }
+    }
+
+    /// True while the wake `id`, whose next time could not be read, waits
+    /// at `now`: `WAKE_RETRY` after a failure, twice as long after each
+    /// next one, `WAKE_RETRY_MAX` at most.
+    fn wake_waits(&self, id: &str, now: f64) -> bool {
+        self.wakes_failed.get(id).is_some_and(|(failures, at)| {
+            let wait = WAKE_RETRY
+                .saturating_mul(1 << failures.saturating_sub(1).min(20))
+                .min(WAKE_RETRY_MAX);
+            !super::due(now, *at, wait)
+        })
     }
 
     /// Queues the prompt of `wake`, due at its `next`, for its agent; one
@@ -221,6 +243,7 @@ impl Bot {
                     .position(|w| w.id == id && same_dir(&w.cwd, &cwd))
                     .ok_or_else(|| format!("no wake {id}"))?;
                 self.state.wakes.remove(at);
+                self.wakes_failed.remove(&id);
                 self.log(&format!("{of} cancelled"));
                 return Ok(());
             }

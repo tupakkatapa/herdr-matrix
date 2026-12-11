@@ -75,7 +75,7 @@ impl Bot {
         }
         let agents = self.agents()?;
         self.take_wakes(&agents);
-        self.retry("wake", RETRY_MAX, |bot| bot.fire_wakes(&agents));
+        self.fire_wakes(&agents);
         let reactions = self.queued_reactions();
         self.local_reactions(reactions, &agents, again);
         let mut prompts = Vec::new();

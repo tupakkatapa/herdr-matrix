@@ -460,3 +460,39 @@ fn wake_without_its_agent_for_a_day_comes_once_late_and_is_logged() {
         "{log:?}"
     );
 }
+
+#[test]
+fn repeating_wake_whose_next_time_fails_waits_alone() {
+    let mut t = T::new();
+    agents(&mut t, &[("wA:p1", "/w/a"), ("wB:p1", "/w/b")]);
+    let wake = |id: &str, cwd: &str, calendar: &str| Wake {
+        id: id.into(),
+        cwd: cwd.into(),
+        schedule: Schedule::Every,
+        calendar: calendar.into(),
+        text: format!("From {id}."),
+        set: 0.0,
+        next: 1000.0,
+    };
+    t.bot.state_mut().wakes = vec![wake("w1", "/w/a", "broken"), wake("w2", "/w/b", "hourly")];
+    t.clear_log();
+    t.bot.local().expect("local");
+    let prompts = t.herdr.did("prompt");
+    assert_eq!(prompts.len(), 1, "{prompts:?}");
+    assert_eq!(prompts[0][2], "wB:p1");
+    let failed = "error: wake w1: broken: not a systemd calendar expression".to_owned();
+    assert_eq!(t.log_lines().iter().filter(|l| **l == failed).count(), 1);
+    t.advance(59.0);
+    t.bot.local().expect("local");
+    assert_eq!(t.log_lines().iter().filter(|l| **l == failed).count(), 1);
+    t.advance(1.0);
+    t.bot.local().expect("local");
+    assert_eq!(t.log_lines().iter().filter(|l| **l == failed).count(), 2);
+    t.advance(119.0);
+    t.bot.local().expect("local");
+    assert_eq!(t.log_lines().iter().filter(|l| **l == failed).count(), 2);
+    t.advance(1.0);
+    t.bot.local().expect("local");
+    assert_eq!(t.log_lines().iter().filter(|l| **l == failed).count(), 3);
+    assert_eq!(ids(&t.bot.state().wakes), ["w1", "w2"]);
+}
