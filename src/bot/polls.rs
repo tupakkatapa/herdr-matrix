@@ -12,7 +12,7 @@ use super::{Bot, MARK, STALE, due, same_dir};
 use crate::herdr::Agent;
 use crate::inbox::{self, PollEntry};
 use crate::matrix::{Api as _, As};
-use crate::state::PollPost;
+use crate::state::{PollEnd, PollPost};
 use crate::{Error, Result, wake};
 
 /// Options of a poll, at least and at most
@@ -200,7 +200,8 @@ impl Bot {
     fn post_poll(&mut self, a: &Agent, entry: &PollEntry) -> Result<bool> {
         let (question, options) = checked_poll(&entry.question, &entry.options)?;
         let owner = self.status_owner(a);
-        if self.state.polls.iter().filter(|p| p.owner == owner).count() >= OPEN_POLLS_MAX {
+        let open = |p: &&PollPost| p.owner == owner && p.ending.is_none();
+        if self.state.polls.iter().filter(open).count() >= OPEN_POLLS_MAX {
             return Err(Error::Refused(format!(
                 "the agent has {OPEN_POLLS_MAX} open polls"
             )));
@@ -235,22 +236,61 @@ impl Bot {
             options,
             at: self.now(),
             voted: None,
+            ending: None,
         });
         self.save()?;
         self.log(&format!("{} poll posted", a.pane_id));
         Ok(true)
     }
 
-    /// Ends the poll of the event `event` with `text`, and forgets it.
+    /// Ends the poll of the event `event` with `text`, then forgets it. An
+    /// end that Matrix fails for a while is tried again at each poll, as
+    /// `end_old_polls` does, until it is older than `STALE`.
     pub(super) fn close_poll(&mut self, event: &str, text: &str) {
-        let Some(at) = self.state.polls.iter().position(|p| p.event == event) else {
+        let now = self.now();
+        let Some(post) = self.state.polls.iter_mut().find(|p| p.event == event) else {
             return;
         };
-        let post = self.state.polls.remove(at);
+        if post.ending.is_none() {
+            post.ending = Some(PollEnd {
+                text: text.to_owned(),
+                since: now,
+            });
+        }
+        self.end_closing(event);
+    }
+
+    /// Sends the end of the closed poll of the event `event`, and forgets
+    /// the poll; one that fails for a while and is not older than `STALE`
+    /// stays for the next try.
+    fn end_closing(&mut self, event: &str) {
+        let Some(post) = self.state.polls.iter().find(|p| p.event == event).cloned() else {
+            return;
+        };
+        let Some(ending) = &post.ending else {
+            return;
+        };
+        if let Err(err) = self.send_end(&post, &ending.text) {
+            self.log(&format!("error: end of poll {event}: {err}"));
+            if err.transient() && !due(self.now(), ending.since, STALE) {
+                if let Err(err) = self.save() {
+                    self.log(&format!("error: {err}"));
+                }
+                return;
+            }
+        }
+        self.forget_polls(|p| p.event == event);
+    }
+
+    /// Forgets the polls that `gone` picks; while the state cannot be
+    /// saved, it keeps them.
+    fn forget_polls(&mut self, gone: impl Fn(&PollPost) -> bool) {
+        let before = self.state.polls.clone();
+        self.state.polls.retain(|p| !gone(p));
         if let Err(err) = self.save() {
             self.log(&format!("error: {err}"));
+            self.state.polls = before;
         }
-        self.end_poll(&post, text);
     }
 
     /// Lets the poll of the event `event` take a vote again.
@@ -264,9 +304,12 @@ impl Bot {
         }
     }
 
-    /// Ends the poll `post`, which the bot no longer keeps, with `text` as
-    /// what clients without polls show. A failure is logged.
-    pub(super) fn end_poll(&mut self, post: &PollPost, text: &str) {
+    /// Sends the end of the poll `post`, with `text` as what clients
+    /// without polls show.
+    ///
+    /// # Errors
+    /// When Matrix fails.
+    fn send_end(&mut self, post: &PollPost, text: &str) -> Result<()> {
         let by = post.user.as_deref().map_or(As::Bot, As::User);
         let content = json!({
             "m.relates_to": {"rel_type": "m.reference", "event_id": post.event},
@@ -277,50 +320,55 @@ impl Bot {
         });
         let key = format!("poll end {}", post.event);
         let room = &post.room;
-        if let Err(err) = self.send_once(&key, |bot, txn| {
+        self.send_once(&key, |bot, txn| {
             bot.matrix.send_event(room, by, END, txn, &content)
-        }) {
-            self.log(&format!("error: end of poll {}: {err}", post.event));
-        }
+        })?;
+        Ok(())
     }
 
-    /// Ends each poll in `room`, as of a chat that ends, and forgets it.
+    /// Ends each poll in `room`, as of a chat that ends, and forgets it,
+    /// also when the end fails.
     pub(super) fn end_room_polls(&mut self, room: &str) {
-        let (gone, kept): (Vec<PollPost>, Vec<PollPost>) = std::mem::take(&mut self.state.polls)
-            .into_iter()
-            .partition(|p| p.room == room);
-        self.state.polls = kept;
-        if gone.is_empty() {
-            return;
-        }
-        if let Err(err) = self.save() {
-            self.log(&format!("error: {err}"));
-        }
-        for post in gone {
-            self.end_poll(&post, CLOSED);
+        let gone: Vec<PollPost> = self
+            .state
+            .polls
+            .iter()
+            .filter(|p| p.room == room)
+            .cloned()
+            .collect();
+        for post in &gone {
+            if let Err(err) = self.send_end(post, CLOSED) {
+                self.log(&format!("error: end of poll {}: {err}", post.event));
+            }
             self.log(&format!(
                 "poll of \"{}\" closed: its chat ended",
                 post.owner
             ));
         }
+        if !gone.is_empty() {
+            self.forget_polls(|p| p.room == room);
+        }
     }
 
-    /// Ends each poll open longer than `OPEN_MAX` at `now`.
+    /// Closes each poll open longer than `OPEN_MAX` at `now`, and tries
+    /// again each end that failed.
     pub(super) fn end_old_polls(&mut self, now: f64) {
-        let old = |p: &PollPost| now - p.at > OPEN_MAX.as_secs_f64();
-        if !self.state.polls.iter().any(old) {
-            return;
-        }
-        let (gone, open): (Vec<PollPost>, Vec<PollPost>) = std::mem::take(&mut self.state.polls)
-            .into_iter()
-            .partition(old);
-        self.state.polls = open;
-        if let Err(err) = self.save() {
-            self.log(&format!("error: {err}"));
-        }
-        for post in gone {
-            self.end_poll(&post, CLOSED);
-            self.log(&format!("poll of \"{}\" closed: it is old", post.owner));
+        let due_now: Vec<(String, bool)> = self
+            .state
+            .polls
+            .iter()
+            .filter(|p| p.ending.is_some() || now - p.at > OPEN_MAX.as_secs_f64())
+            .map(|p| (p.event.clone(), p.ending.is_some()))
+            .collect();
+        for (event, closing) in due_now {
+            if closing {
+                self.end_closing(&event);
+                continue;
+            }
+            if let Some(post) = self.state.polls.iter().find(|p| p.event == event) {
+                self.log(&format!("poll of \"{}\" closed: it is old", post.owner));
+            }
+            self.close_poll(&event, CLOSED);
         }
     }
 }

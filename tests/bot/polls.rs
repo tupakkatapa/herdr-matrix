@@ -608,3 +608,59 @@ fn poll_whose_post_fails_for_a_while_is_tried_again_until_it_is_stale() {
     assert_eq!(t.bot.state().polls.len(), 1);
     assert_eq!(fs::read_dir(t.polls()).expect("list").count(), 0);
 }
+
+#[test]
+fn end_that_fails_for_a_while_is_tried_again_at_the_next_poll() {
+    let mut t = T::new();
+    idle(&mut t);
+    ask(&mut t);
+    let poll = poll_event(&t);
+    t.matrix.0.borrow_mut().fail_send = 1;
+    t.event_in(None, owner_vote("$v1", &poll, "1"));
+    assert!(sent(&t, &t.room, END).is_empty());
+    assert_eq!(t.bot.state().polls.len(), 1);
+    t.event_in(None, owner_vote("$v2", &poll, "2"));
+    assert_eq!(t.prompts(), ["Poll \"Which one?\": Red"]);
+    t.poll();
+    assert_eq!(
+        sent(&t, &t.room, END)[0].1["body"],
+        "The poll is closed. Answer: Red"
+    );
+    assert!(t.bot.state().polls.is_empty());
+}
+
+#[test]
+fn end_that_keeps_failing_is_dropped_once_it_is_stale() {
+    let mut t = T::new();
+    idle(&mut t);
+    ask(&mut t);
+    let poll = poll_event(&t);
+    t.matrix.0.borrow_mut().fail_send = 1000;
+    t.event_in(None, owner_vote("$v1", &poll, "1"));
+    t.poll();
+    assert_eq!(t.bot.state().polls.len(), 1);
+    t.advance(601.0);
+    t.poll();
+    assert!(t.bot.state().polls.is_empty());
+    assert!(
+        t.log_lines()
+            .iter()
+            .any(|l| l.starts_with(&format!("error: end of poll {poll}: ")))
+    );
+}
+
+#[test]
+fn closed_poll_stays_while_the_state_cannot_be_saved() {
+    let mut t = T::new();
+    idle(&mut t);
+    ask(&mut t);
+    let mut tmp = t.state_path().into_os_string();
+    tmp.push(".tmp");
+    fs::create_dir(&tmp).expect("mkdir");
+    t.advance(7.0 * 86400.0 + 1.0);
+    t.poll();
+    assert_eq!(t.bot.state().polls.len(), 1);
+    fs::remove_dir(&tmp).expect("rmdir");
+    t.poll();
+    assert!(t.bot.state().polls.is_empty());
+}

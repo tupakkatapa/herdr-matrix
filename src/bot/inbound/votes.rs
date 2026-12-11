@@ -24,12 +24,9 @@ impl Bot {
     ) -> Result<()> {
         let chat = own_pane.and_then(|p| self.state.own_chats.get(p)).cloned();
         let (room, _) = self.room(chat.as_ref())?;
-        let Some(at) = self
-            .state
-            .polls
-            .iter()
-            .position(|p| p.event == poll && p.room == room && p.voted.is_none())
-        else {
+        let Some(at) = self.state.polls.iter().position(|p| {
+            p.event == poll && p.room == room && p.voted.is_none() && p.ending.is_none()
+        }) else {
             return Ok(());
         };
         let post = self.state.polls[at].clone();
@@ -112,7 +109,7 @@ impl Bot {
             .state
             .polls
             .iter()
-            .filter(|p| p.voted.is_some())
+            .filter(|p| p.voted.is_some() && p.ending.is_none())
             .filter(|p| {
                 !self
                     .held_notes

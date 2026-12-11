@@ -310,6 +310,19 @@ pub struct PollPost {
     /// agent
     #[serde(skip_serializing_if = "Option::is_none")]
     pub voted: Option<String>,
+    /// The end of the poll, once the bot closed it, until the homeserver
+    /// took it
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ending: Option<PollEnd>,
+}
+
+/// The end of a poll that the bot sends: its text, and when the bot first
+/// tried it, in seconds since the epoch.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PollEnd {
+    pub text: String,
+    pub since: f64,
 }
 
 /// A prompt whose answer the bot waits for.
