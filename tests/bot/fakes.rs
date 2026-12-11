@@ -16,6 +16,7 @@ use herdr_matrix::kind::Turn;
 use herdr_matrix::matrix::{Api as _, As, Matrix, Source, SyncJob, Synced, Syncs, eventful, quote};
 use herdr_matrix::state::{Away, Store};
 use herdr_matrix::voice::{Audio, Heard, Runs};
+use herdr_matrix::wake::utc;
 use herdr_matrix::worker::Jobs;
 use herdr_matrix::{Error, Result};
 use indexmap::IndexMap;
@@ -23,6 +24,26 @@ use serde_json::{Value, json};
 
 pub const OWNER: &str = "@alice:example.org";
 pub const BOT: &str = "@herdr:example.org";
+
+/// The next two times of a calendar expression after `base`, as
+/// systemd-analyze gives them: `hourly` and `minutely` at each full hour or
+/// minute, `@<seconds>` once at that time; another is refused.
+pub fn calendar(expression: &str, base: f64) -> Result<Vec<f64>> {
+    let step = match expression {
+        "hourly" => 3600.0,
+        "minutely" => 60.0,
+        _ => {
+            return match expression.strip_prefix('@').map(str::parse::<f64>) {
+                Some(Ok(at)) => Ok(Some(at).filter(|at| *at > base).into_iter().collect()),
+                _ => Err(Error::Refused(format!(
+                    "{expression}: not a systemd calendar expression"
+                ))),
+            };
+        }
+    };
+    let next = (base / step).floor() * step + step;
+    Ok(vec![next, next + step])
+}
 
 pub fn fruit() -> Value {
     json!([{"question": "Pick a fruit?", "header": "Fruit", "multiSelect": false,
@@ -1211,6 +1232,9 @@ impl T {
                 uploads: Some(self.uploads()),
                 reactions: Some(self.reactions()),
                 events: Some(self.events()),
+                wakes: Some(self.wakes()),
+                calendar: Box::new(calendar),
+                local_times: Box::new(|times| times.iter().map(|t| utc(*t)).collect()),
                 agents: Vec::new(),
                 calls: None,
                 music: None,
@@ -1529,6 +1553,10 @@ impl T {
             at: self.now(),
         };
         herdr_matrix::inbox::queue_reaction(&self.reactions(), &reaction).expect("queued");
+    }
+
+    pub fn wakes(&self) -> std::path::PathBuf {
+        self.dir.path().join("wakes")
     }
 
     pub fn events(&self) -> std::path::PathBuf {

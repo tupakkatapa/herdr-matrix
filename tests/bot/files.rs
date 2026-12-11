@@ -516,6 +516,7 @@ fn old_files_are_removed_hourly() {
             files: sandbox.clone(),
             reactions: None,
             events: None,
+            wakes: None,
         }),
         ..herdr_matrix::bot::AgentSettings::default()
     }];

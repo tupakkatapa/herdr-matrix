@@ -14,6 +14,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest as _, Sha256};
 
 use crate::Result;
+use crate::wake::Wake;
 
 /// Away is on while the owner is not at the desk: every agent that stops
 /// or waits posts in the chat. The file holds `afk` or `auto`.
@@ -180,6 +181,9 @@ pub struct State {
     /// The calls the bot is in, for a start after a crash to end
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub calls: Vec<Call>,
+    /// The wakes the agents set, in the order they came
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub wakes: Vec<Wake>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -755,6 +759,24 @@ mod tests {
         for key in ["delivered", "delivered_rooms", "reactions", "choices"] {
             assert_eq!(again[key], saved[key], "{key}");
         }
+    }
+
+    #[test]
+    fn wakes_are_kept_and_left_out_while_empty() {
+        let state: State =
+            serde_json::from_value(serde_json::json!({"since": "s"})).expect("a state");
+        assert!(state.wakes.is_empty());
+        let saved = serde_json::to_value(&state).expect("JSON");
+        assert!(saved.get("wakes").is_none(), "{saved}");
+        let wake = serde_json::json!({"id": "a", "cwd": "/w/a", "schedule": "every",
+            "calendar": "hourly", "text": "Check.", "set": 1.0, "next": 3600.0});
+        let state: State =
+            serde_json::from_value(serde_json::json!({"wakes": [wake]})).expect("a state");
+        assert_eq!(state.wakes[0].schedule, crate::wake::Schedule::Every);
+        assert_eq!(
+            serde_json::to_value(&state).expect("JSON")["wakes"][0],
+            wake
+        );
     }
 
     #[test]

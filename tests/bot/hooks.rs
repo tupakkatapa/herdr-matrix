@@ -419,6 +419,7 @@ fn confine(t: &mut T) -> (String, PathBuf) {
             files: t.files().join("agents/nora"),
             reactions: None,
             events: Some(own.clone()),
+            wakes: None,
         }),
         ..AgentSettings::default()
     }];

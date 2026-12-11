@@ -1,5 +1,5 @@
-//! Prompts, files, reactions and hook events from the machine for the
-//! running bot: one JSON file each in a private directory, taken in the
+//! Prompts, files, reactions, wakes and hook events from the machine for
+//! the running bot: one JSON file each in a private directory, taken in the
 //! order they came.
 
 use std::ffi::OsString;
@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::files::{FILE_TTL, open_inside, private_dir, purge, random_name};
+use crate::wake::Schedule;
 use crate::{Error, Result};
 
 /// Bytes of an entry at most; the rest of a longer one is not read
@@ -27,6 +28,8 @@ const NAME_MAX: usize = 255;
 const QUEUE_MAX: usize = 1000;
 /// Hook events taken from a queue at once; the rest wait for the next take
 const EVENTS_TAKEN: usize = 20;
+/// Wakes taken from a queue at once; the rest wait for the next take
+const WAKES_TAKEN: usize = 5;
 /// The hooks of Claude Code whose events the bot takes
 pub const HOOKS: [&str; 3] = ["UserPromptSubmit", "Stop", "StopFailure"];
 /// Characters of the id of a prompt at most
@@ -70,6 +73,30 @@ pub struct Reaction {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<String>,
     pub at: f64,
+}
+
+/// A wake that the agent in `pane` sets or cancels; `at` is in seconds
+/// since the epoch.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WakeEntry {
+    pub pane: String,
+    pub id: String,
+    #[serde(flatten)]
+    pub ask: WakeAsk,
+    pub at: f64,
+}
+
+/// What an entry of a wake asks: a wake by the calendar expression
+/// `calendar` with its text, or the cancel of the wake of its id.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "do", rename_all = "lowercase")]
+pub enum WakeAsk {
+    Set {
+        schedule: Schedule,
+        calendar: String,
+        text: String,
+    },
+    Cancel,
 }
 
 /// What a hook of Claude Code in `pane` reported: `event`, one of `HOOKS`;
@@ -141,6 +168,24 @@ pub fn queue(dir: &Path, prompt: &Prompt) -> Result<PathBuf> {
 /// When `dir` is not private or the file cannot be written.
 pub fn queue_reaction(dir: &Path, reaction: &Reaction) -> Result<PathBuf> {
     enqueue(dir, reaction.at, reaction)
+}
+
+/// Queues a wake in `dir`, a private directory; the path of its file.
+///
+/// # Errors
+/// When `dir` is not private or the file cannot be written.
+pub fn queue_wake(dir: &Path, wake: &WakeEntry) -> Result<PathBuf> {
+    enqueue(dir, wake.at, wake)
+}
+
+/// Writes `entry` as the file `name` in `dir`, a private directory, whole
+/// or not at all. A symlink in its place is replaced, not followed.
+///
+/// # Errors
+/// When `dir` is not private or the file cannot be written.
+pub fn write(dir: &Path, name: &str, entry: &impl Serialize) -> Result<()> {
+    private_dir(dir)?;
+    place(dir, &dir.join(name), entry)
 }
 
 /// Queues a hook event in `dir`, a private directory; the path of its
@@ -261,6 +306,22 @@ pub fn take_reactions(dir: &Path, now: f64, log: &dyn Fn(&str)) -> Result<Vec<Re
         .map(|(mut reaction, _): (Reaction, PathBuf)| {
             reaction.at = reaction.at.min(now);
             reaction
+        })
+        .collect())
+}
+
+/// The oldest `WAKES_TAKEN` wakes queued in `dir`, oldest first, each
+/// with its time no later than `now`, and removed before it is returned.
+/// `now` is in seconds since the epoch.
+///
+/// # Errors
+/// When `dir` is not private or cannot be read.
+pub fn take_wakes(dir: &Path, now: f64, log: &dyn Fn(&str)) -> Result<Vec<WakeEntry>> {
+    Ok(take_all(dir, "wake", WAKES_TAKEN, log)?
+        .into_iter()
+        .map(|(mut wake, _): (WakeEntry, PathBuf)| {
+            wake.at = wake.at.min(now);
+            wake
         })
         .collect())
 }
@@ -603,6 +664,64 @@ mod tests {
         let none = dir.path().join("none");
         assert!(
             take_reactions(&none, 1000.0, &log)
+                .expect("take")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn queued_wakes_are_taken_five_at_a_time_and_keep_their_ask() {
+        let dir = TempDir::new();
+        let queue = dir.path().join("wakes");
+        let wake = |at: f64| WakeEntry {
+            pane: "w1:p1".into(),
+            id: format!("w{at}"),
+            ask: if at > 1005.0 {
+                WakeAsk::Cancel
+            } else {
+                WakeAsk::Set {
+                    schedule: Schedule::Every,
+                    calendar: "hourly".into(),
+                    text: "Check.".into(),
+                }
+            },
+            at,
+        };
+        for i in 0..7 {
+            queue_wake(&queue, &wake(1000.0 + f64::from(i))).expect("queue");
+        }
+        let first = take_wakes(&queue, 1002.5, &|_| {}).expect("take");
+        assert_eq!(first.len(), 5);
+        assert_eq!(first[0], wake(1000.0));
+        assert!((first[4].at - 1002.5).abs() < f64::EPSILON);
+        let rest = take_wakes(&queue, 2000.0, &|_| {}).expect("take");
+        assert_eq!(rest, [wake(1005.0), wake(1006.0)]);
+        let entry: Value = serde_json::to_value(wake(1006.0)).expect("JSON");
+        assert_eq!(entry["do"], "cancel");
+        let entry: Value = serde_json::to_value(wake(1000.0)).expect("JSON");
+        assert_eq!(
+            (&entry["do"], &entry["schedule"]),
+            (&"set".into(), &"every".into())
+        );
+    }
+
+    #[test]
+    fn written_file_replaces_a_symlink_and_is_no_entry() {
+        let dir = TempDir::new();
+        let queue = dir.path().join("wakes");
+        private_dir(&queue).expect("mkdir");
+        let target = dir.path().join("target");
+        fs::write(&target, "kept").expect("write");
+        std::os::unix::fs::symlink(&target, queue.join("wakes.list")).expect("symlink");
+        write(&queue, "wakes.list", &serde_json::json!({"wakes": []})).expect("write");
+        assert_eq!(fs::read_to_string(&target).expect("read"), "kept");
+        assert_eq!(
+            fs::read_to_string(queue.join("wakes.list")).expect("read"),
+            r#"{"wakes":[]}"#
+        );
+        assert!(!queued(&queue));
+        assert!(
+            take_wakes(&queue, 1000.0, &|_| {})
                 .expect("take")
                 .is_empty()
         );

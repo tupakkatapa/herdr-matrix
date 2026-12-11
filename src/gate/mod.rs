@@ -13,8 +13,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 
 pub use self::args::{USAGE, parse};
-pub(crate) use self::time::civil;
 use self::time::time;
+pub(crate) use self::time::{civil, days};
 use crate::app::{credential, safe_url};
 use crate::files::random_name;
 use crate::matrix::{Api as _, As, DEFAULT_TIMEOUT, Http, Matrix, member, present, quote};

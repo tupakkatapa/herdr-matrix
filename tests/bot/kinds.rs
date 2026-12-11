@@ -222,6 +222,7 @@ fn confine(t: &mut T) -> PathBuf {
             files: t.files().join("agents/nora"),
             reactions: None,
             events: None,
+            wakes: None,
         }),
         ..AgentSettings::default()
     }];
@@ -497,6 +498,7 @@ fn confined_opencode_turn_comes_from_its_data_directory() {
             files: t.files().join("agents/nora"),
             reactions: None,
             events: None,
+            wakes: None,
         }),
         ..AgentSettings::default()
     }];

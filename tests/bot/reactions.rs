@@ -626,6 +626,7 @@ fn confine(t: &mut T) -> std::path::PathBuf {
             files: t.files().join("agents/nora"),
             reactions: Some(own.clone()),
             events: None,
+            wakes: None,
         }),
         ..AgentSettings::default()
     }];

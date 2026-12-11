@@ -11,6 +11,7 @@ mod own_chats;
 mod poll;
 mod record;
 mod route;
+mod wakes;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
@@ -108,6 +109,10 @@ pub type Transcript = (Result<(Heard, Runs)>, f64);
 pub type MusicMade = Result<(PathBuf, u64)>;
 /// What an agent did since the last prompt, read from its own record
 pub type Answer = Box<dyn FnMut(&kind::Ask) -> kind::Read>;
+/// The next two times of a calendar expression after a time
+pub type Calendar = Box<dyn Fn(&str, f64) -> Result<Vec<f64>>>;
+/// Times as the clock of this machine shows them
+pub type LocalTimes = Box<dyn Fn(&[f64]) -> Vec<String>>;
 
 /// How the own chat of the agent working in `cwd` looks; each unset part
 /// is as for any agent.
@@ -131,6 +136,9 @@ pub struct AgentSettings {
     /// The settings of Claude Code with the hooks that report its turns,
     /// which `!new` and the autostart pass it
     pub hooks: Option<PathBuf>,
+    /// `herdr-matrix wake` of an agent without a sandbox: off with `false`.
+    /// A confined agent has it with `sandbox.wakes` alone.
+    pub wakes: Option<bool>,
 }
 
 /// The keyword of an agent: as the owner says it, and the file of its
@@ -158,6 +166,9 @@ pub struct Sandbox {
     /// Its queue of `herdr-matrix hook`, with hooks
     #[serde(default)]
     pub events: Option<PathBuf>,
+    /// Its queue of `herdr-matrix wake`, when it may set wakes
+    #[serde(default)]
+    pub wakes: Option<PathBuf>,
 }
 
 /// What the bot works with; the tests swap each part.
@@ -205,6 +216,13 @@ pub struct Deps {
     /// Where `herdr-matrix hook` queues the events of the hooks of the
     /// agents
     pub events: Option<PathBuf>,
+    /// Where `herdr-matrix wake` queues the wakes of the agents
+    pub wakes: Option<PathBuf>,
+    /// The next two times of a calendar expression after a time, in seconds
+    /// since the epoch
+    pub calendar: Calendar,
+    /// Times as the clock of this machine shows them
+    pub local_times: LocalTimes,
     pub agents: Vec<AgentSettings>,
     /// Calls the owner starts, which the bot joins; none leaves them alone
     pub calls: Option<crate::helper::Calls>,
@@ -248,6 +266,9 @@ impl Default for Deps {
             uploads: None,
             reactions: None,
             events: None,
+            wakes: None,
+            calendar: Box::new(crate::wake::times),
+            local_times: Box::new(crate::wake::local),
             agents: Vec::new(),
             calls: None,
             music: None,
@@ -634,6 +655,8 @@ pub struct Bot {
     rtc: call::Rtc,
     /// What the hooks reported of the turns of the chat under way, by pane
     hooked: HashMap<String, hooks::Hooked>,
+    /// The entries of wakes refused in this run, newest last, by queue
+    wakes_refused: HashMap<PathBuf, Vec<crate::wake::Refused>>,
     /// The last message of a turn that its hooks gave before the record
     /// had it, by pane, until the record shows it
     hook_said: HashMap<String, String>,
@@ -713,6 +736,7 @@ impl Bot {
             rtc: call::Rtc::default(),
             hooked: HashMap::new(),
             hook_said: HashMap::new(),
+            wakes_refused: HashMap::new(),
             state,
         }
     }

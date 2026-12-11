@@ -16,10 +16,11 @@ use crate::bot::{
 };
 use crate::commands::emoji;
 use crate::helper::{self, Calls};
-use crate::inbox::{self, HookEvent, Prompt, Reaction, Upload};
+use crate::inbox::{self, HookEvent, Prompt, Reaction, Upload, WakeAsk, WakeEntry};
 use crate::matrix::{Api as _, As, Http, SyncThreads, post_json};
 use crate::state::Store;
 use crate::voice::{self, Hearing, Speaker, Speaking, Transcriber, Warm};
+use crate::wake::{self, Schedule};
 use crate::worker::{Jobs, Worker};
 use crate::{Error, Result};
 
@@ -483,6 +484,7 @@ pub fn from_env(env: &dyn Fn(&str) -> Option<String>, wake: &Sender<()>) -> Resu
         uploads: Some(s.files.join("uploads")),
         reactions: Some(s.files.join("reactions")),
         events: Some(s.files.join("events")),
+        wakes: Some(s.files.join("wakes")),
         files: s.files,
         name: Some(s.name),
         avatar: s.avatar,
@@ -837,6 +839,126 @@ pub fn queue_reaction(
             at,
         },
     )
+}
+
+/// What `herdr-matrix wake` asks: a wake at the next time of a calendar
+/// expression, or at each, with its text; the list of the wakes; or the
+/// cancel of the wake of an id.
+#[derive(Clone, Copy, Debug)]
+pub enum WakeCommand<'a> {
+    Set(Schedule, &'a str, &'a str),
+    List,
+    Cancel(&'a str),
+}
+
+/// Does what `herdr-matrix wake` asks of the running bot, for the agent in
+/// the pane `HERDR_PANE_ID` names. In a confined agent's sandbox,
+/// `HERDR_MATRIX_WAKES` is the agent's own queue, which names the agent.
+/// A wake or a cancel goes to the queue; the bot takes it at its next
+/// poll. What to say.
+///
+/// # Errors
+/// When the calendar expression or the text cannot be a wake, as far as
+/// systemd-analyze here tells; when neither `HERDR_MATRIX_WAKES` nor
+/// `HERDR_PANE_ID` is set; when neither `XDG_CACHE_HOME` nor `HOME` is set;
+/// or when the entry cannot be written or the list cannot be read.
+pub fn wake(env: &dyn Fn(&str) -> Option<String>, command: WakeCommand) -> Result<String> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64());
+    if let WakeCommand::Set(schedule, calendar, text) = command {
+        // The bot checks again: a systemd-analyze that is not here checks
+        // nothing
+        match wake::check(schedule, calendar, text, &wake::times, now) {
+            Err(Error::Io(_) | Error::Tool(_)) | Ok(_) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    let (own, pane) = queue_owner(env, "HERDR_MATRIX_WAKES", "wake")?;
+    let shared = own.is_none();
+    let dir = match own {
+        Some(dir) => dir,
+        None => need_files_dir(env)?.join("wakes"),
+    };
+    let (id, ask) = match command {
+        WakeCommand::List => return wake_list(&dir, shared),
+        WakeCommand::Cancel(id) => (id.to_owned(), WakeAsk::Cancel),
+        WakeCommand::Set(schedule, calendar, text) => (
+            wake::new_id(),
+            WakeAsk::Set {
+                schedule,
+                calendar: calendar.to_owned(),
+                text: text.to_owned(),
+            },
+        ),
+    };
+    let set = matches!(ask, WakeAsk::Set { .. });
+    inbox::queue_wake(
+        &dir,
+        &WakeEntry {
+            pane,
+            id: id.clone(),
+            ask,
+            at: now,
+        },
+    )?;
+    Ok(if set {
+        format!(
+            "Wake {id} queued. The bot sets it within a few seconds: `herdr-matrix wake list` shows it then."
+        )
+    } else {
+        format!(
+            "Cancel of wake {id} queued. `herdr-matrix wake list` shows the wakes after the bot takes it."
+        )
+    })
+}
+
+/// The wakes and the refused entries that the list in `dir` holds, a line
+/// each. Of a `shared` list, the wakes of the deepest folder that holds
+/// the working directory, else all with their folders.
+///
+/// # Errors
+/// When the list cannot be read.
+fn wake_list(dir: &Path, shared: bool) -> Result<String> {
+    let list: wake::List = match fs::read(dir.join(wake::LIST)) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => wake::List::default(),
+        read => serde_json::from_slice(&read?)?,
+    };
+    let here = std::env::current_dir().unwrap_or_default();
+    let own = list
+        .wakes
+        .iter()
+        .map(|w| Path::new(&w.cwd))
+        .filter(|cwd| here.starts_with(cwd))
+        .max_by_key(|cwd| cwd.components().count());
+    let wakes: Vec<&wake::Wake> = list
+        .wakes
+        .iter()
+        .filter(|w| !shared || own.is_none_or(|own| Path::new(&w.cwd) == own))
+        .collect();
+    let times = wake::local(&wakes.iter().map(|w| w.next).collect::<Vec<_>>());
+    let mut lines: Vec<String> = wakes
+        .iter()
+        .zip(times)
+        .map(|(w, next)| {
+            let folder = if shared && own.is_none() {
+                format!(" in {}", w.cwd)
+            } else {
+                String::new()
+            };
+            let (id, how, calendar, text) = (&w.id, w.schedule.word(), &w.calendar, &w.text);
+            format!("{id}: {how} {calendar}, next {next}{folder}: {text}")
+        })
+        .collect();
+    if lines.is_empty() {
+        lines.push("No wakes.".into());
+    }
+    lines.extend(
+        list.refused
+            .iter()
+            .map(|r| format!("Refused {}: {}", r.id, r.why)),
+    );
+    Ok(lines.join("\n"))
 }
 
 /// Queues the event of a hook of Claude Code for the running bot, from
@@ -1617,6 +1739,7 @@ mod tests {
                 files: "/c/agents/nora".into(),
                 reactions: None,
                 events: None,
+                wakes: None,
             })
         );
         assert_eq!(s.agents[0].hooks, None);
@@ -1661,6 +1784,38 @@ mod tests {
         assert_eq!(
             bot.deps().reactions.as_deref(),
             Some(dir.path().join(".cache/herdr-matrix/reactions").as_path())
+        );
+    }
+
+    #[test]
+    fn agent_sets_wakes_through_its_own_queue_or_the_shared_one() {
+        let dir = TempDir::new();
+        let file = dir.path().join("agents.json");
+        fs::write(
+            &file,
+            r#"[{"cwd": "/w/n", "sandbox": {"id": "nora", "state": "/s", "uploads": "/u",
+                 "files": "/f", "wakes": "/c/wakes/nora"}},
+                {"cwd": "/w/q", "wakes": false},
+                {"cwd": "/w/r"}]"#,
+        )
+        .expect("write");
+        let env = env(
+            dir.path(),
+            &[("HERDR_MATRIX_AGENTS", file.display().to_string())],
+        );
+        let bot = from_env(&|k| env.get(k).cloned(), &std::sync::mpsc::channel().0).expect("bot");
+        let agents = &bot.deps().agents;
+        assert_eq!(
+            agents[0].sandbox.as_ref().and_then(|s| s.wakes.as_deref()),
+            Some(Path::new("/c/wakes/nora"))
+        );
+        assert_eq!(
+            agents.iter().map(|a| a.wakes).collect::<Vec<_>>(),
+            [None, Some(false), None]
+        );
+        assert_eq!(
+            bot.deps().wakes.as_deref(),
+            Some(dir.path().join(".cache/herdr-matrix/wakes").as_path())
         );
     }
 

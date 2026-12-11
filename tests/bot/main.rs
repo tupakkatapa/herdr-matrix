@@ -21,3 +21,4 @@ mod syncs;
 mod testutil;
 mod threads;
 mod voice;
+mod wakes;

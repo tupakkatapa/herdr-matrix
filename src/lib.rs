@@ -22,6 +22,7 @@ pub mod state;
 #[cfg(test)]
 mod testutil;
 pub mod voice;
+pub mod wake;
 pub mod worker;
 
 pub use error::{Error, Result};

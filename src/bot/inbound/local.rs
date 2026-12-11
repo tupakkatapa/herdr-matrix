@@ -1,5 +1,5 @@
-//! What the agents queue on the machine: prompts, files to post and
-//! reactions to put, from the CLI or a confined agent.
+//! What the agents queue on the machine: prompts, files to post,
+//! reactions to put and wakes, from the CLI or a confined agent.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -32,12 +32,13 @@ const UPLOAD_RETRY: Duration = Duration::from_mins(1);
 const REACT_AGAIN: &str = "react again";
 
 impl Bot {
-    /// Hands the prompts `herdr-matrix prompt` queued to their agents,
-    /// posts the files `herdr-matrix send` queued, and puts the reactions
-    /// `herdr-matrix react` queued. Nothing is taken while herdr cannot list
-    /// the agents. A prompt herdr failed to send, and a file the homeserver
-    /// failed to take, is queued again; a reaction it failed to take is
-    /// kept for the next take. While prompts wait for their agents, the
+    /// Hands the prompts `herdr-matrix prompt` queued to their agents, and
+    /// those of the wakes that came, posts the files `herdr-matrix send`
+    /// queued, puts the reactions `herdr-matrix react` queued, and sets
+    /// the wakes `herdr-matrix wake` queued. Nothing is taken while herdr
+    /// cannot list the agents. A prompt herdr failed to send, and a file
+    /// the homeserver failed to take, is queued again; a reaction it failed
+    /// to take is kept for the next take. While prompts wait for their agents, the
     /// prompts are taken once in `POLL_EVERY`. First, puts again the numbers
     /// of open choices the homeserver failed to take.
     ///
@@ -47,6 +48,7 @@ impl Bot {
     pub fn local(&mut self) -> Result<()> {
         self.begin();
         self.put_numbers_again();
+        self.retry("wake", RETRY_MAX, Self::fire_wakes);
         let now = self.now();
         let take_prompts = self.waiting_prompts.is_empty()
             || self.prompts_taken.is_none_or(|at| due(now, at, POLL_EVERY));
@@ -64,10 +66,15 @@ impl Bot {
         let failed = !self.failed_reactions.is_empty() || !self.failed_redactions.is_empty();
         let again = failed && !self.waits(REACT_AGAIN, RETRY_MAX);
         let kept = take_prompts && !self.unqueued.is_empty();
-        if !again && !kept && !queues.into_iter().any(|dir| inbox::queued(dir)) {
+        if !again
+            && !kept
+            && !queues.into_iter().any(|dir| inbox::queued(dir))
+            && !self.wakes_queued()
+        {
             return Ok(());
         }
         let agents = self.agents()?;
+        self.take_wakes(&agents);
         let reactions = self.queued_reactions();
         self.local_reactions(reactions, &agents, again);
         let mut prompts = Vec::new();

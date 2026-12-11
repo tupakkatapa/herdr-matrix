@@ -82,6 +82,8 @@
               sqlite
               ffmpeg-headless
             ];
+            # As the package builds it: `herdr-matrix wake` reads calendar expressions with it
+            HERDR_MATRIX_SYSTEMD_ANALYZE = "${pkgs.systemd}/bin/systemd-analyze";
             shellHook = config.pre-commit.installationScript;
           };
 
