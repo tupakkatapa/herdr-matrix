@@ -914,7 +914,7 @@ herdr-matrix status --clear
 
 - The first status posts a notice, `<name> status: <text>`, in the agent's own chat, else in the main chat, and pins it. The pins already there stay.
 - Each next status edits that notice in place. The default push rules of Matrix do not notify on an edit (`.m.rule.suppress_edits`). Whether Element X keeps an edit silent is not verified yet.
-- `--clear` unpins the notice and deletes it. The next status posts a new one.
+- `--clear` unpins the notice, then deletes it. The next status posts a new one. When the unpin or the deletion fails, the bot keeps the notice, and the next `--clear` tries again. It deletes no notice that it failed to unpin.
 - The command works only in a herdr pane: the bot finds the agent by `HERDR_PANE_ID`, as for `herdr-matrix react`. A confined agent uses its own queue. See [Confined agents](SECURITY.md#confined-agents).
 - The command checks the text at once. It refuses a text that is empty or longer than 2000 characters, or that has a line that starts with `[Matrix]`: one line on stderr with exit code 1. Else it queues the status and exits 0. It prints nothing.
 - The bot takes the queue within one poll (3 s), 5 entries at a time, in order. It checks each text again. The text loses its control characters but line breaks and tabs, and the controls of text direction. It shows as Markdown, as an answer does.

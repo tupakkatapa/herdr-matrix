@@ -148,9 +148,10 @@ impl Bot {
                 self.log(&format!("{pane} status: none to clear"));
                 return Ok(());
             };
-            let event = self.state.status.remove(at).event;
-            self.save()?;
+            let event = self.state.status[at].event.clone();
             self.clear_status(&room, by, &event)?;
+            self.state.status.remove(at);
+            self.save()?;
             self.log(&format!("{pane} status cleared"));
             return Ok(());
         };
@@ -219,11 +220,12 @@ impl Bot {
         }
     }
 
-    /// Unpins the status notice `event` and redacts it. One that is gone
+    /// Unpins the status notice `event`, then redacts it. One that is gone
     /// already is fine.
     ///
     /// # Errors
-    /// When Matrix fails.
+    /// When Matrix fails: a notice that the bot failed to unpin is not
+    /// redacted.
     fn clear_status(&mut self, room: &str, by: As, event: &str) -> Result<()> {
         let state = self.matrix.room_state(room, by)?;
         let mut pins = pinned(&state);
@@ -231,9 +233,7 @@ impl Bot {
         pins.retain(|pin| pin != event);
         if pins.len() < before {
             let content = json!({"pinned": pins});
-            if let Err(err) = self.matrix.put_state(room, by, PINS, "", &content) {
-                self.log(&format!("error: status unpin: {err}"));
-            }
+            self.matrix.put_state(room, by, PINS, "", &content)?;
         }
         let label = format!("redact {event}");
         match self.send_once(&label, |bot, txn| bot.matrix.redact(room, by, txn, event)) {

@@ -427,3 +427,55 @@ fn notice_stays_with_its_agent_when_the_names_shift() {
     assert_eq!(edit["m.relates_to"]["event_id"], second.as_str());
     assert_eq!(edit["m.new_content"]["body"], "repo-wA status: Again.");
 }
+
+/// The homeserver fails each request whose path holds `part`, with
+/// `status`, until `ok`.
+fn refuse(t: &T, part: &str, status: u16) {
+    let mut s = t.matrix.0.borrow_mut();
+    s.refuse = vec![part.into()];
+    s.refuse_status = Some(status);
+}
+
+fn ok(t: &T) {
+    t.matrix.0.borrow_mut().refuse.clear();
+}
+
+#[test]
+fn clear_that_fails_keeps_the_notice_for_the_next_clear() {
+    let mut t = T::new();
+    idle(&mut t);
+    status(&mut t, Some("Busy."));
+    let event = status_event(&t);
+    refuse(&t, "/redact/", 500);
+    status(&mut t, None);
+    assert_eq!(status_event(&t), event);
+    ok(&t);
+    status(&mut t, None);
+    assert!(t.bot.state().status.is_empty());
+    assert_eq!(t.matrix.redactions().len(), 2);
+}
+
+#[test]
+fn unpin_that_fails_redacts_nothing() {
+    let mut t = T::new();
+    idle(&mut t);
+    status(&mut t, Some("Busy."));
+    let event = status_event(&t);
+    refuse(&t, PINS, 500);
+    status(&mut t, None);
+    assert!(t.matrix.redactions().is_empty());
+    assert_eq!(status_event(&t), event);
+    assert!(
+        t.log_lines()
+            .iter()
+            .any(|l| l.starts_with("error: wA:p1 status: "))
+    );
+    ok(&t);
+    status(&mut t, None);
+    assert_eq!(
+        pins(&t, &t.room).last().expect("an unpin").0,
+        json!({"pinned": []})
+    );
+    assert_eq!(t.matrix.redactions(), [(t.room.clone(), BOT.into(), event)]);
+    assert!(t.bot.state().status.is_empty());
+}
