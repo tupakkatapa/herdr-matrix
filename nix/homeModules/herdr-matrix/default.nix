@@ -148,6 +148,11 @@ let
           default = true;
           description = "`herdr-matrix react`: the agent puts an emoji on a message of the owner that it got, in its chat with the owner. The bot takes the agent from the directory of the queue, `$XDG_CACHE_HOME/herdr-matrix/reactions/<name>`.";
         };
+        wake = lib.mkOption {
+          type = lib.types.bool;
+          default = false;
+          description = "`herdr-matrix wake`, with {option}`programs.herdr.matrix.agents.<name>.wakes.enable`: the agent sets prompts to itself for later. The bot takes the agent from the directory of the queue, `$XDG_CACHE_HOME/herdr-matrix/wakes/<name>`.";
+        };
       };
     };
   };
@@ -218,6 +223,14 @@ let
           The bot drops a prompt when no agent or more than one works in {option}`programs.herdr.matrix.agents.<name>.cwd`, when the agent works or waits on a choice, or when the bot is down for 10 minutes; `journalctl --user -u herdr-matrix` says why.
         '';
       };
+      wakes.enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = ''
+          `herdr-matrix wake`: the agent sets prompts to itself for later, at the times of a systemd calendar expression, and lists and cancels them. The bot keeps them over a restart and gives each as a prompt from the machine. A confined agent needs {option}`programs.herdr.matrix.agents.<name>.sandbox.allow.wake` too.
+          An agent that is not in the configuration has it too.
+        '';
+      };
       call.keyword = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
@@ -247,6 +260,7 @@ let
     state = "${config.xdg.stateHome}/herdr-matrix/agents/${id}/${kind}";
     uploads = "${config.xdg.cacheHome}/herdr-matrix/uploads/${id}";
     reactions = "${config.xdg.cacheHome}/herdr-matrix/reactions/${id}";
+    wakes = "${config.xdg.cacheHome}/herdr-matrix/wakes/${id}";
     events = "${config.xdg.cacheHome}/herdr-matrix/events/${id}";
     files = "${config.xdg.cacheHome}/herdr-matrix/agents/${id}";
     gate = "/run/herdr-matrix-gate/${config.home.username}.${id}";
@@ -289,7 +303,10 @@ let
     ++ lib.optional s.allow.chats.send "sandbox.allow.chats.send"
     ++ lib.optional (s.allow.chats.rooms != [ ]) "sandbox.allow.chats.rooms"
     ++ lib.optional (!s.allow.sendFiles) "sandbox.allow.sendFiles"
-    ++ lib.optional (!s.allow.react) "sandbox.allow.react";
+    ++ lib.optional (!s.allow.react) "sandbox.allow.react"
+    ++ lib.optional s.allow.wake "sandbox.allow.wake";
+  # A confined agent that may set wakes
+  wakeable = a: a.wakes.enable && a.sandbox.allow.wake;
   # Where the bot keeps the audio of calls, its queues and the record: no
   # folder that a confined agent reads or writes is in or above one
   ownDirs = [ "${config.xdg.cacheHome}/herdr-matrix" "${config.xdg.stateHome}/herdr-matrix" ];
@@ -337,6 +354,7 @@ let
         ++ bind "--ro-bind" p.files
         ++ lib.optionals s.allow.sendFiles (bind "--bind" p.uploads)
         ++ lib.optionals s.allow.react (bind "--bind" p.reactions)
+        ++ lib.optionals (wakeable a) (bind "--bind" p.wakes)
         ++ lib.optionals a.hooks (bind "--bind" p.events)
         ++ lib.optionals (chats s) (bind "--bind" p.gate)
         ++ lib.concatMap (bind "--ro-bind") s.allow.readPaths
@@ -347,6 +365,7 @@ let
         ++ lib.optionals (chats s) (setenv "HERDR_MATRIX_GATE_SOCKET" "${p.gate}/socket")
         ++ lib.optionals s.allow.sendFiles (setenv "HERDR_MATRIX_UPLOADS" p.uploads)
         ++ lib.optionals s.allow.react (setenv "HERDR_MATRIX_REACTIONS" p.reactions)
+        ++ lib.optionals (wakeable a) (setenv "HERDR_MATRIX_WAKES" p.wakes)
         ++ lib.optionals a.hooks (setenv "HERDR_MATRIX_EVENTS" p.events);
       program = s.program ++ lib.optionals a.hooks [ "--settings" "${hooksFile}" ];
       run = lib.optionalString ported ''--ro-bind "$ports" "$ports" ''
@@ -355,7 +374,7 @@ let
         + " ${lib.escapeShellArgs program}";
     in
     pkgs.writeShellScriptBin "herdr-matrix-agent-${id}" (''
-      (umask 077 && mkdir -p -- ${lib.escapeShellArgs ([ p.state p.files ] ++ lib.optional s.allow.sendFiles p.uploads ++ lib.optional s.allow.react p.reactions ++ lib.optional a.hooks p.events)})
+      (umask 077 && mkdir -p -- ${lib.escapeShellArgs ([ p.state p.files ] ++ lib.optional s.allow.sendFiles p.uploads ++ lib.optional s.allow.react p.reactions ++ lib.optional (wakeable a) p.wakes ++ lib.optional a.hooks p.events)})
     '' + lib.optionalString ported ''
       if [ -z "''${XDG_RUNTIME_DIR-}" ]; then
         echo "herdr-matrix-agent-${id}: XDG_RUNTIME_DIR is not set; allow.ports needs it" >&2
@@ -473,9 +492,12 @@ let
       inherit (a) autostart;
     } // lib.optionalAttrs a.hooks {
       hooks = "${hooksFile}";
+    } // lib.optionalAttrs (!a.wakes.enable && !a.sandbox.enable) {
+      wakes = false;
     } // lib.optionalAttrs a.sandbox.enable {
       sandbox = { inherit id; inherit (confined id a.kind) state uploads files; }
         // lib.optionalAttrs a.sandbox.allow.react { inherit (confined id a.kind) reactions; }
+        // lib.optionalAttrs (wakeable a) { inherit (confined id a.kind) wakes; }
         // lib.optionalAttrs a.hooks { inherit (confined id a.kind) events; };
     })
     cfg.matrix.agents));
@@ -964,7 +986,7 @@ in
         default = "${cfg.matrix.package}/share/herdr-matrix/guide.md";
         defaultText = lib.literalExpression ''"''${config.programs.herdr.matrix.package}/share/herdr-matrix/guide.md"'';
         description = ''
-          How the chat works, written to the agent: what `[Matrix]` means, how answers and choices show, the notes of the bot and the commands `herdr-matrix send`, `react`, `chats` and `guide`. `herdr-matrix guide` prints the same text.
+          How the chat works, written to the agent: what `[Matrix]` means, how answers and choices show, the notes of the bot and the commands `herdr-matrix send`, `react`, `wake`, `chats` and `guide`. `herdr-matrix guide` prints the same text.
           A confined agent gets it by {option}`programs.herdr.matrix.agents.<name>.sandbox.guide`. For another agent, import it in the agent's instructions.
         '';
       };

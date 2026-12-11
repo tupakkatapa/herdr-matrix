@@ -26,6 +26,10 @@
       bare = nora { enable = true; allow = { network = false; sendFiles = false; }; } { };
       plain = nora { enable = true; } { };
       mute = nora { enable = true; allow.react = false; } { };
+      woken = nora { enable = true; allow.wake = true; } { };
+      wakeless = nora { enable = true; allow.wake = true; } { wakes.enable = false; };
+      unwoken = nora { } { wakes.enable = false; };
+      wakesQueue = "/home/u/.cache/herdr-matrix/wakes/nora";
       hooked = nora { enable = true; } { hooks = true; };
       events = "/home/u/.cache/herdr-matrix/events/nora";
       pi = nora { enable = true; } { kind = "pi"; };
@@ -90,6 +94,9 @@
       && unconfined "sandbox.allow.sendFiles is set" (nora { allow.sendFiles = false; } { })
       && unconfined "sandbox.allow.react is set" (nora { allow.react = false; } { })
       && ok mute
+      && unconfined "sandbox.allow.wake is set" (nora { allow.wake = true; } { })
+      && ok woken
+      && ok unwoken
       && ok hooked
       && unconfined "sandbox.guide is set" (nora { guide = false; } { })
       && ok unguided
@@ -211,6 +218,23 @@
       grep -qF -- "--setenv HERDR_MATRIX_UPLOADS" "$mute"
       for absent in HERDR_MATRIX_REACTIONS /reactions/; do
         if grep -qF -- "$absent" "$mute"; then echo "present: $absent"; exit 1; fi
+      done
+      jq -e '.[0].sandbox == ${builtins.toJSON (places // { wakes = wakesQueue; })}' ${file woken}
+      jq -e '.[0].sandbox == ${builtins.toJSON places} and (.[0] | has("wakes") | not)' ${file wakeless}
+      jq -e '.[0].wakes == false and (.[0] | has("sandbox") | not) and (.[1] | has("wakes") | not)' ${file unwoken}
+      jq -e 'map(has("wakes")) == [false, false]' ${file plain}
+      woken=${wrapper woken}
+      for want in \
+        "${places.reactions} ${wakesQueue})" \
+        "--bind ${wakesQueue} ${wakesQueue}" \
+        "--setenv HERDR_MATRIX_REACTIONS ${places.reactions} --setenv HERDR_MATRIX_WAKES ${wakesQueue}"
+      do
+        grep -qF -- "$want" "$woken" || { echo "missing: $want"; exit 1; }
+      done
+      for launcher in "$full" "$bare" "$plain" "$mute" ${wrapper wakeless}; do
+        for absent in HERDR_MATRIX_WAKES /wakes/; do
+          if grep -qF -- "$absent" "$launcher"; then echo "present in $launcher: $absent"; exit 1; fi
+        done
       done
       hooks=$(jq -er '.[0].hooks' ${file hooked})
       jq -e '.[0].sandbox == ${builtins.toJSON (places // { inherit events; })}' ${file hooked}
