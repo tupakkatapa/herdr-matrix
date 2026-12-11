@@ -188,6 +188,9 @@ pub struct State {
     /// What the bot saw of the owner in the chats of the agents
     #[serde(skip_serializing_if = "is_default")]
     pub seen: Seen,
+    /// The agents' messages that wait while the owner types, oldest first
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub outbox: Vec<Outgoing>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -207,6 +210,25 @@ pub struct Call {
     pub delay: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unsaid: Vec<Answer>,
+}
+
+/// A message that waits in the outbox: its room, the user of the own chat
+/// that sends it, none for the bot, its transaction id and content as the
+/// homeserver gets them, the pane a reply to it reaches, its thread, and
+/// when it began to wait.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Outgoing {
+    pub room: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    pub txn: String,
+    pub content: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pane: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thread: Option<Thread>,
+    pub at: f64,
 }
 
 /// An answer of the agent in `pane`.

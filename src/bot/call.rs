@@ -903,6 +903,11 @@ impl Bot {
         !self.rtc.joined.is_empty()
     }
 
+    /// True while the bot is in a call in `room`.
+    pub(super) fn in_call_in(&self, room: &str) -> bool {
+        self.rtc.joined.contains_key(room)
+    }
+
     /// Removes the files of the calls of an earlier run, once a run.
     pub(super) fn start_calls(&mut self) {
         if std::mem::replace(&mut self.rtc.started, true) {

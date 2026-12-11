@@ -821,7 +821,7 @@ impl Bot {
             }
             End::Screen => {
                 return self.end(pane, waiting, |bot| {
-                    bot.post(a, "", Post::new(agents, chat).no_hint())?;
+                    bot.post(a, "", Post::new(agents, chat).no_hint().hold())?;
                     Ok(())
                 });
             }
@@ -847,7 +847,7 @@ impl Bot {
             ..waiting.clone()
         };
         self.end(pane, &again, |bot| {
-            let post = Post::new(agents, chat).text(Some(&text)).no_hint();
+            let post = Post::new(agents, chat).text(Some(&text)).no_hint().hold();
             if matches!(route.chat, Show::Quiet | Show::Shown)
                 && let Some(heard) = &waiting.heard
             {
@@ -1004,12 +1004,12 @@ impl Bot {
             let content = json!({"msgtype": "m.audio", "body": "Voice message", "url": url,
                 "info": {"mimetype": "audio/ogg", "size": len, "duration": ms},
                 "org.matrix.msc1767.audio": {"duration": ms}, "org.matrix.msc3245.voice": {}});
-            let to = To::chat(chat).pane(pane);
+            let to = To::chat(chat).pane(pane).hold();
             self.send_once(&url, |bot, txn| bot.send(&content, to, txn))
         });
         if let Err(err) = spoken {
             self.log(&format!("error: {pane} voice reply: {err}"));
-            self.speak_failed(&err, To::chat(chat).pane(pane));
+            self.speak_failed(&err, To::chat(chat).pane(pane).hold());
         }
     }
 
@@ -1140,7 +1140,11 @@ impl Bot {
         self.post(
             a,
             "",
-            Post::new(agents, chat).text(Some(text)).quiet().no_hint(),
+            Post::new(agents, chat)
+                .text(Some(text))
+                .quiet()
+                .no_hint()
+                .hold(),
         )?;
         Ok(())
     }
@@ -1174,7 +1178,9 @@ impl Bot {
             self.post(
                 a,
                 note,
-                Post::new(agents, chat.as_ref()).text(said.as_deref()),
+                Post::new(agents, chat.as_ref())
+                    .text(said.as_deref())
+                    .hold(),
             )?;
         }
         self.reported.insert(a.pane_id.clone(), uuid);

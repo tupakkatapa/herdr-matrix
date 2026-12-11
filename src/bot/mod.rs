@@ -7,6 +7,7 @@ mod commands;
 mod hooks;
 mod inbound;
 mod onboard;
+mod outbox;
 mod own_chats;
 mod poll;
 mod record;
@@ -28,7 +29,7 @@ use crate::kind::Turn;
 use crate::kind::{self, Kind, Unread};
 use crate::matrix::{Api as _, As, Matrix, SYNC_WAIT, Syncs};
 use crate::render::{EVENT_MAX, chunks, cut, escape, md, plain, screen_size, size};
-use crate::state::{self, Away, Chat, State, Store, Thread};
+use crate::state::{self, Away, Chat, Outgoing, State, Store, Thread};
 use crate::voice::{Audio, Heard, Runs};
 use crate::worker::Jobs;
 use crate::{Error, Result, files};
@@ -91,6 +92,9 @@ const PURGE_EVERY: Duration = Duration::from_hours(1);
 /// agent that starts: an `!exit` to confirm, a message with no agent, a
 /// pane started with `!new`
 const FOLLOW_UP: Duration = Duration::from_mins(2);
+/// How long the agents' messages in a chat wait at most while the owner
+/// types there, from the first
+pub const TYPING_HOLD: Duration = Duration::from_secs(20);
 
 /// What a recording says, and the runs that heard it; an utterance of a
 /// call is heard whole
@@ -232,6 +236,9 @@ pub struct Deps {
     pub music: Option<Box<dyn Jobs<PathBuf, MusicMade>>>,
     /// The local record of the turns; none keeps no record
     pub record: Option<Record>,
+    /// How long the agents' messages in a chat wait at most while the
+    /// owner types there; zero holds none
+    pub typing_hold: Duration,
 }
 
 impl Default for Deps {
@@ -274,6 +281,7 @@ impl Default for Deps {
             calls: None,
             music: None,
             record: None,
+            typing_hold: TYPING_HOLD,
         }
     }
 }
@@ -290,7 +298,8 @@ pub struct Pace {
 
 /// Where a message goes: a screen after it and a line under that, the
 /// pane a reply to it reaches, quiet as a notice, an agent's own chat, a
-/// thread, and the event it replies to.
+/// thread, the event it replies to, and whether it waits while the owner
+/// types.
 #[derive(Clone, Copy, Default)]
 pub struct To<'a> {
     pub pre: Option<&'a str>,
@@ -300,6 +309,7 @@ pub struct To<'a> {
     pub chat: Option<&'a Chat>,
     pub thread: Option<&'a Thread>,
     pub reply: Option<&'a str>,
+    pub hold: bool,
 }
 
 impl<'a> To<'a> {
@@ -358,6 +368,13 @@ impl<'a> To<'a> {
     #[must_use]
     pub fn reply(self, reply: Option<&'a str>) -> Self {
         Self { reply, ..self }
+    }
+
+    /// What an agent posts unasked: it waits while the owner types in its
+    /// chat.
+    #[must_use]
+    pub fn hold(self) -> Self {
+        Self { hold: true, ..self }
     }
 }
 
@@ -457,7 +474,7 @@ struct Started {
 /// How an agent's message is posted: its text, else its screen; quiet as a
 /// notice; with how to answer it when another agent is attached; with a
 /// line under it; with a mention of a user on its last message, as a choice
-/// mentions the owner.
+/// mentions the owner; whether it waits while the owner types.
 #[derive(Clone, Copy)]
 struct Post<'a> {
     text: Option<&'a str>,
@@ -468,6 +485,15 @@ struct Post<'a> {
     foot: Option<&'a str>,
     mention: Option<&'a str>,
     chat: Option<&'a Chat>,
+    hold: Hold,
+}
+
+/// Whether a message goes at once, or waits while the owner types in its
+/// chat, as `To::hold` says.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hold {
+    Never,
+    Typing,
 }
 
 impl<'a> Post<'a> {
@@ -481,6 +507,7 @@ impl<'a> Post<'a> {
             foot: None,
             mention: None,
             chat,
+            hold: Hold::Never,
         }
     }
 
@@ -519,6 +546,13 @@ impl<'a> Post<'a> {
     fn mention(self, user: &'a str) -> Self {
         Self {
             mention: Some(user),
+            ..self
+        }
+    }
+
+    fn hold(self) -> Self {
+        Self {
+            hold: Hold::Typing,
             ..self
         }
     }
@@ -1266,7 +1300,9 @@ impl Bot {
 
     /// Sends an event, in the thread `to` names, else in the thread of the
     /// event of the owner the bot handles, else in the thread of the turn
-    /// of the agent in its pane; a reply when `to` names the event.
+    /// of the agent in its pane; a reply when `to` names the event. One
+    /// that `to` holds waits in the outbox while the owner types in its
+    /// room; any other goes after what waits there. None while it waits.
     fn send(&mut self, content: &Value, to: To, txn: &str) -> Result<Option<String>> {
         let (room, by) = self.room(to.chat)?;
         let thread = match (to.thread, &self.here) {
@@ -1282,15 +1318,39 @@ impl Bot {
         } else if let Some(reply) = to.reply {
             content["m.relates_to"] = json!({"m.in_reply_to": {"event_id": reply}});
         }
-        let event = self.matrix.send(&room, by, txn, &content)?;
-        if let (Some(thread), Some(event)) = (thread, &event) {
-            self.threads.insert(event.clone(), thread);
+        let out = Outgoing {
+            user: match by {
+                As::Bot => None,
+                As::User(user) => Some(user.to_owned()),
+            },
+            room,
+            txn: txn.to_owned(),
+            content,
+            pane: to.pane.filter(|p| !p.is_empty()).map(str::to_owned),
+            thread,
+            at: self.now(),
+        };
+        if to.hold && self.holds(&out.room) {
+            self.state.outbox.push(out);
+            self.save()?;
+            return Ok(None);
+        }
+        self.send_held(&out.room)?;
+        self.send_out(&out)
+    }
+
+    /// Sends `out` now.
+    fn send_out(&mut self, out: &Outgoing) -> Result<Option<String>> {
+        let by = out.user.as_deref().map_or(As::Bot, As::User);
+        let event = self.matrix.send(&out.room, by, &out.txn, &out.content)?;
+        if let (Some(thread), Some(event)) = (&out.thread, &event) {
+            self.threads.insert(event.clone(), thread.clone());
             while self.threads.len() > SENT_MAX {
                 self.threads.shift_remove_index(0);
             }
         }
-        if let (Some(pane), Some(event)) = (to.pane.filter(|p| !p.is_empty()), &event) {
-            self.state.sent.insert(event.clone(), pane.to_owned());
+        if let (Some(pane), Some(event)) = (&out.pane, &event) {
+            self.state.sent.insert(event.clone(), pane.clone());
             while self.state.sent.len() > SENT_MAX {
                 self.state.sent.shift_remove_index(0);
             }
@@ -1361,7 +1421,10 @@ impl Bot {
         } else if !how.agents.is_empty() && how.hint {
             let _ = write!(head, "\n{REPLY_HINT} {}.", a.name);
         }
-        let to = To::chat(how.chat).pane(&a.pane_id);
+        let to = To {
+            hold: how.hold == Hold::Typing,
+            ..To::chat(how.chat).pane(&a.pane_id)
+        };
         if how.text.is_none() && how.screen {
             let screen = self.read(&a.pane_id, SCREEN_LINES)?;
             let to = to.screen(&screen).after(how.foot);

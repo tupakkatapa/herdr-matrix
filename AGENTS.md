@@ -42,7 +42,7 @@ Do not run `cargo update` in `call/`. `livekit` and `webrtc-sys` are pinned to t
   - `herdr.rs`: herdr's CLI. `kind/`: the agent kinds (Claude Code, pi, OpenCode); `kind/kinds.json` holds their facts for the bot and the module.
   - `voice.rs`: whisper.cpp and the voice server. `helper.rs`: the bot's side of the call helper.
   - `wake.rs`: the wakes that the agents set, and systemd-analyze, which reads their calendar expressions. `bot/wakes.rs` keeps them and gives each as a prompt from the machine.
-  - `seen.rs`: what the bot saw of the owner, and the file of each agent that `owner seen` prints. `bot/seen.rs` takes it from the syncs and writes the files.
+  - `seen.rs`: what the bot saw of the owner, and the file of each agent that `owner seen` prints. `bot/seen.rs` takes it from the syncs and writes the files. `bot/outbox.rs` holds the agents' messages while the owner types.
   - `commands.rs`: what the owner may type or say. `render.rs`: text as the chat shows it.
   - `state.rs`, `inbox.rs`, `files.rs`, `media.rs`, `process.rs`, `json.rs`, `error.rs`: state, queues, files and helpers.
 - `tests/`: `bot/` runs the bot against fakes, `matrix_http/` the client against a local server, `tools.rs` the programs the bot runs and the command line.

@@ -17,6 +17,7 @@ A Matrix chat with the coding agents that [herdr](https://github.com/ogulcanceli
 - **Files from the agent**: `herdr-matrix send` posts a file in the agent's chat. `herdr-matrix play` plays an audio file in your call.
 - **Reactions**: in both directions. `herdr-matrix react` is the agent's side.
 - **Own chats**: an agent can have a direct chat of its own, as a user named after the agent.
+- **Quiet while you type**: what the agents post in a chat waits while you type there, 20 s at most, then comes in order. See [Messages and answers](docs/REFERENCE.md#messages-and-answers).
 - **Silent turns**: an agent that answers `NOOP` posts nothing, so a routine check can stay quiet.
 - **Prompts from the machine**: `herdr-matrix prompt` prompts an agent, for example on a schedule.
 - **Wakes**: an agent sets prompts to itself for later with `herdr-matrix wake`, once or on a schedule. See [For the agent](#for-the-agent).

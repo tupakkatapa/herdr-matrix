@@ -253,14 +253,15 @@ impl Bot {
     /// New messages in the chat, then in each agent's own chat; an agent's
     /// own chat user sees only its own room. The first sync of a chat skips
     /// history. It handles the syncs that came on the sync threads, in
-    /// that order, and starts the next of each user. The calls are kept up
-    /// after it, whether it failed or not.
+    /// that order, and starts the next of each user. The outbox and the
+    /// calls are kept up after it, whether it failed or not.
     ///
     /// # Errors
     /// When Matrix or herdr fails.
     pub fn sync(&mut self) -> Result<()> {
         self.begin();
         let synced = self.sync_chats();
+        self.release_held();
         self.start_syncs();
         self.lap("inbound");
         self.keep_calls();

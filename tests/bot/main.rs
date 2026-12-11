@@ -21,5 +21,6 @@ mod syncs;
 #[path = "../../src/testutil.rs"]
 mod testutil;
 mod threads;
+mod typing;
 mod voice;
 mod wakes;

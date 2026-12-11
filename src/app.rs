@@ -12,7 +12,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::bot::{
-    AgentSettings, Bot, Deps, MusicMade, Pace, RESTART_EVERY, Record, Sentence, Spoken,
+    AgentSettings, Bot, Deps, MusicMade, Pace, RESTART_EVERY, Record, Sentence, Spoken, TYPING_HOLD,
 };
 use crate::commands::emoji;
 use crate::helper::{self, Calls};
@@ -77,6 +77,9 @@ pub struct Settings {
     pub music_ffmpeg: PathBuf,
     /// The local record of the turns; none keeps none
     pub record: Option<Record>,
+    /// How long the agents' messages in a chat wait at most while the
+    /// owner types there; zero holds none
+    pub typing_hold: Duration,
 }
 
 /// Keyword mode in a call: the keyword model, the score at which the call
@@ -118,6 +121,7 @@ impl fmt::Debug for Settings {
             .field("call_keyword", &self.call_keyword)
             .field("music_ffmpeg", &self.music_ffmpeg)
             .field("record", &self.record)
+            .field("typing_hold", &self.typing_hold)
             .finish()
     }
 }
@@ -223,6 +227,7 @@ pub fn settings(env: &dyn Fn(&str) -> Option<String>) -> Result<Settings> {
         ))),
     };
     let own_chat_prefix = flag("HERDR_MATRIX_OWN_CHAT_PREFIX")?;
+    let path = |name: &str| env(name).filter(|path| !path.is_empty()).map(PathBuf::from);
     let gpu = match env("HERDR_MATRIX_WHISPER_GPU").filter(|gpu| !gpu.is_empty()) {
         None => None,
         Some(gpu) => Some(gpu.parse().map_err(|_| {
@@ -242,9 +247,7 @@ pub fn settings(env: &dyn Fn(&str) -> Option<String>) -> Result<Settings> {
             "HERDR_MATRIX_CALL_SERVICE {url} is not https://, and not on this host"
         )));
     }
-    let call_helper = env("HERDR_MATRIX_CALL_HELPER")
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from);
+    let call_helper = path("HERDR_MATRIX_CALL_HELPER");
     if call_helper.is_some() && call_service.is_none() {
         return Err(Error::Setting(
             "HERDR_MATRIX_CALL_HELPER needs HERDR_MATRIX_CALL_SERVICE".into(),
@@ -274,20 +277,12 @@ pub fn settings(env: &dyn Fn(&str) -> Option<String>) -> Result<Settings> {
                 env("HERDR_MATRIX_WHISPER_LANGUAGE").unwrap_or_else(|| "auto".into()),
             )
         }),
-        vocabulary: env("HERDR_MATRIX_WHISPER_VOCABULARY")
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from),
+        vocabulary: path("HERDR_MATRIX_WHISPER_VOCABULARY"),
         gpu,
-        vad: env("HERDR_MATRIX_WHISPER_VAD")
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from),
+        vad: path("HERDR_MATRIX_WHISPER_VAD"),
         mark_unsure: flag("HERDR_MATRIX_WHISPER_MARK_UNSURE")?,
-        whisper_socket: env("HERDR_MATRIX_WHISPER_SOCKET")
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from),
-        speak_socket: env("HERDR_MATRIX_SPEAK_SOCKET")
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from),
+        whisper_socket: path("HERDR_MATRIX_WHISPER_SOCKET"),
+        speak_socket: path("HERDR_MATRIX_SPEAK_SOCKET"),
         agents,
         workspace: env("HERDR_MATRIX_WORKSPACE")
             .filter(|dir| !dir.is_empty())
@@ -306,7 +301,21 @@ pub fn settings(env: &dyn Fn(&str) -> Option<String>) -> Result<Settings> {
             .filter(|path| !path.is_empty())
             .map_or_else(|| PathBuf::from("ffmpeg"), PathBuf::from),
         record,
+        typing_hold: typing_hold(env)?,
     })
+}
+
+/// How long the agents' messages wait at most while the owner types: whole
+/// seconds, 0 for none.
+fn typing_hold(env: &dyn Fn(&str) -> Option<String>) -> Result<Duration> {
+    match env("HERDR_MATRIX_TYPING_HOLD").filter(|secs| !secs.is_empty()) {
+        None => Ok(TYPING_HOLD),
+        Some(secs) => secs.parse().map(Duration::from_secs).map_err(|_| {
+            Error::Setting(format!(
+                "HERDR_MATRIX_TYPING_HOLD {secs} is not a whole number of seconds"
+            ))
+        }),
+    }
 }
 
 /// The record of the turns: its directory, an absolute path, and
@@ -494,6 +503,7 @@ pub fn from_env(env: &dyn Fn(&str) -> Option<String>, wake: &Sender<()>) -> Resu
         agents: s.agents,
         workspace: s.workspace,
         record: s.record,
+        typing_hold: s.typing_hold,
         ..Deps::default()
     };
     // The transcriber's journal is the bot's
@@ -1651,6 +1661,30 @@ mod tests {
         env.remove("HOME");
         let err = settings(&|k| env.get(k).cloned()).expect_err("no files directory");
         assert_eq!(err.to_string(), "neither XDG_CACHE_HOME nor HOME is set");
+    }
+
+    #[test]
+    fn typing_hold_is_whole_seconds() {
+        let dir = TempDir::new();
+        let hold = |secs: &str| {
+            let env = env(dir.path(), &[("HERDR_MATRIX_TYPING_HOLD", secs.into())]);
+            settings(&|k| env.get(k).cloned())
+                .map(|s| s.typing_hold)
+                .map_err(|err| err.to_string())
+        };
+        assert_eq!(hold(""), Ok(Duration::from_secs(20)));
+        assert_eq!(hold("0"), Ok(Duration::ZERO));
+        assert_eq!(hold("45"), Ok(Duration::from_secs(45)));
+        assert_eq!(
+            hold("-1"),
+            Err("HERDR_MATRIX_TYPING_HOLD -1 is not a whole number of seconds".into())
+        );
+        for bad in ["1.5", "soon"] {
+            assert!(hold(bad).is_err(), "{bad}");
+        }
+        let env = env(dir.path(), &[("HERDR_MATRIX_TYPING_HOLD", "7".into())]);
+        let bot = from_env(&|k| env.get(k).cloned(), &std::sync::mpsc::channel().0).expect("bot");
+        assert_eq!(bot.deps().typing_hold, Duration::from_secs(7));
     }
 
     #[test]

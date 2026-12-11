@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use crate::testutil::TempDir;
 use herdr_matrix::bot::{
-    Bot, Deps, MARK, Sentence, Speak, Spoken, To, Transcribe, Transcript, VOICE,
+    Bot, Deps, MARK, Sentence, Speak, Spoken, TYPING_HOLD, To, Transcribe, Transcript, VOICE,
 };
 use herdr_matrix::herdr::Herdr;
 use herdr_matrix::kind::Turn;
@@ -1239,6 +1239,7 @@ impl T {
                 calls: None,
                 music: None,
                 record: None,
+                typing_hold: TYPING_HOLD,
             },
         )
     }

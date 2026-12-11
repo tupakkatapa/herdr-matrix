@@ -255,7 +255,7 @@ impl Bot {
         let content = json!({"msgtype": kind.msgtype,
             "body": upload.caption.as_deref().unwrap_or(&upload.name),
             "filename": upload.name, "url": url, "info": info});
-        let to = To::chat(chat).pane(&upload.pane);
+        let to = To::chat(chat).pane(&upload.pane).hold();
         self.send_once(&url, |bot, txn| bot.send(&content, to, txn))?;
         Ok(len)
     }

@@ -3288,6 +3288,18 @@ fn typed_turn_that_ends_on_the_progress_the_call_said_posts_it_once() {
 }
 
 #[test]
+fn answer_in_a_call_is_posted_while_the_owner_types() {
+    let (mut t, _rtc) = in_call();
+    t.tell("Hello");
+    t.queue(json!({"next_batch": "n9", "rooms": {"join": {&t.room: {
+        "ephemeral": {"events": [{"type": "m.typing", "content": {"user_ids": [OWNER]}}]}}}}}));
+    t.sync();
+    t.start = t.matrix.sent().len();
+    answers(&mut t, &[("u2", "Hi.")]);
+    assert_eq!(t.new_msgs(), ["Hi."]);
+}
+
+#[test]
 fn done_note_plays_once_when_the_end_is_posted_again() {
     let (mut t, rtc) = in_call();
     voice(&mut t);

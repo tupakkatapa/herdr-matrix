@@ -45,6 +45,11 @@ The detailed rules of the bot. [README.md](../README.md) explains the model and 
 - A read receipt on your message means that the agent has it. While the agent works, the chat shows it typing.
 - A message of the agent that is one code block and nothing else has the code alone as its plain text. So "copy" in a client that copies the plain text, as Element X does, gives the code without the fence lines.
 - Progress comes as quiet notices. The last message of a turn comes once, as a normal message, which notifies. The bot holds the newest message back until the next message, the end of the turn, or a tool call after it in the record. Claude Code and OpenCode show such tool calls; pi does not, so a pi message shows when the next one comes. When the agent is missing from herdr's list for three polls and a minute, the held message goes as progress. A turn that ends on a tool call after its last message ends with `Done.`. When the chat did not show that message, it comes as the answer. The [record of the turns](#record-of-the-turns) keeps that message as the answer, not `Done.`.
+- While you type in a chat, what the agents post there waits: answers, progress, away notices, the answers to prompts from the machine and to wakes, and the files that agents send. It goes in order when you stop typing, or `typingHold` seconds (20 by default) after the first message that waited. A message made while others wait goes after them. `typingHold = 0` turns this off.
+  - A reply to a command, a choice and the other messages of the bot do not wait. Each goes after what waits in its chat.
+  - In a call in that chat, nothing waits. The other chats do not wait.
+  - The bot knows that you type only from the typing notices of your client. Element X sends them only while its "Share presence" setting is on, and a voice recording sends none. Without them, nothing waits.
+  - The bot keeps what waits in its state. After a restart it does not know that you type, so it posts what waited at once: nothing is lost, and nothing waits on typing that the bot did not see.
 - When you write while a turn is under way, what that turn says until the agent reads your message is progress. The answer to your message comes after it.
 - A turn without text ends with `Done.`. A turn that came from `herdr-matrix prompt` posts nothing instead.
 - The answer to a command you sent is a quiet notice: `Away is on: …`, `Interrupted <name>.`, `Quit <name> and closed its pane.`, `Started …`, `Unknown command …`, and the like. A list of agents or folders to pick from is quiet too. So is an error, as `Could not run !<command>: <error>`. The answer does not notify, because you are in the chat. A choice of the agent notifies: `<name> attached; it waits on you.` comes with its question as a normal message.
@@ -772,6 +777,7 @@ These options of `programs.herdr.matrix` set the bot and the own chats:
 | `ownChat.prefix` | `true` | Puts `displayName` before the agent's name in the name of the user of an own chat, as `herdr · repo`. An agent's `prefix` replaces it |
 | `ownChat.avatar` | `avatar` | The picture of the user of an own chat, a PNG. An agent's `avatar` replaces it |
 | `workspace` | `~/Workspace` | The folder whose folders `!new` lists and starts agents in |
+| `typingHold` | `20` | How long, in seconds, the agents' messages in a chat wait at most while you type there. `0` holds none. See [Messages and answers](#messages-and-answers) |
 | `package` | `pkgs.callPackage ./nix/packages/herdr-matrix { }` | The herdr-matrix package. It is in `home.packages`, so `herdr-matrix` works in an agent's pane |
 
 ### Voice and calls

@@ -737,6 +737,16 @@ in
         example = "/srv/code";
         description = "The folder of the projects. `!new` lists its folders; `!new <part of a name>` looks one or two levels deep. It starts an agent in the folder the owner picks.";
       };
+      typingHold = lib.mkOption {
+        type = lib.types.ints.unsigned;
+        default = 20;
+        description = ''
+          How long, in seconds, the agents' messages in a chat wait at most while the owner types there: answers, progress, away notices, the answers to wakes, and the files that agents send.
+          They go, in order, once he stops typing or this long after the first of them. `0` holds none.
+          A reply to a command, a choice and what the bot posts in a call do not wait.
+          Element X sends typing only with "Share presence" on; a voice recording sends none.
+        '';
+      };
       displayName = lib.mkOption {
         type = lib.types.str;
         default = "herdr";
@@ -1241,6 +1251,7 @@ in
             HERDR_MATRIX_OWN_CHAT_AVATAR = "${cfg.matrix.ownChat.avatar}";
             HERDR_MATRIX_OWN_CHAT_PREFIX = lib.boolToString cfg.matrix.ownChat.prefix;
             HERDR_MATRIX_WORKSPACE = cfg.matrix.workspace;
+            HERDR_MATRIX_TYPING_HOLD = toString cfg.matrix.typingHold;
           }
           // lib.optionalAttrs transcribes {
             HERDR_MATRIX_WHISPER_MODEL = modelPath cfg.matrix.transcribe.model;

@@ -86,6 +86,8 @@ in
         (service bare).Service.Environment;
       prefix-default = lib.elem "\"HERDR_MATRIX_OWN_CHAT_PREFIX=true\"" (service bare).Service.Environment;
       workspace-default = lib.elem "\"HERDR_MATRIX_WORKSPACE=/home/u/Workspace\"" (service bare).Service.Environment;
+      typing-hold-default = lib.elem "\"HERDR_MATRIX_TYPING_HOLD=20\"" (service bare).Service.Environment;
+      typing-hold-off = lib.elem "\"HERDR_MATRIX_TYPING_HOLD=0\"" (service (withSettings { typingHold = 0; })).Service.Environment;
       environment-file = (service bare).Service.EnvironmentFile == "/run/env";
       environment-file-no-credential = !((service bare).Service ? LoadCredential);
       token-credential = (service tokened).Service.LoadCredential == "token:/run/tok%%en";
