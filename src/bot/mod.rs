@@ -29,7 +29,7 @@ use crate::kind::Turn;
 use crate::kind::{self, Kind, Unread};
 use crate::matrix::{Api as _, As, Matrix, SYNC_WAIT, Syncs};
 use crate::render::{EVENT_MAX, chunks, cut, escape, md, plain, screen_size, size};
-use crate::state::{self, Away, Chat, Outgoing, State, Store, Thread};
+use crate::state::{self, Away, Chat, Outgoing, State, Store, Thread, Unsent};
 use crate::voice::{Audio, Heard, Runs};
 use crate::worker::Jobs;
 use crate::{Error, Result, files};
@@ -92,6 +92,10 @@ const PURGE_EVERY: Duration = Duration::from_hours(1);
 /// agent that starts: an `!exit` to confirm, a message with no agent, a
 /// pane started with `!new`
 const FOLLOW_UP: Duration = Duration::from_mins(2);
+/// Tries of a file of an agent that the homeserver fails to take
+const UPLOAD_TRIES: u32 = 3;
+/// The wait before a file the homeserver failed to take is tried again
+const UPLOAD_RETRY: Duration = Duration::from_mins(1);
 /// How long the agents' messages in a chat wait at most while the owner
 /// types there, from the first
 pub const TYPING_HOLD: Duration = Duration::from_secs(20);
@@ -309,7 +313,7 @@ pub struct To<'a> {
     pub chat: Option<&'a Chat>,
     pub thread: Option<&'a Thread>,
     pub reply: Option<&'a str>,
-    pub hold: bool,
+    pub hold: Option<&'a Unsent>,
 }
 
 impl<'a> To<'a> {
@@ -371,10 +375,13 @@ impl<'a> To<'a> {
     }
 
     /// What an agent posts unasked: it waits while the owner types in its
-    /// chat.
+    /// chat; `unsent` says what the chat says when it cannot go.
     #[must_use]
-    pub fn hold(self) -> Self {
-        Self { hold: true, ..self }
+    pub fn hold(self, unsent: &'a Unsent) -> Self {
+        Self {
+            hold: Some(unsent),
+            ..self
+        }
     }
 }
 
@@ -704,6 +711,8 @@ pub struct Bot {
     /// Polls and since when each file of a pane in the bot's folder of
     /// these files has no listed pane, by name
     seen_missing: HashMap<String, (u32, f64)>,
+    /// The rooms whose outbox failed to send its first message
+    stuck: HashMap<String, outbox::Stuck>,
 }
 
 impl Bot {
@@ -784,6 +793,7 @@ impl Bot {
             wakes_failed: HashMap::new(),
             seen_written: HashMap::new(),
             seen_missing: HashMap::new(),
+            stuck: HashMap::new(),
             state,
         }
     }
@@ -1302,7 +1312,8 @@ impl Bot {
     /// event of the owner the bot handles, else in the thread of the turn
     /// of the agent in its pane; a reply when `to` names the event. One
     /// that `to` holds waits in the outbox while the owner types in its
-    /// room; any other goes after what waits there. None while it waits.
+    /// room, or while what waits there failed to go; any other goes after
+    /// what waits there, and fails when that fails. None while it waits.
     fn send(&mut self, content: &Value, to: To, txn: &str) -> Result<Option<String>> {
         let (room, by) = self.room(to.chat)?;
         let thread = match (to.thread, &self.here) {
@@ -1318,7 +1329,7 @@ impl Bot {
         } else if let Some(reply) = to.reply {
             content["m.relates_to"] = json!({"m.in_reply_to": {"event_id": reply}});
         }
-        let out = Outgoing {
+        let mut out = Outgoing {
             user: match by {
                 As::Bot => None,
                 As::User(user) => Some(user.to_owned()),
@@ -1329,13 +1340,23 @@ impl Bot {
             pane: to.pane.filter(|p| !p.is_empty()).map(str::to_owned),
             thread,
             at: self.now(),
+            unsent: Unsent::default(),
         };
-        if to.hold && self.holds(&out.room) {
+        if let Some(unsent) = to.hold
+            && (self.holds(&out.room) || self.stuck.contains_key(&out.room))
+        {
+            out.unsent = unsent.clone();
             self.state.outbox.push(out);
             self.save()?;
             return Ok(None);
         }
-        self.send_held(&out.room)?;
+        if !self.send_held(&out.room, true)? {
+            let err = self.stuck.get(&out.room).map(outbox::Stuck::said);
+            return Err(Error::Refused(format!(
+                "an earlier message could not be sent: {}",
+                err.unwrap_or_default()
+            )));
+        }
         self.send_out(&out)
     }
 
@@ -1421,8 +1442,9 @@ impl Bot {
         } else if !how.agents.is_empty() && how.hint {
             let _ = write!(head, "\n{REPLY_HINT} {}.", a.name);
         }
+        let unsent = Unsent::Message(a.name.clone());
         let to = To {
-            hold: how.hold == Hold::Typing,
+            hold: (how.hold == Hold::Typing).then_some(&unsent),
             ..To::chat(how.chat).pane(&a.pane_id)
         };
         if how.text.is_none() && how.screen {

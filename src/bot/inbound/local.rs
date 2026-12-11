@@ -13,20 +13,19 @@ use serde_json::json;
 use super::helpers::plain_words;
 use super::{Put, Unput};
 use crate::bot::poll::Expect;
-use crate::bot::{Bot, CALL, POLL_EVERY, RETRY_MAX, SENT_MAX, STALE, Sandbox, To, due, same_dir};
+use crate::bot::{
+    Bot, CALL, POLL_EVERY, RETRY_MAX, SENT_MAX, STALE, Sandbox, To, UPLOAD_RETRY, UPLOAD_TRIES,
+    due, same_dir,
+};
 use crate::commands::emoji;
 use crate::files;
 use crate::herdr::{self, Agent, Status};
 use crate::inbox::{self, Prompt, Reaction, Upload};
 use crate::matrix::{Api as _, As};
 use crate::media;
-use crate::state::{Chat, InCall, Origin, Reacted};
+use crate::state::{Chat, InCall, Origin, Reacted, Unsent};
 use crate::{Error, Result};
 
-/// Tries of a queued file the homeserver fails to take
-const UPLOAD_TRIES: u32 = 3;
-/// The wait before a file the homeserver failed to take is tried again
-const UPLOAD_RETRY: Duration = Duration::from_mins(1);
 /// What the journal calls the reactions and redactions of the agents put
 /// again
 const REACT_AGAIN: &str = "react again";
@@ -255,7 +254,8 @@ impl Bot {
         let content = json!({"msgtype": kind.msgtype,
             "body": upload.caption.as_deref().unwrap_or(&upload.name),
             "filename": upload.name, "url": url, "info": info});
-        let to = To::chat(chat).pane(&upload.pane).hold();
+        let unsent = Unsent::File(upload.name.clone());
+        let to = To::chat(chat).pane(&upload.pane).hold(&unsent);
         self.send_once(&url, |bot, txn| bot.send(&content, to, txn))?;
         Ok(len)
     }

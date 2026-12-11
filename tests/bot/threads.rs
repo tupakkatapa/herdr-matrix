@@ -306,3 +306,22 @@ fn notice_about_a_held_note_goes_to_the_thread_of_the_choice() {
     assert_eq!(t.last_msg(), held);
     assert_eq!(relation_of(&t, held), thread(&root, "$t"));
 }
+
+/// The owner types in the main chat, or stops.
+fn types(t: &mut T, on: bool) {
+    let users: &[&str] = if on { &[crate::fakes::OWNER] } else { &[] };
+    t.queue(json!({"next_batch": "n9", "rooms": {"join": {&t.room: {
+        "ephemeral": {"events": [{"type": "m.typing", "content": {"user_ids": users}}]}}}}}));
+    t.sync();
+}
+
+#[test]
+fn held_answer_keeps_the_thread_of_its_turn() {
+    let mut t = T::new();
+    let root = thread_prompt(&mut t, None, "go");
+    types(&mut t, true);
+    answers(&mut t, &[("u2", "Found it.")]);
+    assert!(!t.new_msgs().contains(&"Found it.".to_owned()));
+    types(&mut t, false);
+    assert_eq!(relation_of(&t, "Found it."), thread(&root, "$t"));
+}

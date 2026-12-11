@@ -20,7 +20,7 @@ use crate::herdr::{Agent, Status};
 use crate::kind::{Kind, Turn};
 use crate::matrix::{Api as _, TYPING_TIMEOUT};
 use crate::render::speech;
-use crate::state::{After, Chat, InCall, Origin, Pending, Speaking};
+use crate::state::{After, Chat, InCall, Origin, Pending, Speaking, Unsent};
 use crate::voice::Audio;
 
 /// Polls and time a pane is missing before its own chat ends
@@ -1004,12 +1004,14 @@ impl Bot {
             let content = json!({"msgtype": "m.audio", "body": "Voice message", "url": url,
                 "info": {"mimetype": "audio/ogg", "size": len, "duration": ms},
                 "org.matrix.msc1767.audio": {"duration": ms}, "org.matrix.msc3245.voice": {}});
-            let to = To::chat(chat).pane(pane).hold();
+            let unsent = Unsent::Voice;
+            let to = To::chat(chat).pane(pane).hold(&unsent);
             self.send_once(&url, |bot, txn| bot.send(&content, to, txn))
         });
         if let Err(err) = spoken {
             self.log(&format!("error: {pane} voice reply: {err}"));
-            self.speak_failed(&err, To::chat(chat).pane(pane).hold());
+            let unsent = Unsent::Notice;
+            self.speak_failed(&err, To::chat(chat).pane(pane).hold(&unsent));
         }
     }
 

@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use crate::fakes::{OWNER, T};
+use crate::fakes::{OWNER, T, c, last_msgtype, reply_to};
 use herdr_matrix::state::Chat;
 use serde_json::{Value, json};
 
@@ -180,4 +180,129 @@ fn held_messages_come_after_a_restart() {
     t.bot = t.make();
     t.sync();
     assert_eq!(t.new_msgs(), ["Hi."]);
+}
+
+/// The journal lines of failed held messages.
+fn held_errors(t: &T) -> Vec<String> {
+    t.log_lines()
+        .into_iter()
+        .filter(|l| l.starts_with("error: held message"))
+        .collect()
+}
+
+#[test]
+fn held_message_that_fails_waits_longer_after_each_failure_and_is_logged_once() {
+    let mut t = T::new();
+    t.prompted("Hello");
+    types(&mut t, true);
+    answers(&mut t, "wA:p1", &[("u2", "Hi.")]);
+    t.clear_log();
+    t.matrix.0.borrow_mut().fail_send = 2;
+    types(&mut t, false);
+    t.sync();
+    assert_eq!(t.matrix.0.borrow().fail_send, 1);
+    t.advance(60.0);
+    t.sync();
+    assert_eq!(t.matrix.0.borrow().fail_send, 0);
+    t.advance(119.0);
+    t.sync();
+    assert!(t.new_msgs().is_empty());
+    t.advance(1.0);
+    t.sync();
+    assert_eq!(t.new_msgs(), ["Hi."]);
+    assert_eq!(
+        held_errors(&t),
+        ["error: held message: cannot reach the homeserver: send failed"]
+    );
+}
+
+#[test]
+fn message_not_held_tries_what_failed_first_and_comes_after_it() {
+    let mut t = T::new();
+    t.prompted("Hello");
+    types(&mut t, true);
+    answers(&mut t, "wA:p1", &[("u2", "Looking."), ("u3", "Found it.")]);
+    t.matrix.0.borrow_mut().fail_send = 1;
+    types(&mut t, false);
+    assert!(t.new_msgs().is_empty());
+    assert_eq!(t.bot.state().outbox.len(), 2);
+    t.tell("!agents");
+    let msgs = t.new_msgs();
+    assert_eq!(msgs[..2], ["Looking.", "Found it."], "{msgs:?}");
+    assert!(msgs[2].starts_with("Agents:"), "{msgs:?}");
+}
+
+#[test]
+fn refused_held_message_is_kept_until_it_is_old_then_said() {
+    let mut t = T::new();
+    t.prompted("Hello");
+    types(&mut t, true);
+    answers(&mut t, "wA:p1", &[("u2", "Hi.")]);
+    {
+        let mut m = t.matrix.0.borrow_mut();
+        m.refuse.push("/send/".into());
+        m.refuse_status = Some(403);
+    }
+    types(&mut t, false);
+    assert_eq!(t.bot.state().outbox.len(), 1);
+    t.advance(300.0);
+    t.sync();
+    assert_eq!(t.bot.state().outbox.len(), 1);
+    t.advance(301.0);
+    t.matrix.0.borrow_mut().refuse.clear();
+    t.sync();
+    assert!(t.bot.state().outbox.is_empty());
+    // The homeserver refused the tries at 0 s and at 300 s
+    assert_eq!(
+        t.new_msgs(),
+        [
+            "Hi.",
+            "Hi.",
+            "Could not send repo-wA's message: the homeserver answered 403 M_UNKNOWN"
+        ]
+    );
+    assert_eq!(last_msgtype(&t), "m.notice");
+}
+
+#[test]
+fn held_file_that_fails_is_said_as_a_queued_file_is() {
+    let mut t = T::new();
+    t.set("wA:p1", "idle");
+    types(&mut t, true);
+    t.send_file("wA:p1", "shot.png", b"shot", None);
+    t.bot.local().expect("local");
+    assert!(t.new_msgs().is_empty());
+    t.matrix.0.borrow_mut().fail_send = 3;
+    types(&mut t, false);
+    t.advance(60.0);
+    t.sync();
+    assert!(t.new_msgs().is_empty());
+    t.advance(60.0);
+    t.sync();
+    assert_eq!(
+        t.new_msgs(),
+        ["Could not send shot.png: cannot reach the homeserver: send failed"]
+    );
+    assert!(t.bot.state().outbox.is_empty());
+}
+
+#[test]
+fn reply_to_a_held_message_reaches_its_agent() {
+    let mut t = T::new();
+    t.set("wA:p1", "idle");
+    t.set("wB:p1", "idle");
+    t.tell("!attach repo-wA");
+    types(&mut t, true);
+    t.working_then("idle", "wB:p1");
+    assert!(!t.bot.state().outbox.is_empty());
+    types(&mut t, false);
+    let notice = t.matrix.last_id();
+    assert_eq!(
+        t.bot.state().sent.get(&notice).map(String::as_str),
+        Some("wB:p1")
+    );
+    t.tell_with("ok", &reply_to(&notice));
+    let prompts = t.herdr.did("prompt");
+    assert_eq!(prompts.len(), 1, "{prompts:?}");
+    assert_eq!(prompts[0][..3], c(&["agent", "prompt", "wB:p1"]));
 }

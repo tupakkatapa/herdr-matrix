@@ -214,8 +214,8 @@ pub struct Call {
 
 /// A message that waits in the outbox: its room, the user of the own chat
 /// that sends it, none for the bot, its transaction id and content as the
-/// homeserver gets them, the pane a reply to it reaches, its thread, and
-/// when it began to wait.
+/// homeserver gets them, the pane a reply to it reaches, its thread, when
+/// it began to wait, and what it is.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Outgoing {
@@ -229,6 +229,20 @@ pub struct Outgoing {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thread: Option<Thread>,
     pub at: f64,
+    pub unsent: Unsent,
+}
+
+/// What a message is, for what the chat says when it cannot go: a notice
+/// of the bot, a message of the agent named, a file named, or a voice
+/// message.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Unsent {
+    #[default]
+    Notice,
+    Message(String),
+    File(String),
+    Voice,
 }
 
 /// An answer of the agent in `pane`.
