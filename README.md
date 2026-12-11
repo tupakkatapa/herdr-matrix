@@ -21,6 +21,7 @@ A Matrix chat with the coding agents that [herdr](https://github.com/ogulcanceli
 - **Silent turns**: an agent that answers `NOOP` posts nothing, so a routine check can stay quiet.
 - **Prompts from the machine**: `herdr-matrix prompt` prompts an agent, for example on a schedule.
 - **Wakes**: an agent sets prompts to itself for later with `herdr-matrix wake`, once or on a schedule. See [For the agent](#for-the-agent).
+- **Status**: an agent keeps one pinned message in its chat that says what it does, with `herdr-matrix status`. See [Status](#status).
 - **Owner seen**: `herdr-matrix owner seen` tells an agent when you last wrote, read or typed in its chat, and your presence. See [Owner seen](#owner-seen).
 - **Settings per agent**: the name, picture, own chat and start of the agent that works in a folder.
 - **Chats for the agents**: agents read, search and send in your bridged chats, through a gate that alone holds your token. See [SECURITY.md](docs/SECURITY.md#chats-for-the-agents).
@@ -227,7 +228,7 @@ Calls are experimental. The bot joins a call that you start in Element X, hears 
 
 ## For the agent
 
-[`docs/guide.md`](docs/guide.md) tells an agent how the chat works: what `[Matrix]` means, how to answer and to ask in the chat, the notes of the bot, and the commands `herdr-matrix send`, `play`, `react`, `wake`, `owner seen`, `chats` and `guide`.
+[`docs/guide.md`](docs/guide.md) tells an agent how the chat works: what `[Matrix]` means, how to answer and to ask in the chat, the notes of the bot, and the commands `herdr-matrix send`, `play`, `react`, `status`, `wake`, `owner seen`, `chats` and `guide`.
 The marks after `[Matrix]` tell the agent two facts. `[voice]` means that the words are a transcript: the agent confirms a word that changes what it does. `[spoken]` and `[call]` mean that you hear the answer.
 `herdr-matrix guide` prints it.
 To give it to an agent, see [Agent guide](docs/REFERENCE.md#agent-guide).
@@ -244,6 +245,17 @@ herdr-matrix wake cancel <id>
 ```
 
 The time is a systemd calendar expression. The bot keeps the wakes over a restart, and gives each as a prompt from the machine: `[Wake you set <time>] <text>`. A wake waits while its agent does not run, or the bot is down, and comes once when both run again, marked late. Each agent has 50 wakes at most. A repeating wake comes at most every 15 minutes. `agents.<id>.wakes.enable = false` turns them off. A confined agent needs `sandbox.allow.wake = true`. See [Wakes](docs/REFERENCE.md#wakes).
+
+### Status
+
+An agent shows what it does in one pinned message of its chat, such as today's plan, or what waits on you:
+
+```sh
+herdr-matrix status "Today: the release notes, then the CI fix. Waits on you: the date of the call."
+herdr-matrix status --clear
+```
+
+The first status posts a notice and pins it, beside the pins already there. Each next status edits that notice in place, and an edit does not notify. `--clear` unpins and deletes it. The bot keeps the notice over a restart. When you delete it, the next status posts a new one. To pin in the main chat, the bot needs the power level of `m.room.pinned_events` there; without it, the notice stays unpinned and the bot says so once. `agents.<id>.status.enable = false` turns it off. A confined agent needs `sandbox.allow.status = true`. See [Status](docs/REFERENCE.md#status).
 
 ### Owner seen
 

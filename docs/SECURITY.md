@@ -177,6 +177,7 @@ programs.herdr.matrix.agents.nora.sandbox = {
     sendFiles = true; # default: true
     react = true; # default: true
     wake = false; # default: false
+    status = false; # default: false
   };
 };
 ```
@@ -218,6 +219,7 @@ Each grant is one path that only this sandbox holds:
 - `allow.react`, on by default, gives `herdr-matrix react`. The reaction goes to the queue `$XDG_CACHE_HOME/herdr-matrix/reactions/nora`, and the bot puts it as the agent working in `cwd`, on a message that this agent got. The queue names the agent, never what the agent writes in it. The bot checks the emoji again.
 - `allow.wake`, off by default, gives `herdr-matrix wake`, with `wakes.enable`. The wake goes to the queue `$XDG_CACHE_HOME/herdr-matrix/wakes/nora`, and the bot keeps it for the agent working in `cwd`. The queue names the agent, never what the agent writes in it. The bot checks the expression and the limits again. A wake prompts only this agent, as a prompt from the machine, which gives no consent. The bot writes the list of the agent's wakes, `wakes.list`, in that queue, with no wake of another agent. See [Wakes](REFERENCE.md#wakes).
 - Each confined agent that the bot started reads `seen.json` in its files folder, which `HERDR_MATRIX_SEEN` names: when the bot last saw you in its chat, your read receipt, your presence and whether you type. The bot writes it; the agent cannot. See [Owner seen](REFERENCE.md#owner-seen).
+- `allow.status`, off by default, gives `herdr-matrix status`, with `status.enable`. The status goes to the queue `$XDG_CACHE_HOME/herdr-matrix/status/nora`, and the bot posts it as the status of the agent working in `cwd`, as a notice in its chat with you, pinned. The queue names the agent, never what the agent writes in it. The bot checks the text again. The agent edits and removes only its own status message, and adds or removes only that pin. See [Status](REFERENCE.md#status).
 - `hooks`, off by default and only for Claude Code, is not a grant of `sandbox.allow`, but it gives the agent one more queue: `$XDG_CACHE_HOME/herdr-matrix/events/nora`, for `herdr-matrix hook`. The bot takes an event only for the pane that it started for the agent. The queue names the agent, never what the agent writes in it. See [Hooks of Claude Code](#hooks-of-claude-code).
 
 The bot reads the agent's answers from the newest session file in its state directory. It reads what the agent writes there and in its queue as untrusted: it follows no symlink and opens only regular files.
