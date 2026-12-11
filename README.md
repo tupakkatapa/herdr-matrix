@@ -22,6 +22,7 @@ A Matrix chat with the coding agents that [herdr](https://github.com/ogulcanceli
 - **Prompts from the machine**: `herdr-matrix prompt` prompts an agent, for example on a schedule.
 - **Wakes**: an agent sets prompts to itself for later with `herdr-matrix wake`, once or on a schedule. See [For the agent](#for-the-agent).
 - **Status**: an agent keeps one pinned message in its chat that says what it does, with `herdr-matrix status`. See [Status](#status).
+- **Polls**: an agent asks you a single choice as a poll with `herdr-matrix poll`, and your vote comes back to it. See [Polls](#polls).
 - **Owner seen**: `herdr-matrix owner seen` tells an agent when you last wrote, read or typed in its chat, and your presence. See [Owner seen](#owner-seen).
 - **Settings per agent**: the name, picture, own chat and start of the agent that works in a folder.
 - **Chats for the agents**: agents read, search and send in your bridged chats, through a gate that alone holds your token. See [SECURITY.md](docs/SECURITY.md#chats-for-the-agents).
@@ -228,7 +229,7 @@ Calls are experimental. The bot joins a call that you start in Element X, hears 
 
 ## For the agent
 
-[`docs/guide.md`](docs/guide.md) tells an agent how the chat works: what `[Matrix]` means, how to answer and to ask in the chat, the notes of the bot, and the commands `herdr-matrix send`, `play`, `react`, `status`, `wake`, `owner seen`, `chats` and `guide`.
+[`docs/guide.md`](docs/guide.md) tells an agent how the chat works: what `[Matrix]` means, how to answer and to ask in the chat, the notes of the bot, and the commands `herdr-matrix send`, `play`, `react`, `status`, `poll`, `wake`, `owner seen`, `chats` and `guide`.
 The marks after `[Matrix]` tell the agent two facts. `[voice]` means that the words are a transcript: the agent confirms a word that changes what it does. `[spoken]` and `[call]` mean that you hear the answer.
 `herdr-matrix guide` prints it.
 To give it to an agent, see [Agent guide](docs/REFERENCE.md#agent-guide).
@@ -256,6 +257,16 @@ herdr-matrix status --clear
 ```
 
 The first status posts a notice and pins it, beside the pins already there. Each next status edits that notice in place, and an edit does not notify. `--clear` unpins and deletes it. The bot keeps the notice over a restart. When you delete it, the next status posts a new one. To pin in the main chat, the bot needs the power level of `m.room.pinned_events` there; without it, the notice stays unpinned and the bot says so once. `agents.<id>.status.enable = false` turns it off. A confined agent needs `sandbox.allow.status = true`. See [Status](docs/REFERENCE.md#status).
+
+### Polls
+
+An agent asks you to pick one of 2 to 6 options, as a poll in its chat:
+
+```sh
+herdr-matrix poll "Which release date?" "Monday" "Wednesday" "Next week"
+```
+
+You vote with one tap. Your first vote goes to the agent as a note, `Poll "<question>": <option>`, and starts its turn. The bot then ends the poll. A vote of anyone else does nothing. The bot keeps the poll over a restart, and closes it after 7 days. In the main chat, the question starts with the agent's name. The bot does not show the choices or approval prompts of an agent as polls. `agents.<id>.poll.enable = false` turns it off. A confined agent needs `sandbox.allow.poll = true`. See [Polls](docs/REFERENCE.md#polls).
 
 ### Owner seen
 

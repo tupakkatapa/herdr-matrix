@@ -178,6 +178,7 @@ programs.herdr.matrix.agents.nora.sandbox = {
     react = true; # default: true
     wake = false; # default: false
     status = false; # default: false
+    poll = false; # default: false
   };
 };
 ```
@@ -220,6 +221,7 @@ Each grant is one path that only this sandbox holds:
 - `allow.wake`, off by default, gives `herdr-matrix wake`, with `wakes.enable`. The wake goes to the queue `$XDG_CACHE_HOME/herdr-matrix/wakes/nora`, and the bot keeps it for the agent working in `cwd`. The queue names the agent, never what the agent writes in it. The bot checks the expression and the limits again. A wake prompts only this agent, as a prompt from the machine, which gives no consent. The bot writes the list of the agent's wakes, `wakes.list`, in that queue, with no wake of another agent. See [Wakes](REFERENCE.md#wakes).
 - Each confined agent that the bot started reads `seen.json` in its files folder, which `HERDR_MATRIX_SEEN` names: when the bot last saw you in its chat, your read receipt, your presence and whether you type. The bot writes it; the agent cannot. See [Owner seen](REFERENCE.md#owner-seen).
 - `allow.status`, off by default, gives `herdr-matrix status`, with `status.enable`. The status goes to the queue `$XDG_CACHE_HOME/herdr-matrix/status/nora`, and the bot posts it as the status of the agent working in `cwd`, as a notice in its chat with you, pinned. The bot keeps that notice by the id `nora`, so no other agent edits it. The queue names the agent, never what the agent writes in it. The bot checks the text again. The agent edits and removes only its own status message, and adds or removes only that pin. See [Status](REFERENCE.md#status).
+- `allow.poll`, off by default, gives `herdr-matrix poll`, with `poll.enable`. The poll goes to the queue `$XDG_CACHE_HOME/herdr-matrix/polls/nora`, and the bot posts it for the agent working in `cwd`, in its chat with you. The bot keeps the poll by the id `nora`, so your vote goes only to this agent. The queue names the agent, never what the agent writes in it. The bot checks the question and the options again: each is one line, and none starts with `[Matrix]`, so the note of your vote has no line that the agent wrote alone. Only your vote counts: a vote of anyone else in the chat goes to no agent. Your vote is your answer to the agent's question; it reaches the agent as a note, as a reaction does. See [Polls](REFERENCE.md#polls).
 - `hooks`, off by default and only for Claude Code, is not a grant of `sandbox.allow`, but it gives the agent one more queue: `$XDG_CACHE_HOME/herdr-matrix/events/nora`, for `herdr-matrix hook`. The bot takes an event only for the pane that it started for the agent. The queue names the agent, never what the agent writes in it. See [Hooks of Claude Code](#hooks-of-claude-code).
 
 The bot reads the agent's answers from the newest session file in its state directory. It reads what the agent writes there and in its queue as untrusted: it follows no symlink and opens only regular files.
