@@ -280,6 +280,8 @@ pub struct MatrixState {
     /// The status a refused request answers with; none for a transport
     /// failure
     pub refuse_status: Option<u16>,
+    /// Sends whose body holds this text are refused as too large
+    pub refuse_body: Option<String>,
     /// Events the homeserver hands out, by room and id
     pub events: HashMap<(String, String), Value>,
     /// The answers to `/messages`, in order; then an empty page
@@ -379,6 +381,18 @@ impl MatrixState {
         }
         if let Some(answer) = self.answered.get(path) {
             return Ok(answer.clone());
+        }
+        if path.contains("/send/")
+            && let Some(word) = &self.refuse_body
+            && body
+                .and_then(|b| b["body"].as_str())
+                .is_some_and(|b| b.contains(word.as_str()))
+        {
+            return Err(Error::Http {
+                status: 413,
+                code: "M_TOO_LARGE".into(),
+                body: Vec::new(),
+            });
         }
         if let Some(err) = self.forbidden(path, user) {
             return Err(err);

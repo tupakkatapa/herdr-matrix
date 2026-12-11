@@ -233,7 +233,7 @@ fn message_not_held_tries_what_failed_first_and_comes_after_it() {
 }
 
 #[test]
-fn refused_held_message_is_kept_until_it_is_old_then_said() {
+fn held_message_that_keeps_failing_is_kept_until_it_is_old_then_said() {
     let mut t = T::new();
     t.prompted("Hello");
     types(&mut t, true);
@@ -241,7 +241,7 @@ fn refused_held_message_is_kept_until_it_is_old_then_said() {
     {
         let mut m = t.matrix.0.borrow_mut();
         m.refuse.push("/send/".into());
-        m.refuse_status = Some(403);
+        m.refuse_status = Some(502);
     }
     types(&mut t, false);
     assert_eq!(t.bot.state().outbox.len(), 1);
@@ -258,10 +258,29 @@ fn refused_held_message_is_kept_until_it_is_old_then_said() {
         [
             "Hi.",
             "Hi.",
-            "Could not send repo-wA's message: the homeserver answered 403 M_UNKNOWN"
+            "Could not send repo-wA's message: the homeserver answered 502 M_UNKNOWN"
         ]
     );
     assert_eq!(last_msgtype(&t), "m.notice");
+}
+
+#[test]
+fn held_message_the_homeserver_refuses_goes_at_once_and_blocks_nothing() {
+    let mut t = T::new();
+    t.prompted("Hello");
+    types(&mut t, true);
+    t.matrix.0.borrow_mut().refuse_body = Some("Hi.".into());
+    answers(&mut t, "wA:p1", &[("u2", "Hi.")]);
+    assert_eq!(t.bot.state().outbox.len(), 1);
+    t.tell("!agents");
+    assert!(t.bot.state().outbox.is_empty());
+    let msgs = t.new_msgs();
+    assert!(msgs.iter().any(|m| m.starts_with("Agents:")), "{msgs:?}");
+    assert!(
+        msgs.iter()
+            .any(|m| m.starts_with("Could not send repo-wA's message: ")),
+        "{msgs:?}"
+    );
 }
 
 #[test]

@@ -138,8 +138,12 @@ impl Bot {
             };
             let failures = self.held_failed(room, err, at);
             let stuck = &self.stuck[room];
-            let gives_up = matches!(out.unsent, Unsent::File(_))
-                && (!stuck.err.transient() || failures >= UPLOAD_TRIES);
+            // A refusal of this message goes at once and blocks nothing; a
+            // failure that would stop any message keeps the queue
+            let passes =
+                stuck.err.transient() || matches!(stuck.err, Error::Http { status: 401, .. });
+            let gives_up =
+                !passes || (matches!(out.unsent, Unsent::File(_)) && failures >= UPLOAD_TRIES);
             if !gives_up {
                 return Ok(false);
             }
