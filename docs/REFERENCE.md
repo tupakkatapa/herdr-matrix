@@ -903,12 +903,14 @@ herdr-matrix owner seen
 - The chat is the agent's own chat when it has one, else the main chat. The first line says which.
 - Each line has a UTC time and how long ago, or `unknown` when the bot did not see it:
   - `Last message or reaction`: your newest message, edit, deletion or reaction there.
-  - `Read receipt`: your public read receipt (`m.read`) there: its event, its time, and whether it is on the bot's newest message there. That is `unknown` while the bot saw no message of its own there.
+  - `Read receipt`: your public read receipt (`m.read`) of the main timeline there: its event, its time, and whether it is on the bot's newest message there or on an event after it, such as your own reply. That is `unknown` while the bot saw no message of its own there. A receipt in a thread does not count. The bot keeps 200 events after its newest message at most: a receipt on a later one reads `no`.
   - `Presence`: `online`, `unavailable` or `offline`, the time you were last active, whether you are active now, and when the bot got it.
   - `Typing`: `yes` or `no`, since the bot saw that.
 - The bot takes all of it from its own sync: it asks the homeserver nothing more. It keeps only yours, and only of the chats of the agents.
 - The bot keeps the message, the receipt and the presence in its state, over a restart. It does not keep typing: after a restart, typing is `unknown` until it changes.
-- The bot writes a file for each agent within one poll (3 s) after a change: `$XDG_CACHE_HOME/herdr-matrix/seen/<pane>.json`, or `seen.json` in the read-only files folder of a confined agent, which `HERDR_MATRIX_SEEN` names. It writes the file whole, and replaces a symlink in its place.
+- The bot writes a file for each agent within one poll (3 s) after a change: `$XDG_CACHE_HOME/herdr-matrix/seen/<pane>.json`, or `seen.json` in the read-only files folder of a confined agent, which `HERDR_MATRIX_SEEN` names. It writes the file whole, and replaces a symlink in its place. It writes a file that went again at the next poll.
+- A confined agent gets its `seen.json` only in the one pane that the bot started for it in this run, with `!new` or the autostart, as for the hooks. An agent that you started by hand, or after a restart of the bot, sees `unknown` until the bot starts it. Each other pane in its folder gets the file of its pane.
+- The file of a pane goes once herdr no longer lists the pane for 3 polls and a minute.
 - The command only reads that file. It works only in a herdr pane, as `herdr-matrix react`. It prompts nothing: a change of what the bot saw does not start a turn.
 - A private read receipt (`m.read.private`) never reaches the bot. Element X Android sends public read receipts and typing only while its "Share presence" setting is on. Off, it sends private receipts. It may send no presence at all. So those lines may stay `unknown`, or go stale. A homeserver with presence off sends none either.
 

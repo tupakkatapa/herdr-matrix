@@ -252,7 +252,7 @@ An agent can check whether you are around before it asks you something:
 herdr-matrix owner seen
 ```
 
-It prints, for the agent's own chat or else the main chat, each with a UTC time and how long ago, or `unknown`: your last message or reaction, your read receipt and whether it is on the bot's newest message, your presence, and whether you type now. The bot takes all of it from its own sync. It keeps all but typing over a restart. Element X Android sends public read receipts and typing only while its "Share presence" setting is on. Off, it sends private receipts, which the bot never sees. It may send no presence at all. So those lines may stay `unknown` or go stale. See [Owner seen](docs/REFERENCE.md#owner-seen).
+It prints, for the agent's own chat or else the main chat, each with a UTC time and how long ago, or `unknown`: your last message or reaction, your read receipt and whether it is on or after the bot's newest message, your presence, and whether you type now. The bot takes all of it from its own sync. It keeps all but typing over a restart. Element X Android sends public read receipts and typing only while its "Share presence" setting is on. Off, it sends private receipts, which the bot never sees. It may send no presence at all. So those lines may stay `unknown` or go stale. See [Owner seen](docs/REFERENCE.md#owner-seen).
 
 ## More
 
