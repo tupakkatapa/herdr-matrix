@@ -15,7 +15,7 @@ The detailed rules of the bot. [README.md](../README.md) explains the model and 
 - [Calls](#calls)
 - [Record of the turns](#record-of-the-turns)
 - [Settings](#settings)
-- [Prompts from the machine](#prompts-from-the-machine)
+- [Prompts from the machine](#prompts-from-the-machine), [Wakes](#wakes)
 - [Agent kinds](#agent-kinds)
 - [Command line](#command-line)
 - [Troubleshooting](#troubleshooting)
@@ -825,6 +825,7 @@ These options of `programs.herdr.matrix` set voice messages, spoken answers, cal
   - The bot starts the agent once in a run of the bot. It does not start it again after the agent exits, or after a start that fails.
   - When `cwd` is missing, the bot logs it and does not start the agent.
 - Each `prompts.<name>` is a user service and timer `herdr-matrix-prompt-<id>-<name>`. See [Prompts from the machine](#prompts-from-the-machine).
+- `wakes.enable`, on by default, lets the agent set prompts to itself with `herdr-matrix wake`. A confined agent needs `sandbox.allow.wake` too. See [Wakes](#wakes).
 - `call.keyword` is what you say first in a call with the agent in keyword mode. See [Keyword mode](#keyword-mode).
 - `hooks = true`, off by default, makes Claude Code report the begin and the end of each turn to the bot. Only for `kind = "claude"`. See [Hooks of Claude Code](#hooks-of-claude-code).
 - `kind` and `sandbox` are in [Agent kinds](#agent-kinds) and [Confined agents](SECURITY.md#confined-agents).
@@ -839,6 +840,7 @@ programs.herdr.matrix.agents.assistant = {
   autostart = true; # default: false
   call.keyword = "Hey Kate"; # default: null
   hooks = true; # default: false
+  wakes.enable = false; # default: true
   prompts.wake = {
     text = "Check the mail. When nothing is new, answer NOOP only.";
     onCalendar = "hourly";
@@ -865,6 +867,29 @@ herdr-matrix prompt --cwd <dir> <text>...
 - A prompt that waits stays in the queue over a restart of the bot.
 - When herdr fails to take the prompt, it goes back to the queue. A prompt that cannot go back to the queue waits in memory. The journal says so once.
 - Home Manager puts the binary on your `PATH`. A systemd unit, whose `PATH` is not yours, uses `${config.programs.herdr.matrix.package}/bin/herdr-matrix`.
+
+## Wakes
+
+An agent sets prompts to itself for later. The bot keeps them, and gives each as a [prompt from the machine](#prompts-from-the-machine):
+
+```sh
+herdr-matrix wake at <when> <text>...
+herdr-matrix wake every <when> <text>...
+herdr-matrix wake list
+herdr-matrix wake cancel <id>
+```
+
+- `<when>` is a systemd calendar expression (`man systemd.time`), as for `prompts.<name>.onCalendar`, in the time of the machine. Examples: `"2026-12-24 09:00"`, `"Mon..Fri 08:00"`, `hourly`. Quote it when it has a space.
+- `at` comes once, at the next time of the expression. `every` comes at each time. The bot keeps a repeating wake 15 minutes apart at least: it refuses an expression whose next two times are closer, and one that comes only once.
+- The command works only in a herdr pane: the bot finds the agent by `HERDR_PANE_ID`, as for `herdr-matrix react`. A confined agent uses its own queue. See [Confined agents](SECURITY.md#confined-agents).
+- `at` and `every` check the expression and the text at once, with `systemd-analyze calendar`. A refused one is one line on stderr with exit code 1. Then the command queues the wake with a new id, prints the id and exits 0. `cancel` queues the cancel and exits 0.
+- The bot takes the queue within one poll (3 s), 5 entries at a time. It checks each entry again. After each change, it writes the list of the queue, `wakes.list`. `wake list` prints that list: each wake with its id, its expression, its next time and its text, and the entries refused since the bot started.
+- The bot refuses an entry when the agent has 50 wakes, the text is empty or longer than 2000 characters, the expression is not valid or never comes, or the id is taken. A cancel of an id that is not a wake of the agent does nothing. The journal and the list say why.
+- The bot keeps the wakes in its state. They outlive a restart of the bot and a reboot.
+- When a wake comes, the bot queues its prompt as `herdr-matrix prompt --cwd` does, for the agent working in the folder of the agent that set it. All rules of prompts from the machine apply: `NOOP` posts nothing, the prompt waits while the agent works or waits on a choice, and is dropped after 10 minutes.
+- The prompt is `[Wake you set <time>] <text>`, with the time of the machine. A wake that comes more than a minute late, as after a stop of the bot, is `[Wake you set <time>, due <time>, late] <text>`. It comes once, also when it missed several times. A wake at a time then goes. A repeating wake comes next at its first time after now.
+- The prompt gives no consent. The agent can only prompt itself.
+- `wakes.enable = false` stops the wakes of an agent. The bot refuses new ones, and drops each one when it comes.
 
 ## Agent kinds
 
@@ -989,6 +1014,10 @@ herdr-matrix send <file> [caption]...       post a file to the owner's chat, fro
 herdr-matrix play <file> [caption]...       play an audio file in the owner's call, from a herdr pane
 herdr-matrix react <emoji> [--to <words>]   react to the owner's newest message this agent got, or to the newest that holds the words; from a herdr pane
 herdr-matrix react --clear [--to <words>]   remove that reaction
+herdr-matrix wake at <when> <text>...       prompt this agent once, at the next time of a systemd calendar expression, such as "2026-12-24 09:00"; from a herdr pane
+herdr-matrix wake every <when> <text>...    the same at each time of the expression, 15 minutes apart at least, such as "Mon..Fri 08:00"
+herdr-matrix wake list                      this agent's wakes, with their ids
+herdr-matrix wake cancel <id>               cancel a wake of this agent
 herdr-matrix chats rooms|read|search|send   the owner's bridged chats, through the gate
 herdr-matrix guide                          print how the chat works, for an agent
 herdr-matrix backfill                       hear the owner's voice messages in the chats again, and record those the record lacks; sends nothing
@@ -998,7 +1027,7 @@ herdr-matrix help                           this text
 ```
 
 - `herdr-matrix help`, `-h` and `--help` print this text and exit with code 0.
-- After `send`, `play`, `prompt`, `react`, `guide` and `hook`, only `-h` and `--help` print it: `herdr-matrix send help` posts a file named `help`. `chats --help` prints the usage of `chats`.
+- After `send`, `play`, `prompt`, `react`, `wake`, `guide` and `hook`, only `-h` and `--help` print it: `herdr-matrix send help` posts a file named `help`. `chats --help` prints the usage of `chats`.
 - `gate` takes no `--help`: the gate service runs it.
 - Arguments that fit no line print the text on stderr and exit with code 2.
 - The bot's own command without arguments does the same when `HERDR_MATRIX_HOMESERVER` and `HERDR_MATRIX_TOKEN` are not set.

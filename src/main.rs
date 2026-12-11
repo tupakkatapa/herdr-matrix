@@ -3,8 +3,10 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use herdr_matrix::app::{
-    Target, from_env, nap, queue_file, queue_hook, queue_play, queue_prompt, queue_reaction, serve,
+    Target, WakeCommand, from_env, nap, queue_file, queue_hook, queue_play, queue_prompt,
+    queue_reaction, serve, wake,
 };
+use herdr_matrix::wake::Schedule;
 use herdr_matrix::{chats, gate};
 
 const USAGE: &str = "usage: herdr-matrix                                run the bot, as its service does
@@ -14,6 +16,10 @@ const USAGE: &str = "usage: herdr-matrix                                run the 
        herdr-matrix play <file> [caption]...       play an audio file in the owner's call, from a herdr pane
        herdr-matrix react <emoji> [--to <words>]   react to the owner's newest message this agent got, or to the newest that holds the words; from a herdr pane
        herdr-matrix react --clear [--to <words>]   remove that reaction
+       herdr-matrix wake at <when> <text>...       prompt this agent once, at the next time of a systemd calendar expression, such as \"2026-12-24 09:00\"; from a herdr pane
+       herdr-matrix wake every <when> <text>...    the same at each time of the expression, 15 minutes apart at least, such as \"Mon..Fri 08:00\"
+       herdr-matrix wake list                      this agent's wakes, with their ids
+       herdr-matrix wake cancel <id>               cancel a wake of this agent
        herdr-matrix chats rooms|read|search|send   the owner's bridged chats, through the gate
        herdr-matrix guide                          print how the chat works, for an agent
        herdr-matrix backfill                       hear the owner's voice messages in the chats again, and record those the record lacks; sends nothing
@@ -73,6 +79,28 @@ fn backfill(env: &dyn Fn(&str) -> Option<String>) -> anyhow::Result<ExitCode> {
     })
 }
 
+/// Does what `herdr-matrix wake` asks with `args`, and prints what it says;
+/// other arguments print the usage.
+fn wake_command(env: &dyn Fn(&str) -> Option<String>, args: &[String]) -> anyhow::Result<ExitCode> {
+    let text = args.get(2..).map(|text| text.join(" ")).unwrap_or_default();
+    let command = match args {
+        [how, when, rest @ ..] if how == "at" && !rest.is_empty() => {
+            WakeCommand::Set(Schedule::At, when, &text)
+        }
+        [how, when, rest @ ..] if how == "every" && !rest.is_empty() => {
+            WakeCommand::Set(Schedule::Every, when, &text)
+        }
+        [what] if what == "list" => WakeCommand::List,
+        [what, id] if what == "cancel" => WakeCommand::Cancel(id),
+        _ => {
+            eprintln!("{USAGE}");
+            return Ok(ExitCode::from(2));
+        }
+    };
+    println!("{}", wake(env, command)?);
+    Ok(ExitCode::SUCCESS)
+}
+
 fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
@@ -100,7 +128,7 @@ fn run() -> anyhow::Result<ExitCode> {
             if help(arg)
                 && matches!(
                     command.as_str(),
-                    "send" | "play" | "prompt" | "react" | "guide" | "hook" | "backfill"
+                    "send" | "play" | "prompt" | "react" | "wake" | "guide" | "hook" | "backfill"
                 ) =>
         {
             println!("{USAGE}");
@@ -149,6 +177,7 @@ fn run() -> anyhow::Result<ExitCode> {
             queue_reaction(&env, key, to.as_deref())?;
             return Ok(ExitCode::SUCCESS);
         }
+        [command, rest @ ..] if command == "wake" => return wake_command(&env, rest),
         [command, request @ ..] if command == "chats" => {
             let answer = chats::ask(&env, request)?;
             println!("{}", serde_json::to_string_pretty(&answer)?);

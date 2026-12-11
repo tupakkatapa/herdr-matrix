@@ -2850,6 +2850,189 @@ fn react_command_refuses() {
     assert!(!dir.path().join("herdr-matrix/reactions").exists());
 }
 
+/// `herdr-matrix wake` with `XDG_CACHE_HOME` and the variables `vars`, in
+/// `cwd`; its exit code, stdout and stderr.
+fn wake_in(
+    cwd: &Path,
+    cache: &Path,
+    vars: &[(&str, &str)],
+    args: &[&str],
+) -> (Option<i32>, String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_herdr-matrix"))
+        .arg("wake")
+        .args(args)
+        .current_dir(cwd)
+        .env_clear()
+        .env("XDG_CACHE_HOME", cache)
+        .envs(vars.iter().copied())
+        .output()
+        .expect("ran");
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+fn wake(cache: &Path, vars: &[(&str, &str)], args: &[&str]) -> (Option<i32>, String, String) {
+    wake_in(cache, cache, vars, args)
+}
+
+#[test]
+fn wake_command_queues() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    let pane = [("HERDR_PANE_ID", "w1:p2")];
+    for args in [
+        &["at", "2099-01-01 09:00", "Check", "the mail."][..],
+        &["every", "Mon 09:00", "Look."],
+    ] {
+        let (code, out, err) = wake(dir.path(), &pane, args);
+        assert_eq!((code, err.as_str()), (Some(0), ""), "{args:?}");
+        assert!(
+            out.starts_with("Wake ") && out.contains(" queued."),
+            "{out}"
+        );
+    }
+    let (code, out, _) = wake(dir.path(), &pane, &["cancel", "abc"]);
+    assert_eq!(code, Some(0));
+    assert!(out.starts_with("Cancel of wake abc queued."), "{out}");
+    let mut queued: Vec<String> = entries(&dir.path().join("herdr-matrix/wakes"))
+        .into_iter()
+        .map(|e| {
+            format!(
+                "{} {} {} {} {}",
+                e["pane"], e["do"], e["schedule"], e["calendar"], e["text"]
+            )
+        })
+        .collect();
+    queued.sort_unstable();
+    assert_eq!(
+        queued,
+        [
+            r#""w1:p2" "cancel" null null null"#,
+            r#""w1:p2" "set" "at" "2099-01-01 09:00" "Check the mail.""#,
+            r#""w1:p2" "set" "every" "Mon 09:00" "Look.""#,
+        ]
+    );
+    let own = dir.path().join("wakes/nora");
+    let confined = [("HERDR_MATRIX_WAKES", own.to_str().expect("UTF-8"))];
+    let (code, _, _) = wake(dir.path(), &confined, &["at", "2099-01-01", "Hi."]);
+    assert_eq!(code, Some(0));
+    assert_eq!(entries(&own)[0]["pane"], "");
+}
+
+#[test]
+fn wake_command_refuses() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    let pane = [("HERDR_PANE_ID", "w1:p2")];
+    for args in [&["-h"][..], &["--help"]] {
+        let (code, out, err) = wake(dir.path(), &pane, args);
+        assert_eq!((code, err.as_str()), (Some(0), ""), "{args:?}");
+        assert!(out.contains("herdr-matrix wake at <when>"), "{out}");
+    }
+    for args in [
+        &[][..],
+        &["at"],
+        &["at", "hourly"],
+        &["every", "hourly"],
+        &["soon", "hourly", "x"],
+        &["list", "x"],
+        &["cancel"],
+        &["cancel", "a", "b"],
+    ] {
+        let (code, _, err) = wake(dir.path(), &pane, args);
+        assert_eq!(code, Some(2), "{args:?}");
+        assert!(err.starts_with("usage: herdr-matrix"), "{args:?}: {err}");
+    }
+    for (args, why) in [
+        (
+            &["at", "bogus", "x"][..],
+            "bogus: not a systemd calendar expression",
+        ),
+        (
+            &["every", "minutely", "x"],
+            "minutely comes more often than every 15 minutes",
+        ),
+        (
+            &["at", "2020-01-01 10:00", "x"],
+            "2020-01-01 10:00 never comes",
+        ),
+        (
+            &["every", "2099-01-01 09:00", "x"],
+            "2099-01-01 09:00 comes once: use wake at",
+        ),
+        (&["at", "hourly", " "], "the text is empty"),
+    ] {
+        assert_eq!(
+            wake(dir.path(), &pane, args),
+            (Some(1), String::new(), format!("herdr-matrix: {why}\n")),
+            "{args:?}"
+        );
+    }
+    assert_eq!(
+        wake(dir.path(), &[], &["at", "hourly", "x"]),
+        (
+            Some(1),
+            String::new(),
+            "herdr-matrix: wake works only in a herdr pane: HERDR_PANE_ID is not set\n".into()
+        )
+    );
+    assert!(!dir.path().join("herdr-matrix/wakes").exists());
+}
+
+#[test]
+fn wake_list_shows_the_wakes_of_this_agent() {
+    let _serial = serial();
+    let dir = TempDir::new();
+    let pane = [("HERDR_PANE_ID", "w1:p2")];
+    assert_eq!(
+        wake(dir.path(), &pane, &["list"]),
+        (Some(0), "No wakes.\n".into(), String::new())
+    );
+    let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+    fs::create_dir_all(a.join("sub")).expect("mkdir");
+    let shared = dir.path().join("herdr-matrix/wakes");
+    fs::create_dir_all(&shared).expect("mkdir");
+    let wake_of = |id: &str, cwd: &Path, text: &str| {
+        serde_json::json!({"id": id, "cwd": cwd, "schedule": "every", "calendar": "hourly",
+            "text": text, "set": 1.0, "next": 4_000_000_000.0})
+    };
+    let list = serde_json::json!({
+        "wakes": [wake_of("w1", &a, "Look."), wake_of("w2", &b, "Other.")],
+        "refused": [{"id": "x", "why": "the text is empty", "at": 1.0}]});
+    fs::write(shared.join("wakes.list"), list.to_string()).expect("write");
+    let (code, out, _) = wake_in(&a.join("sub"), dir.path(), &pane, &["list"]);
+    assert_eq!(code, Some(0));
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 2, "{out}");
+    assert!(
+        lines[0].starts_with("w1: every hourly, next 2096-"),
+        "{out}"
+    );
+    assert!(lines[0].ends_with(": Look."), "{out}");
+    assert_eq!(lines[1], "Refused x: the text is empty");
+    let (_, out, _) = wake(dir.path(), &pane, &["list"]);
+    let folders: Vec<bool> = out
+        .lines()
+        .take(2)
+        .map(|line| {
+            line.contains(&format!(" in {}: ", a.display()))
+                || line.contains(&format!(" in {}: ", b.display()))
+        })
+        .collect();
+    assert_eq!(folders, [true, true], "{out}");
+    let own = dir.path().join("wakes/nora");
+    fs::create_dir_all(&own).expect("mkdir");
+    let list = serde_json::json!({"wakes": [wake_of("n1", Path::new("/w/n"), "Mine.")]});
+    fs::write(own.join("wakes.list"), list.to_string()).expect("write");
+    let confined = [("HERDR_MATRIX_WAKES", own.to_str().expect("UTF-8"))];
+    let (_, out, _) = wake(dir.path(), &confined, &["list"]);
+    assert!(out.starts_with("n1: every hourly, next "), "{out}");
+    assert!(out.ends_with(": Mine.\n"), "{out}");
+}
+
 /// `herdr-matrix hook` with `XDG_CACHE_HOME`, the variables `vars` and
 /// `input` on stdin; its exit code, stdout and stderr.
 fn hook(cache: &Path, vars: &[(&str, &str)], input: &[u8]) -> (Option<i32>, String, String) {
@@ -3220,7 +3403,7 @@ fn guide_names_each_marker_and_agent_command() {
     ] {
         assert!(GUIDE.contains(word), "{word}");
     }
-    for command in ["send", "react", "chats", "guide"] {
+    for command in ["send", "react", "wake", "chats", "guide"] {
         let command = format!("herdr-matrix {command}");
         assert!(usage.contains(&command), "{command}: {usage}");
         assert!(GUIDE.contains(&command), "{command}");
