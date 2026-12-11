@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::inbound::working_in;
-use super::{Bot, MARK, same_dir};
+use super::{Bot, MARK, STALE, due, same_dir};
 use crate::herdr::Agent;
 use crate::inbox::{self, PollEntry};
 use crate::matrix::{Api as _, As};
@@ -124,7 +124,9 @@ impl Bot {
     /// queue is of the agent in its pane, one of a confined agent's queue
     /// of that agent, whatever the entry names. A queue that cannot be
     /// read holds nothing. An entry that cannot be posted is logged. A poll
-    /// that waits goes back to its queue, and so do those after it.
+    /// that waits goes back to its queue, and so do those after it; so
+    /// does one that Matrix fails to take for a while, until it is older
+    /// than `STALE`.
     pub(super) fn take_polls(&mut self, agents: &[Agent]) {
         for (dir, cwd) in self.poll_queues() {
             let label = format!("polls in {}", dir.display());
@@ -147,6 +149,10 @@ impl Bot {
                     match self.post_poll(a, &entry) {
                         Ok(true) => continue,
                         Ok(false) => waits = true,
+                        Err(err) if err.transient() && !due(self.now(), entry.at, STALE) => {
+                            self.log(&format!("error: {} poll: {err}", a.pane_id));
+                            waits = true;
+                        }
                         Err(err) => {
                             self.log(&format!("error: {} poll: {err}", a.pane_id));
                             continue;

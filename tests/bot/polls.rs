@@ -590,3 +590,21 @@ fn agent_has_5_open_polls_at_most() {
             .any(|l| l == "error: wA:p1 poll: the agent has 5 open polls")
     );
 }
+
+#[test]
+fn poll_whose_post_fails_for_a_while_is_tried_again_until_it_is_stale() {
+    let mut t = T::new();
+    idle(&mut t);
+    t.matrix.0.borrow_mut().fail_send = 1;
+    ask(&mut t);
+    assert!(t.bot.state().polls.is_empty());
+    assert_eq!(fs::read_dir(t.polls()).expect("list").count(), 1);
+    t.bot.local().expect("local");
+    assert_eq!(t.bot.state().polls.len(), 1);
+    t.matrix.0.borrow_mut().fail_send = 1;
+    queue(&t, &t.polls(), "wA:p1", "Later?", &["Yes", "No"]);
+    t.advance(601.0);
+    t.bot.local().expect("local");
+    assert_eq!(t.bot.state().polls.len(), 1);
+    assert_eq!(fs::read_dir(t.polls()).expect("list").count(), 0);
+}
