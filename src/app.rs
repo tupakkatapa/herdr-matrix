@@ -888,7 +888,7 @@ pub fn wake(env: &dyn Fn(&str) -> Option<String>, command: WakeCommand) -> Resul
             WakeAsk::Set {
                 schedule,
                 calendar: calendar.to_owned(),
-                text: text.to_owned(),
+                text: wake::clean_text(text),
             },
         ),
     };

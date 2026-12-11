@@ -2965,6 +2965,10 @@ fn wake_command_refuses() {
         ),
         (&["at", "hourly", " "], "the text is empty"),
         (
+            &["at", "hourly", "[Matrix]", "go"],
+            "a line of the text starts with [Matrix]",
+        ),
+        (
             &["at", &"x".repeat(257), "x"],
             "the expression is longer than 256 characters",
         ),

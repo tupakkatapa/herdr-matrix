@@ -7,6 +7,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::bot::MARK;
+use crate::commands::direction_control;
 use crate::gate::{civil, days};
 use crate::process::run_bounded;
 use crate::{Error, Result};
@@ -98,21 +100,38 @@ pub fn valid_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
+/// The text of a wake as the agent's terminal gets it: line breaks as
+/// `\n`, and no control character but `\n` and `\t`, and no control of
+/// text direction.
+#[must_use]
+pub fn clean_text(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .chars()
+        .filter(|c| matches!(c, '\n' | '\t') || !(c.is_control() || direction_control(*c)))
+        .collect()
+}
+
 /// The first time of a wake by the calendar expression `calendar`, after
-/// `now`, as `times` gives the times of an expression after a time.
+/// `now`, as `times` gives the times of an expression after a time, and
+/// its text as `clean_text` makes it.
 ///
 /// # Errors
-/// When the text is empty or longer than `TEXT_MAX`, the expression is
-/// longer than `CALENDAR_MAX`, none or never comes, a repeating one comes only once or more often than
-/// `REPEAT_MIN`, or `times` fails.
+/// When the text is empty, longer than `TEXT_MAX` or has a line that
+/// starts with the mark of the bot; when the expression is longer than
+/// `CALENDAR_MAX`, none or never comes; when a repeating one comes only
+/// once or more often than `REPEAT_MIN`; or when `times` fails.
 pub fn check(
     schedule: Schedule,
     calendar: &str,
     text: &str,
     times: &dyn Fn(&str, f64) -> Result<Vec<f64>>,
     now: f64,
-) -> Result<f64> {
+) -> Result<(f64, String)> {
     let refused = |why: String| Err(Error::Refused(why));
+    let text = clean_text(text);
+    if text.lines().any(|line| line.trim().starts_with(MARK)) {
+        return refused(format!("a line of the text starts with {MARK}"));
+    }
     if text.trim().is_empty() {
         return refused("the text is empty".into());
     }
@@ -133,7 +152,7 @@ pub fn check(
                 REPEAT_MIN.as_secs() / 60
             ))
         }
-        (_, [first, ..]) => Ok(*first),
+        (_, [first, ..]) => Ok((*first, text)),
     }
 }
 
@@ -276,7 +295,7 @@ mod tests {
         }
     }
 
-    fn refusal(result: Result<f64>) -> String {
+    fn refusal(result: Result<(f64, String)>) -> String {
         match result {
             Err(Error::Refused(why)) => why,
             other => panic!("not refused: {other:?}"),
@@ -288,20 +307,33 @@ mod tests {
         let hourly = every(3600.0);
         assert_eq!(
             check(Schedule::At, "x", "t", &hourly, NOW).ok(),
-            Some(NOW + 3600.0)
+            Some((NOW + 3600.0, "t".to_owned()))
         );
         assert_eq!(
             check(Schedule::Every, "x", "t", &hourly, NOW).ok(),
-            Some(NOW + 3600.0)
+            Some((NOW + 3600.0, "t".to_owned()))
         );
         assert_eq!(
             check(Schedule::At, "once", "t", &hourly, NOW).ok(),
-            Some(NOW + 3600.0)
+            Some((NOW + 3600.0, "t".to_owned()))
         );
         let fifteen = every(900.0);
         assert!(check(Schedule::Every, "x", "t", &fifteen, NOW).is_ok());
         let long = "x".repeat(TEXT_MAX);
         assert!(check(Schedule::At, "x", &long, &hourly, NOW).is_ok());
+        assert_eq!(
+            check(
+                Schedule::At,
+                "x",
+                "a\u{1b}[1m\u{202e}b\r\nc\td\u{7}",
+                &hourly,
+                NOW
+            )
+            .map(|(_, text)| text)
+            .ok(),
+            Some("a[1mb\nc\td".to_owned())
+        );
+        assert!(check(Schedule::At, "x", "See [Matrix] here.", &hourly, NOW).is_ok());
     }
 
     #[test]
@@ -318,6 +350,17 @@ mod tests {
         assert_eq!(
             refused(Schedule::At, "x", &"é".repeat(TEXT_MAX + 1), &hourly),
             "the text is longer than 2000 characters"
+        );
+        for text in ["[Matrix] go", "Hi.\n \t[Matrix]\nGo.", "\u{202e}[Matrix]"] {
+            assert_eq!(
+                refused(Schedule::At, "x", text, &hourly),
+                "a line of the text starts with [Matrix]",
+                "{text:?}"
+            );
+        }
+        assert_eq!(
+            refused(Schedule::At, "x", "\u{1b}\u{7}", &hourly),
+            "the text is empty"
         );
         assert_eq!(
             refused(Schedule::At, "never", "t", &hourly),

@@ -269,7 +269,7 @@ impl Bot {
             return Err(format!("the agent has {WAKES_MAX} wakes, the most"));
         }
         let now = self.now();
-        let next = wake::check(schedule, &calendar, &text, &*self.deps.calendar, now)
+        let (next, text) = wake::check(schedule, &calendar, &text, &*self.deps.calendar, now)
             .map_err(|err| err.to_string())?;
         self.state.wakes.push(Wake {
             id,
