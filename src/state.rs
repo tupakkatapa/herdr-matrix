@@ -290,9 +290,9 @@ pub struct StatusPost {
 
 /// A poll of an agent in `room`, open: the event that the bot posted, as
 /// `user`, else as the bot. `owner` is the agent, as for a status, and
-/// `name` its name then. `question` and `options` are as the agent wrote
-/// them; the id of each option is its number. `at` is when the bot posted
-/// it, in seconds since the epoch.
+/// `pane` and `name` its pane and name then. `question` and `options` are
+/// as the agent wrote them; the id of each option is its number. `at` is
+/// when the bot posted it, in seconds since the epoch.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PollPost {
@@ -301,6 +301,7 @@ pub struct PollPost {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
     pub owner: String,
+    pub pane: String,
     pub name: String,
     pub question: String,
     pub options: Vec<String>,

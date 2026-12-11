@@ -4,6 +4,8 @@ use super::{Delivery, Then};
 use crate::Result;
 use crate::bot::polls::CLOSED;
 use crate::bot::{Bot, To};
+use crate::herdr::Agent;
+use crate::state::PollPost;
 
 impl Bot {
     /// The owner's first vote in the open poll `poll` of this chat, from
@@ -11,8 +13,9 @@ impl Bot {
     /// its agent as a note: `Poll "<question>": <option>`. The poll ends
     /// once the note reached the agent; until then, it takes no other
     /// vote. A vote with no answer, or with an answer that is not an
-    /// option, does nothing. When the agent is gone, the chat says so
-    /// quietly. While herdr cannot list the agents, the poll stays open.
+    /// option, does nothing. When no agent or several could take it, the
+    /// chat says so quietly, and the poll stays open, as it does while
+    /// herdr cannot list the agents.
     pub(super) fn vote(
         &mut self,
         poll: &str,
@@ -39,17 +42,13 @@ impl Bot {
             return Ok(());
         };
         let agents = self.agents()?;
-        let Some(a) = agents.iter().find(|a| self.status_owner(a) == post.owner) else {
-            self.state.polls.remove(at);
-            self.save()?;
-            self.log(&format!(
-                "poll of \"{}\" closed: its agent is not running",
-                post.owner
-            ));
-            self.end_poll(&post, CLOSED);
-            let said = format!("**{}** is gone; your vote was not sent.", post.name);
-            self.say(&said, To::chat(chat.as_ref()).quiet())?;
-            return Ok(());
+        let a = match self.voter(&post, own_pane, &agents) {
+            Ok(a) => a,
+            Err(said) => {
+                self.log(&format!("poll of \"{}\": vote not sent", post.owner));
+                self.say(&said, To::chat(chat.as_ref()).quiet())?;
+                return Ok(());
+            }
         };
         let note = format!("Poll \"{}\": {option}", post.question);
         let event = post.event;
@@ -59,6 +58,35 @@ impl Bot {
             return Err(err);
         }
         self.give_note(a, Delivery::Vote, note, chat.as_ref(), Then::EndPoll(event))
+    }
+
+    /// The agent of the poll `post` among `agents`: the one in the pane of
+    /// the own chat `own_pane`, else in the pane of the poll, else the one
+    /// agent of its sandbox or folder. What the chat says, when no agent
+    /// or more than one is.
+    fn voter<'a>(
+        &self,
+        post: &PollPost,
+        own_pane: Option<&str>,
+        agents: &'a [Agent],
+    ) -> std::result::Result<&'a Agent, String> {
+        let of = |a: &&Agent| self.status_owner(a) == post.owner;
+        let mut panes = own_pane.into_iter().chain([post.pane.as_str()]);
+        if let Some(a) = panes.find_map(|pane| agents.iter().filter(of).find(|a| a.pane_id == pane))
+        {
+            return Ok(a);
+        }
+        let name = &post.name;
+        match agents.iter().filter(of).collect::<Vec<_>>()[..] {
+            [a] => Ok(a),
+            [] => Err(format!(
+                "**{name}** is not running; your vote was not sent. Vote again when it runs."
+            )),
+            ref many => Err(format!(
+                "{} agents could take your vote in the poll of **{name}**; it was not sent.",
+                many.len()
+            )),
+        }
     }
 
     /// What follows the note of the owner's vote in the poll `event`: the

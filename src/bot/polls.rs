@@ -214,6 +214,7 @@ impl Bot {
                 As::User(user) => Some(user.to_owned()),
             },
             owner: self.status_owner(a),
+            pane: a.pane_id.clone(),
             name: a.name.clone(),
             question,
             options,

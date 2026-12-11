@@ -221,7 +221,7 @@ fn poll_in_an_own_chat_is_of_its_user_and_names_no_agent() {
 }
 
 #[test]
-fn vote_for_an_agent_that_is_gone_ends_the_poll_and_says_so() {
+fn vote_for_an_agent_that_is_gone_keeps_the_poll_and_says_so() {
     let mut t = T::new();
     idle(&mut t);
     ask(&mut t);
@@ -230,14 +230,71 @@ fn vote_for_an_agent_that_is_gone_ends_the_poll_and_says_so() {
     t.poll();
     t.event_in(None, owner_vote("$v1", &poll, "1"));
     assert!(t.prompts().is_empty());
-    assert_eq!(t.last_msg(), "repo-wA is gone; your vote was not sent.");
-    assert!(
-        t.log_lines()
-            .iter()
-            .any(|l| l == "poll of \"wA:p1\" closed: its agent is not running")
+    assert_eq!(
+        t.last_msg(),
+        "repo-wA is not running; your vote was not sent. Vote again when it runs."
     );
-    assert_eq!(sent(&t, &t.room, END)[0].1["body"], "The poll is closed.");
-    assert!(t.bot.state().polls.is_empty());
+    assert!(sent(&t, &t.room, END).is_empty());
+    assert_eq!(t.bot.state().polls[0].voted, None);
+}
+
+/// Agents idle in their panes, each in its folder.
+fn agents(t: &mut T, panes: &[(&str, &str)]) {
+    for (pane, cwd) in panes {
+        t.herdr
+            .0
+            .borrow_mut()
+            .cwd
+            .insert((*pane).into(), (*cwd).into());
+        t.set(pane, "idle");
+    }
+    t.poll();
+}
+
+#[test]
+fn vote_goes_to_the_agent_in_the_pane_of_the_poll_in_a_shared_folder() {
+    let mut t = T::new();
+    agents(&mut t, &[("wA:p1", "/w/a"), ("wB:p1", "/w/a")]);
+    queue(&t, &t.polls(), "wB:p1", "Which one?", &["Red", "Blue"]);
+    t.bot.local().expect("local");
+    assert_eq!(t.bot.state().polls[0].pane, "wB:p1");
+    let poll = poll_event(&t);
+    t.event_in(None, owner_vote("$v1", &poll, "1"));
+    let prompted: Vec<String> = t
+        .herdr
+        .did("prompt")
+        .into_iter()
+        .map(|c| c[2].clone())
+        .collect();
+    assert_eq!(prompted, ["wB:p1"]);
+}
+
+#[test]
+fn vote_of_a_pane_that_is_gone_goes_to_the_one_agent_of_its_folder_only() {
+    let mut t = T::new();
+    agents(&mut t, &[("wA:p1", "/w/a"), ("wB:p1", "/w/b")]);
+    queue(&t, &t.polls(), "wB:p1", "Which one?", &["Red", "Blue"]);
+    t.bot.local().expect("local");
+    let poll = poll_event(&t);
+    t.herdr.remove("wB:p1");
+    agents(&mut t, &[("wB:p2", "/w/b"), ("wB:p3", "/w/b")]);
+    t.event_in(None, owner_vote("$v1", &poll, "1"));
+    assert!(t.prompts().is_empty());
+    assert_eq!(
+        t.last_msg(),
+        "2 agents could take your vote in the poll of repo-wB; it was not sent."
+    );
+    assert_eq!(t.bot.state().polls.len(), 1);
+    t.herdr.remove("wB:p3");
+    t.poll();
+    t.event_in(None, owner_vote("$v2", &poll, "2"));
+    let prompted: Vec<String> = t
+        .herdr
+        .did("prompt")
+        .into_iter()
+        .map(|c| c[2].clone())
+        .collect();
+    assert_eq!(prompted, ["wB:p2"]);
 }
 
 #[test]
