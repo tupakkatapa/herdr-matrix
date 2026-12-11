@@ -394,3 +394,69 @@ fn cancel_queued_before_the_time_of_a_wake_wins() {
     assert!(t.herdr.did("prompt").is_empty());
     assert!(t.bot.state().wakes.is_empty());
 }
+
+#[test]
+fn wake_waits_for_its_agent_and_then_comes_late() {
+    let mut t = T::new();
+    agents(&mut t, &[("wA:p1", "/w/a")]);
+    let (set_at, due) = (t.now(), t.now() + 60.0);
+    queue(
+        &t,
+        &t.wakes(),
+        "wA:p1",
+        "w1",
+        set(Schedule::At, &format!("@{due}"), "Back."),
+    );
+    t.bot.local().expect("local");
+    t.herdr.remove("wA:p1");
+    t.poll();
+    t.clock.set(due + 600.0);
+    t.bot = t.make();
+    t.bot.local().expect("local");
+    assert!(t.herdr.did("prompt").is_empty());
+    assert_eq!(ids(&t.bot.state().wakes), ["w1"]);
+    agents(&mut t, &[("wA:p2", "/w/a")]);
+    t.bot.local().expect("local");
+    let text = format!(
+        "[Wake you set {}, due {}, late] Back.",
+        utc(set_at),
+        utc(due)
+    );
+    assert_eq!(
+        t.herdr.did("prompt"),
+        vec![c(&["agent", "prompt", "wA:p2", &text])]
+    );
+    assert!(t.bot.state().wakes.is_empty());
+}
+
+#[test]
+fn wake_without_its_agent_for_a_day_comes_once_late_and_is_logged() {
+    let mut t = T::new();
+    agents(&mut t, &[("wA:p1", "/w/a")]);
+    let due = t.now() + 60.0;
+    queue(
+        &t,
+        &t.wakes(),
+        "wA:p1",
+        "w1",
+        set(Schedule::At, &format!("@{due}"), "Back."),
+    );
+    t.bot.local().expect("local");
+    t.herdr.remove("wA:p1");
+    t.clock.set(due + 3600.0);
+    t.bot.local().expect("local");
+    assert_eq!(ids(&t.bot.state().wakes), ["w1"]);
+    t.clear_log();
+    t.clock.set(due + 86_400.0 + 1.0);
+    t.bot.local().expect("local");
+    assert!(t.bot.state().wakes.is_empty());
+    let log = t.log_lines();
+    assert!(
+        log.contains(&"wake w1 of \"/w/a\" came late: 0 agents work in its folder".to_owned()),
+        "{log:?}"
+    );
+    assert!(
+        log.contains(&"prompt for \"/w/a\" dropped: it matches 0 agents".to_owned()),
+        "{log:?}"
+    );
+}

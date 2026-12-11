@@ -12,6 +12,8 @@ use crate::wake::{self, LIST, List, REPEAT_MIN, Refused, Schedule, WAKES_MAX, Wa
 
 /// How long after its time a wake that comes is late
 const LATE: Duration = Duration::from_mins(1);
+/// How long a wake waits for the one agent of its folder at most
+const WAIT_MAX: Duration = Duration::from_hours(24);
 /// Refused entries a list keeps
 const REFUSED_KEPT: usize = 10;
 /// Characters of the id of a refused entry that a list shows at most
@@ -20,14 +22,16 @@ const REFUSED_ID_MAX: usize = 64;
 impl Bot {
     /// Queues the prompt of each wake whose time came, as
     /// `herdr-matrix prompt --cwd` does, marked late when it comes later
-    /// than `LATE`. A wake at a time then goes; a repeating one comes next
-    /// at its first time after now, and `REPEAT_MIN` after this time at
-    /// the soonest. A wake of an agent that may set none goes.
+    /// than `LATE`. A wake waits while not one of `agents` works in its
+    /// folder, `WAIT_MAX` at most. A wake at a time then goes; a repeating
+    /// one comes next at its first time after now, and `REPEAT_MIN` after
+    /// this time at the soonest. A wake of an agent that may set none
+    /// goes.
     ///
     /// # Errors
     /// When the next time of a repeating wake cannot be read: it and the
     /// wakes after it wait for the next try.
-    pub(super) fn fire_wakes(&mut self) -> Result<()> {
+    pub(super) fn fire_wakes(&mut self, agents: &[Agent]) -> Result<()> {
         if !self.wakes_due() {
             return Ok(());
         }
@@ -36,6 +40,14 @@ impl Bot {
         let mut kept = Vec::new();
         for wake in std::mem::take(&mut self.state.wakes) {
             if wake.next > now || done.is_err() {
+                kept.push(wake);
+                continue;
+            }
+            let here = agents
+                .iter()
+                .filter(|a| a.cwd.as_deref().is_some_and(|cwd| same_dir(cwd, &wake.cwd)))
+                .count();
+            if here != 1 && now - wake.next <= WAIT_MAX.as_secs_f64() {
                 kept.push(wake);
                 continue;
             }
@@ -60,7 +72,11 @@ impl Bot {
             };
             let late = now - wake.next > LATE.as_secs_f64();
             self.queue_wake_prompt(&wake, now, late);
-            self.log(&format!("{of} came{}", if late { " late" } else { "" }));
+            if here == 1 {
+                self.log(&format!("{of} came{}", if late { " late" } else { "" }));
+            } else {
+                self.log(&format!("{of} came late: {here} agents work in its folder"));
+            }
             if let Some(next) = next {
                 kept.push(Wake { next, ..wake });
             }
