@@ -288,8 +288,7 @@ impl Bot {
     /// When Matrix fails: a notice that the bot failed to unpin is not
     /// redacted.
     fn clear_status(&mut self, room: &str, by: As, event: &str) -> Result<()> {
-        let state = self.matrix.room_state(room, by)?;
-        let mut pins = pinned(&state);
+        let mut pins = self.pins(room, by)?;
         let before = pins.len();
         pins.retain(|pin| pin != event);
         if pins.len() < before {
@@ -333,6 +332,25 @@ impl Bot {
         self.notice(&text, To::chat(chat).quiet());
     }
 
+    /// The pinned events of a room, in order, as the homeserver holds them
+    /// now.
+    ///
+    /// # Errors
+    /// When Matrix fails.
+    fn pins(&mut self, room: &str, by: As) -> Result<Vec<String>> {
+        let content = self.matrix.state_event(room, by, PINS, "")?;
+        Ok(content
+            .as_ref()
+            .and_then(|c| c["pinned"].as_array())
+            .map(|pins| {
+                pins.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
     /// Adds `event` to the pinned events of a room, keeping the pins there
     /// but `gone`. Why, when the user who speaks there lacks the power
     /// level for it.
@@ -354,7 +372,7 @@ impl Bot {
         if let Some(why) = pin_refused(&state, &me) {
             return Ok(Some(why));
         }
-        let before = pinned(&state);
+        let before = self.pins(room, by)?;
         let mut pins = before.clone();
         pins.retain(|pin| pin != event && Some(pin.as_str()) != gone);
         pins.push(event.to_owned());
@@ -372,19 +390,6 @@ fn content<'a>(state: &'a [Value], kind: &str) -> Option<&'a Value> {
         .iter()
         .find(|ev| ev["type"] == kind && ev["state_key"] == "")
         .map(|ev| &ev["content"])
-}
-
-/// The pinned events of a room, in order.
-fn pinned(state: &[Value]) -> Vec<String> {
-    content(state, PINS)
-        .and_then(|c| c["pinned"].as_array())
-        .map(|pins| {
-            pins.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 /// Why `user` may not pin in a room with the state `state`, as its power

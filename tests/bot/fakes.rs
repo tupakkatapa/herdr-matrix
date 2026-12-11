@@ -372,10 +372,10 @@ impl MatrixState {
         })
     }
 
-    /// The answer to a send or a redaction of `user`, else `{}`. A send
-    /// again under the same transaction id answers as the first did, and
-    /// stores nothing.
-    fn put(&mut self, path: &str, user: &str, body: Option<&Value>) -> Result<Value> {
+    /// The answer to a send, a redaction, or a read or change of the pins,
+    /// of `user`, else `{}`. A send again under the same transaction id
+    /// answers as the first did, and stores nothing.
+    fn put(&mut self, method: &str, path: &str, user: &str, body: Option<&Value>) -> Result<Value> {
         if path.contains("/send/") && self.fail_send > 0 {
             self.fail_send -= 1;
             self.calls.pop();
@@ -400,6 +400,18 @@ impl MatrixState {
             return Err(err);
         }
         if let ["", "rooms", room, "state", PINS, key] = path.split('/').collect::<Vec<_>>()[..] {
+            if method == "GET" {
+                let events = self.state.get(&unquote(room)).into_iter().flatten();
+                return events
+                    .filter(|ev| ev["type"] == PINS && ev["state_key"] == unquote(key).as_str())
+                    .map(|ev| ev["content"].clone())
+                    .next()
+                    .ok_or_else(|| Error::Http {
+                        status: 404,
+                        code: "M_NOT_FOUND".into(),
+                        body: br#"{"errcode": "M_NOT_FOUND"}"#.to_vec(),
+                    });
+            }
             let events = self.state.entry(unquote(room)).or_default();
             events.retain(|ev| ev["type"] != PINS);
             events.push(
@@ -678,7 +690,7 @@ impl Matrix for FakeMatrix {
         if path == "/upload" {
             return Ok(json!({"content_uri": "mxc://example.org/pic"}));
         }
-        s.put(path, user.as_deref().unwrap_or(BOT), body)
+        s.put(method, path, user.as_deref().unwrap_or(BOT), body)
     }
 
     fn upload(&mut self, data: &mut dyn Source, len: u64, content_type: &str) -> Result<String> {

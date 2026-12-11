@@ -176,6 +176,25 @@ pub trait Api: Matrix {
         }
     }
 
+    /// The content of the state event of the type `kind` and the key `key`
+    /// of a room; none when the room has none.
+    ///
+    /// # Errors
+    /// When the request fails.
+    fn state_event(&mut self, room: &str, by: As, kind: &str, key: &str) -> Result<Option<Value>> {
+        let got = self.call(
+            "GET",
+            &format!("/rooms/{}/state/{kind}/{}", quote(room), quote(key)),
+            None,
+            &by.query(),
+            DEFAULT_TIMEOUT,
+        );
+        match got {
+            Err(Error::Http { status: 404, .. }) => Ok(None),
+            got => got.map(Some),
+        }
+    }
+
     /// Puts the state event of the type `kind` and the key `key` in a room.
     ///
     /// # Errors

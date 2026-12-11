@@ -519,3 +519,23 @@ fn notice_of_an_agent_that_is_gone_for_a_while_is_cleared() {
     assert_eq!(t.matrix.redactions(), [(t.room.clone(), BOT.into(), event)]);
     assert!(t.bot.state().status.is_empty());
 }
+
+#[test]
+fn pins_are_read_again_just_before_each_change() {
+    let mut t = T::new();
+    idle(&mut t);
+    status(&mut t, Some("Busy."));
+    status(&mut t, None);
+    let path = format!("/rooms/{}/state/{PINS}/", quote(&t.room));
+    let calls = t.matrix.calls();
+    let puts: Vec<usize> = (0..calls.len())
+        .filter(|&i| calls[i].0 == "PUT" && calls[i].1 == path)
+        .collect();
+    assert_eq!(puts.len(), 2);
+    for i in puts {
+        assert_eq!(
+            (calls[i - 1].0.as_str(), calls[i - 1].1.as_str()),
+            ("GET", path.as_str())
+        );
+    }
+}
