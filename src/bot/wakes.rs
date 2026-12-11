@@ -28,10 +28,10 @@ impl Bot {
     /// When the next time of a repeating wake cannot be read: it and the
     /// wakes after it wait for the next try.
     pub(super) fn fire_wakes(&mut self) -> Result<()> {
-        let now = self.now();
-        if !self.state.wakes.iter().any(|w| w.next <= now) {
+        if !self.wakes_due() {
             return Ok(());
         }
+        let now = self.now();
         let mut done = Ok(());
         let mut kept = Vec::new();
         for wake in std::mem::take(&mut self.state.wakes) {
@@ -118,6 +118,12 @@ impl Bot {
             .into_iter()
             .chain(confined)
             .collect()
+    }
+
+    /// True when the time of a wake came.
+    pub(super) fn wakes_due(&self) -> bool {
+        let now = self.now();
+        self.state.wakes.iter().any(|w| w.next <= now)
     }
 
     /// True when a queue of wakes holds an entry.

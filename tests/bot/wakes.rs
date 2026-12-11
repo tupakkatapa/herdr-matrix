@@ -379,3 +379,18 @@ fn agent_whose_wakes_are_off_sets_none_and_its_wakes_go() {
         ["wake w1 of \"/w/a\" dropped: wakes are off for its agent"]
     );
 }
+
+#[test]
+fn cancel_queued_before_the_time_of_a_wake_wins() {
+    let mut t = T::new();
+    agents(&mut t, &[("wA:p1", "/w/a")]);
+    let due = t.now() + 60.0;
+    let ask = set(Schedule::At, &format!("@{due}"), "Too late.");
+    queue(&t, &t.wakes(), "wA:p1", "w1", ask);
+    t.bot.local().expect("local");
+    t.advance(60.0);
+    queue(&t, &t.wakes(), "wA:p1", "w1", WakeAsk::Cancel);
+    t.bot.local().expect("local");
+    assert!(t.herdr.did("prompt").is_empty());
+    assert!(t.bot.state().wakes.is_empty());
+}
