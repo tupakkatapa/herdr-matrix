@@ -136,6 +136,8 @@ enum Then {
     /// The agent got the owner's event `id` with this text
     Remember(String, String),
     Reacted(Option<String>, OwnerReaction),
+    /// The note of the owner's vote in the poll of this event
+    EndPoll(String),
 }
 
 /// Who files from the chat are for: the agent in a pane, from the main chat

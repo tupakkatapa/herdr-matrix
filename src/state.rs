@@ -305,6 +305,10 @@ pub struct PollPost {
     pub question: String,
     pub options: Vec<String>,
     pub at: f64,
+    /// The option of the owner's vote, while its note waits to reach the
+    /// agent
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voted: Option<String>,
 }
 
 /// A prompt whose answer the bot waits for.

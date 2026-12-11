@@ -218,10 +218,34 @@ impl Bot {
             question,
             options,
             at: self.now(),
+            voted: None,
         });
         self.save()?;
         self.log(&format!("{} poll posted", a.pane_id));
         Ok(true)
+    }
+
+    /// Ends the poll of the event `event` with `text`, and forgets it.
+    pub(super) fn close_poll(&mut self, event: &str, text: &str) {
+        let Some(at) = self.state.polls.iter().position(|p| p.event == event) else {
+            return;
+        };
+        let post = self.state.polls.remove(at);
+        if let Err(err) = self.save() {
+            self.log(&format!("error: {err}"));
+        }
+        self.end_poll(&post, text);
+    }
+
+    /// Lets the poll of the event `event` take a vote again.
+    pub(super) fn unvote(&mut self, event: &str) {
+        let Some(post) = self.state.polls.iter_mut().find(|p| p.event == event) else {
+            return;
+        };
+        post.voted = None;
+        if let Err(err) = self.save() {
+            self.log(&format!("error: {err}"));
+        }
     }
 
     /// Ends the poll `post`, which the bot no longer keeps, with `text` as

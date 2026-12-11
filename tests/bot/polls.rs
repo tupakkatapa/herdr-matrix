@@ -404,3 +404,84 @@ fn vote_while_herdr_fails_keeps_the_poll_open_for_the_next_vote() {
     t.event_in(None, owner_vote("$v2", &poll, "2"));
     assert_eq!(t.prompts(), ["Poll \"Which one?\": Blue"]);
 }
+
+#[test]
+fn vote_for_an_agent_that_waits_on_a_choice_ends_the_poll_once_it_reached_it() {
+    let mut t = T::new();
+    idle(&mut t);
+    ask(&mut t);
+    let poll = poll_event(&t);
+    t.set("wA:p1", "blocked");
+    t.poll();
+    t.event_in(None, owner_vote("$v1", &poll, "2"));
+    assert!(t.prompts().is_empty());
+    assert_eq!(
+        t.last_msg(),
+        "repo-wA waits on a choice; your vote goes to it after that."
+    );
+    assert!(sent(&t, &t.room, END).is_empty());
+    assert_eq!(t.bot.state().polls[0].voted.as_deref(), Some("Blue"));
+    t.event_in(None, owner_vote("$v2", &poll, "1"));
+    idle(&mut t);
+    assert_eq!(t.prompts(), ["Poll \"Which one?\": Blue"]);
+    assert_eq!(
+        sent(&t, &t.room, END)[0].1["body"],
+        "The poll is closed. Answer: Blue"
+    );
+    assert!(t.bot.state().polls.is_empty());
+}
+
+#[test]
+fn vote_that_herdr_fails_to_send_keeps_the_poll_open() {
+    let mut t = T::new();
+    idle(&mut t);
+    ask(&mut t);
+    let poll = poll_event(&t);
+    let prompt = ("agent".to_owned(), "prompt".to_owned());
+    t.herdr.0.borrow_mut().broken.insert(prompt.clone());
+    t.event_in(None, owner_vote("$v1", &poll, "1"));
+    assert!(sent(&t, &t.room, END).is_empty());
+    assert_eq!(t.bot.state().polls[0].voted, None);
+    t.herdr.0.borrow_mut().broken.remove(&prompt);
+    t.event_in(None, owner_vote("$v2", &poll, "2"));
+    assert_eq!(
+        t.prompts(),
+        ["Poll \"Which one?\": Red", "Poll \"Which one?\": Blue"]
+    );
+    assert_eq!(sent(&t, &t.room, END).len(), 1);
+}
+
+const AGAIN: &str = "repo-wA did not get your vote. Vote again in the poll.";
+
+#[test]
+fn held_vote_that_goes_stale_opens_the_poll_again() {
+    let mut t = T::new();
+    idle(&mut t);
+    ask(&mut t);
+    let poll = poll_event(&t);
+    t.set("wA:p1", "blocked");
+    t.poll();
+    t.event_in(None, owner_vote("$v1", &poll, "2"));
+    t.advance(601.0);
+    t.poll();
+    assert_eq!(t.last_msg(), AGAIN);
+    assert_eq!(t.bot.state().polls[0].voted, None);
+    assert!(sent(&t, &t.room, END).is_empty());
+}
+
+#[test]
+fn held_vote_lost_in_a_restart_opens_the_poll_again() {
+    let mut t = T::new();
+    idle(&mut t);
+    ask(&mut t);
+    let poll = poll_event(&t);
+    t.set("wA:p1", "blocked");
+    t.poll();
+    t.event_in(None, owner_vote("$v1", &poll, "2"));
+    t.bot = t.make();
+    idle(&mut t);
+    assert_eq!(t.last_msg(), AGAIN);
+    assert_eq!(t.bot.state().polls[0].voted, None);
+    t.event_in(None, owner_vote("$v2", &poll, "1"));
+    assert_eq!(t.prompts(), ["Poll \"Which one?\": Red"]);
+}

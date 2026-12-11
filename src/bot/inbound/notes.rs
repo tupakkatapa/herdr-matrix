@@ -1,6 +1,7 @@
 //! Notes the bot writes to an agent for the owner, held while the agent
 //! waits on a choice.
 
+use super::votes::vote_again;
 use super::{Delivery, HeldNote, Then};
 use crate::bot::poll::Expect;
 use crate::bot::{Bot, STALE, To, herdr_failed};
@@ -72,14 +73,16 @@ impl Bot {
 
     fn send_note(&mut self, a: &Agent, note: HeldNote) -> Result<()> {
         let chat = note.chat.as_ref();
-        if self.note(a, note.kind, &note.text, chat)? {
-            match note.then {
-                Then::Nothing => {}
-                Then::Remember(id, text) => self.remember(&id, &a.pane_id, &text, chat),
-                Then::Reacted(id, reacted) => self.owner_reacted(id.as_deref(), reacted),
-            }
+        let sent = self.note(a, note.kind, &note.text, chat);
+        let arrived = matches!(sent, Ok(true));
+        match note.then {
+            Then::EndPoll(event) => self.vote_sent(&event, arrived),
+            _ if !arrived => {}
+            Then::Nothing => {}
+            Then::Remember(id, text) => self.remember(&id, &a.pane_id, &text, chat),
+            Then::Reacted(id, reacted) => self.owner_reacted(id.as_deref(), reacted),
         }
-        Ok(())
+        sent.map(|_| ())
     }
 
     /// Sends the held notes of the agents that no longer wait on a choice,
@@ -122,6 +125,11 @@ impl Bot {
         let thread = self.turn_thread(&note.pane);
         let to = To::chat(note.chat.as_ref()).thread(thread.as_ref());
         let said = format!("**{}** did not get {what}.", note.name);
+        if let Then::EndPoll(event) = &note.then {
+            self.unvote(event);
+            self.say(&vote_again(&note.name), to.quiet())?;
+            return Ok(());
+        }
         // A correction is worth sending again
         if note.kind == Delivery::Correction {
             self.say(&format!("{said} Send it as a new message."), to)?;
