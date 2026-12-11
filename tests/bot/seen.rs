@@ -98,6 +98,7 @@ fn confined(t: &mut T, cwd: &str, chat: bool) -> PathBuf {
             events: None,
             wakes: None,
             status: None,
+            poll: None,
         }),
         ..AgentSettings::default()
     }];

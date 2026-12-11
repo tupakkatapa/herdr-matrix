@@ -75,6 +75,7 @@ impl Bot {
             }
             What::Text(text) => (text.clone(), None),
             What::Reaction { .. }
+            | What::Vote { .. }
             | What::Edit { .. }
             | What::Redaction { .. }
             | What::Unread(_)

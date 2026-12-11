@@ -242,6 +242,7 @@ fn confine(t: &mut T) -> PathBuf {
         events: None,
         wakes: None,
         status: None,
+        poll: None,
     };
     for dir in [&sandbox.state, &sandbox.uploads] {
         fs::DirBuilder::new()

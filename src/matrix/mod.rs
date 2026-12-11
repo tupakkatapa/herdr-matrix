@@ -65,14 +65,30 @@ pub trait Api: Matrix {
         Ok(key_str(&resp, "user_id")?.to_owned())
     }
 
-    /// Sends an event under the transaction id `txn`; its id.
+    /// Sends a message under the transaction id `txn`; its id.
     ///
     /// # Errors
     /// When the request fails.
     fn send(&mut self, room: &str, by: As, txn: &str, content: &Value) -> Result<Option<String>> {
+        self.send_event(room, by, "m.room.message", txn, content)
+    }
+
+    /// Sends an event of the type `kind` under the transaction id `txn`;
+    /// its id.
+    ///
+    /// # Errors
+    /// When the request fails.
+    fn send_event(
+        &mut self,
+        room: &str,
+        by: As,
+        kind: &str,
+        txn: &str,
+        content: &Value,
+    ) -> Result<Option<String>> {
         let resp = self.call(
             "PUT",
-            &format!("/rooms/{}/send/m.room.message/{txn}", quote(room)),
+            &format!("/rooms/{}/send/{kind}/{txn}", quote(room)),
             Some(content),
             &by.query(),
             DEFAULT_TIMEOUT,

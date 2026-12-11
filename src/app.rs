@@ -496,6 +496,7 @@ pub fn from_env(env: &dyn Fn(&str) -> Option<String>, wake: &Sender<()>) -> Resu
         events: Some(s.files.join("events")),
         wakes: Some(s.files.join("wakes")),
         status: Some(s.files.join("status")),
+        poll: Some(s.files.join("polls")),
         files: s.files,
         name: Some(s.name),
         avatar: s.avatar,
@@ -1835,6 +1836,7 @@ mod tests {
                 events: None,
                 wakes: None,
                 status: None,
+                poll: None,
             })
         );
         assert_eq!(s.agents[0].hooks, None);

@@ -1,5 +1,5 @@
-//! What the owner sends: messages, files, voice messages, edits, deletions
-//! and reactions, from the main chat or an agent's own chat.
+//! What the owner sends: messages, files, voice messages, edits, deletions,
+//! reactions and votes, from the main chat or an agent's own chat.
 
 mod deliver;
 mod edits;
@@ -9,6 +9,7 @@ mod local;
 mod notes;
 mod reactions;
 mod voice;
+mod votes;
 
 use std::fmt;
 use std::path::PathBuf;
@@ -41,6 +42,8 @@ enum Delivery {
     Deletion,
     Reaction,
     Unreaction,
+    /// The owner's vote in a poll of the agent
+    Vote,
 }
 
 impl Delivery {
@@ -51,6 +54,7 @@ impl Delivery {
             Self::Correction => Some("your correction"),
             Self::Reaction => Some("your reaction"),
             Self::Unreaction => Some("the removal of your reaction"),
+            Self::Vote => Some("your vote"),
             _ => None,
         }
     }
@@ -69,6 +73,7 @@ impl fmt::Display for Delivery {
             Self::Deletion => "deletion",
             Self::Reaction => "reacted",
             Self::Unreaction => "unreacted",
+            Self::Vote => "voted",
         })
     }
 }
@@ -542,6 +547,7 @@ impl Bot {
                 }
                 What::Edit { target, text } => self.edit(target, text, pane),
                 What::Redaction { target } => self.redact(target, pane),
+                What::Vote { poll, answers } => self.vote(poll, answers, pane),
                 What::Unread(kind) => {
                     self.log_unread(ev, pane);
                     self.unread(kind, pane)
@@ -561,6 +567,7 @@ impl Bot {
                     What::Reaction { .. } => "answer with the reaction",
                     What::Edit { .. } => "pass on the edit",
                     What::Redaction { .. } => "pass on the deletion",
+                    What::Vote { .. } => "take the vote",
                     What::Unread(_) | What::Unanswered => "answer the message",
                 };
                 self.failed(verb, &err, To::chat(chat));

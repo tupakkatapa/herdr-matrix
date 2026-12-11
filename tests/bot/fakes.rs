@@ -1288,6 +1288,7 @@ impl T {
                 events: Some(self.events()),
                 wakes: Some(self.wakes()),
                 status: Some(self.status()),
+                poll: Some(self.polls()),
                 calendar: Box::new(calendar),
                 local_times: Box::new(|times| times.iter().map(|t| utc(*t)).collect()),
                 agents: Vec::new(),
@@ -1617,6 +1618,10 @@ impl T {
 
     pub fn status(&self) -> std::path::PathBuf {
         self.dir.path().join("status")
+    }
+
+    pub fn polls(&self) -> std::path::PathBuf {
+        self.dir.path().join("polls")
     }
 
     pub fn events(&self) -> std::path::PathBuf {

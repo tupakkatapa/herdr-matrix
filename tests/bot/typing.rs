@@ -399,3 +399,33 @@ fn new_status_waits_while_the_owner_types() {
     t.bot.local().expect("local");
     assert_eq!(t.new_msgs(), ["repo-wA status: One."]);
 }
+
+/// The agent in `wA:p1` asks which of two, and the bot takes its queues.
+fn poll(t: &mut T) {
+    let entry = herdr_matrix::inbox::PollEntry {
+        pane: "wA:p1".into(),
+        question: "Which one?".into(),
+        options: vec!["Red".into(), "Blue".into()],
+        at: t.now(),
+    };
+    herdr_matrix::inbox::queue_poll(&t.polls(), &entry).expect("queued");
+    t.bot.local().expect("local");
+}
+
+#[test]
+fn poll_waits_while_the_owner_types_or_messages_wait() {
+    let mut t = T::new();
+    t.prompted("Hello");
+    types(&mut t, true);
+    answers(&mut t, "wA:p1", &[("u2", "Hi.")]);
+    poll(&mut t);
+    assert!(t.new_msgs().is_empty());
+    assert!(t.bot.state().polls.is_empty());
+    types(&mut t, false);
+    t.bot.local().expect("local");
+    assert_eq!(
+        t.new_msgs(),
+        ["Hi.", "repo-wA: Which one?\n1. Red\n2. Blue"]
+    );
+    assert_eq!(t.bot.state().polls.len(), 1);
+}

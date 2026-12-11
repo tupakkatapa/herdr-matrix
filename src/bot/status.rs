@@ -136,7 +136,7 @@ impl Bot {
     /// Who the status of `a` is of, as names do not last: the id of the
     /// sandbox of a confined agent, else the folder of the agent, else its
     /// pane.
-    fn status_owner(&self, a: &Agent) -> String {
+    pub(super) fn status_owner(&self, a: &Agent) -> String {
         if let Some(sandbox) = self.agent_settings(a).and_then(|s| s.sandbox.as_ref()) {
             return sandbox.id.clone();
         }

@@ -41,6 +41,11 @@ pub enum What {
         key: String,
         target: Option<String>,
     },
+    /// A vote in the poll `poll`: the ids of the answers picked
+    Vote {
+        poll: String,
+        answers: Vec<String>,
+    },
     /// The new text of the message `target`
     Edit {
         target: String,
@@ -112,6 +117,23 @@ impl Inbound {
             "m.room.message" => message(content, relates)?,
             "m.sticker" => What::Unread("a sticker"),
             "m.poll.start" | "org.matrix.msc3381.poll.start" => What::Unread("a poll"),
+            "m.poll.response" | "org.matrix.msc3381.poll.response" => {
+                if rel("rel_type") != Some("m.reference") {
+                    return None;
+                }
+                let answers = content
+                    .get("m.selections")
+                    .or_else(|| content.pointer("/org.matrix.msc3381.poll.response/answers"))?
+                    .as_array()?;
+                What::Vote {
+                    poll: rel("event_id")?.to_owned(),
+                    answers: answers
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect(),
+                }
+            }
             "m.room.encrypted" => What::Unread(ENCRYPTED),
             _ if kind.starts_with("m.key.verification.") => What::Unanswered,
             _ if no_message(kind) => return None,
@@ -161,8 +183,8 @@ impl Inbound {
     }
 }
 
-/// True for a type of event that is no message: room state, a call, an
-/// answer to a poll or its end, and a step of a shared live location.
+/// True for a type of event that is no message: room state, a call, the
+/// end of a poll, and a step of a shared live location.
 fn no_message(kind: &str) -> bool {
     [
         "m.room.",
@@ -175,12 +197,7 @@ fn no_message(kind: &str) -> bool {
     .any(|prefix| kind.starts_with(prefix))
         || matches!(
             kind,
-            "m.poll.response"
-                | "m.poll.end"
-                | "org.matrix.msc3381.poll.response"
-                | "org.matrix.msc3381.poll.end"
-                | "m.beacon"
-                | "org.matrix.msc3672.beacon"
+            "m.poll.end" | "org.matrix.msc3381.poll.end" | "m.beacon" | "org.matrix.msc3672.beacon"
         )
 }
 
@@ -746,6 +763,39 @@ mod tests {
             })
         );
         assert_eq!(what("m.room.redaction", json!({})), None);
+    }
+
+    #[test]
+    fn vote_names_its_poll_and_answers_in_either_form() {
+        let to = json!({"rel_type": "m.reference", "event_id": "$p"});
+        let vote = Some(What::Vote {
+            poll: "$p".into(),
+            answers: vec!["2".into()],
+        });
+        assert_eq!(
+            what(
+                "m.poll.response",
+                json!({"m.relates_to": to, "m.selections": ["2"]})
+            ),
+            vote
+        );
+        assert_eq!(
+            what(
+                "org.matrix.msc3381.poll.response",
+                json!({"m.relates_to": to,
+                    "org.matrix.msc3381.poll.response": {"answers": ["2"]}})
+            ),
+            vote
+        );
+        let annotation = json!({"rel_type": "m.annotation", "event_id": "$p"});
+        for content in [
+            json!({"m.selections": ["2"]}),
+            json!({"m.relates_to": annotation, "m.selections": ["2"]}),
+            json!({"m.relates_to": to}),
+            json!({"m.relates_to": to, "m.selections": "2"}),
+        ] {
+            assert_eq!(what("m.poll.response", content.clone()), None, "{content}");
+        }
     }
 
     #[test]

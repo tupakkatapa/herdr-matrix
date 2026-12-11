@@ -10,6 +10,7 @@ mod onboard;
 mod outbox;
 mod own_chats;
 mod poll;
+mod polls;
 mod record;
 mod route;
 mod seen;
@@ -36,6 +37,7 @@ use crate::worker::Jobs;
 use crate::{Error, Result, files};
 
 pub use call::{DEVICE, LEAVE_DELAY, RESTART_EVERY, state_key};
+pub use polls::checked_poll;
 pub use record::{Backfilled, Record};
 
 /// Marks a prompt from the chat, so the agent answers for a phone
@@ -152,6 +154,9 @@ pub struct AgentSettings {
     /// `herdr-matrix status` of an agent without a sandbox: off with
     /// `false`. A confined agent has it with `sandbox.status` alone.
     pub status: Option<bool>,
+    /// `herdr-matrix poll` of an agent without a sandbox: off with
+    /// `false`. A confined agent has it with `sandbox.poll` alone.
+    pub poll: Option<bool>,
 }
 
 /// The keyword of an agent: as the owner says it, and the file of its
@@ -185,6 +190,9 @@ pub struct Sandbox {
     /// Its queue of `herdr-matrix status`, when it may set a status
     #[serde(default)]
     pub status: Option<PathBuf>,
+    /// Its queue of `herdr-matrix poll`, when it may post polls
+    #[serde(default)]
+    pub poll: Option<PathBuf>,
 }
 
 /// What the bot works with; the tests swap each part.
@@ -236,6 +244,8 @@ pub struct Deps {
     pub wakes: Option<PathBuf>,
     /// Where `herdr-matrix status` queues the statuses of the agents
     pub status: Option<PathBuf>,
+    /// Where `herdr-matrix poll` queues the polls of the agents
+    pub poll: Option<PathBuf>,
     /// The next two times of a calendar expression after a time, in seconds
     /// since the epoch
     pub calendar: Calendar,
@@ -289,6 +299,7 @@ impl Default for Deps {
             events: None,
             wakes: None,
             status: None,
+            poll: None,
             calendar: Box::new(crate::wake::times),
             local_times: Box::new(crate::wake::local),
             agents: Vec::new(),

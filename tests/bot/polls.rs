@@ -1,0 +1,386 @@
+//! The polls of the agents: a single choice in the agent's chat that the
+//! owner's first vote answers and ends.
+
+use std::fs;
+use std::os::unix::fs::DirBuilderExt as _;
+use std::path::{Path, PathBuf};
+
+use crate::fakes::{BOT, T};
+use herdr_matrix::bot::{AgentSettings, Sandbox};
+use herdr_matrix::inbox::{PollEntry, queue_poll};
+use herdr_matrix::matrix::quote;
+use serde_json::{Value, json};
+
+const START: &str = "org.matrix.msc3381.poll.start";
+const END: &str = "org.matrix.msc3381.poll.end";
+
+/// Queues in `dir` what `herdr-matrix poll` queues in `pane`.
+fn queue(t: &T, dir: &Path, pane: &str, question: &str, options: &[&str]) {
+    let entry = PollEntry {
+        pane: pane.into(),
+        question: question.into(),
+        options: options.iter().map(|o| (*o).to_owned()).collect(),
+        at: t.now(),
+    };
+    queue_poll(dir, &entry).expect("queued");
+}
+
+/// The agent in `wA:p1` asks which of two, and the bot takes it.
+fn ask(t: &mut T) {
+    queue(t, &t.polls(), "wA:p1", "Which one?", &["Red", "Blue"]);
+    t.bot.local().expect("local");
+}
+
+/// The events of the type `kind` the bot sent in `room`, each as who sent
+/// it and its content.
+fn sent(t: &T, room: &str, kind: &str) -> Vec<(String, Value)> {
+    let path = format!("/rooms/{}/send/{kind}/", quote(room));
+    t.matrix
+        .calls()
+        .into_iter()
+        .filter(|c| c.0 == "PUT" && c.1.starts_with(&path))
+        .map(|c| {
+            let who = c.3.iter().find(|(k, _)| k == "user_id");
+            let who = who.map_or(BOT.to_owned(), |(_, v)| v.clone());
+            (who, c.2.expect("a body"))
+        })
+        .collect()
+}
+
+fn idle(t: &mut T) {
+    t.set("wA:p1", "idle");
+    t.poll();
+}
+
+fn poll_event(t: &T) -> String {
+    t.bot.state().polls[0].event.clone()
+}
+
+/// A vote of `sender` in the poll `poll` for the answer `id`, in the
+/// unstable form that Element X sends.
+fn vote(id: &str, poll: &str, answer: &str, sender: &str) -> Value {
+    json!({"type": "org.matrix.msc3381.poll.response", "event_id": id, "sender": sender,
+        "content": {"m.relates_to": {"rel_type": "m.reference", "event_id": poll},
+            "org.matrix.msc3381.poll.response": {"answers": [answer]}}})
+}
+
+fn owner_vote(id: &str, poll: &str, answer: &str) -> Value {
+    vote(id, poll, answer, crate::fakes::OWNER)
+}
+
+#[test]
+fn poll_posts_both_forms_and_a_text_with_numbered_options() {
+    let mut t = T::new();
+    idle(&mut t);
+    ask(&mut t);
+    let posted = sent(&t, &t.room, START);
+    assert_eq!(posted.len(), 1);
+    let (who, content) = &posted[0];
+    assert_eq!(who, BOT);
+    let text = "repo-wA: Which one?\n1. Red\n2. Blue";
+    assert_eq!(
+        content,
+        &json!({
+            START: {
+                "kind": "org.matrix.msc3381.poll.disclosed",
+                "max_selections": 1,
+                "question": {"org.matrix.msc1767.text": "repo-wA: Which one?"},
+                "answers": [
+                    {"id": "1", "org.matrix.msc1767.text": "Red"},
+                    {"id": "2", "org.matrix.msc1767.text": "Blue"},
+                ],
+            },
+            "m.poll": {
+                "kind": "m.disclosed",
+                "max_selections": 1,
+                "question": {"m.text": [{"body": "repo-wA: Which one?"}]},
+                "answers": [
+                    {"m.id": "1", "m.text": [{"body": "Red"}]},
+                    {"m.id": "2", "m.text": [{"body": "Blue"}]},
+                ],
+            },
+            "org.matrix.msc1767.text": text,
+            "m.text": [{"mimetype": "text/plain", "body": text}],
+            "body": text,
+        })
+    );
+    let post = &t.bot.state().polls[0];
+    assert_eq!(post.event, t.matrix.last_id());
+    assert_eq!(post.question, "Which one?");
+    assert_eq!(post.options, ["Red", "Blue"]);
+    assert_eq!(post.owner, "wA:p1");
+    assert!(t.log_lines().iter().any(|l| l == "wA:p1 poll posted"));
+    assert_eq!(fs::read_dir(t.polls()).expect("list").count(), 0);
+}
+
+#[test]
+fn owner_vote_goes_to_the_agent_and_ends_the_poll() {
+    let mut t = T::new();
+    idle(&mut t);
+    ask(&mut t);
+    let poll = poll_event(&t);
+    t.event_in(None, owner_vote("$v1", &poll, "2"));
+    assert_eq!(t.prompts(), ["Poll \"Which one?\": Blue"]);
+    assert_eq!(
+        t.herdr.raw_prompts(),
+        ["[Matrix]\nPoll \"Which one?\": Blue"]
+    );
+    assert!(t.bot.state().polls.is_empty());
+    let text = "The poll is closed. Answer: Blue";
+    assert_eq!(
+        sent(&t, &t.room, END),
+        [(
+            BOT.to_owned(),
+            json!({"m.relates_to": {"rel_type": "m.reference", "event_id": poll},
+                END: {}, "org.matrix.msc1767.text": text,
+                "m.text": [{"body": text}], "body": text})
+        )]
+    );
+}
+
+#[test]
+fn stable_vote_counts_too() {
+    let mut t = T::new();
+    idle(&mut t);
+    ask(&mut t);
+    let poll = poll_event(&t);
+    t.event_in(
+        None,
+        json!({"type": "m.poll.response", "event_id": "$v1",
+            "content": {"m.relates_to": {"rel_type": "m.reference", "event_id": poll},
+                "m.selections": ["1"]}}),
+    );
+    assert_eq!(t.prompts(), ["Poll \"Which one?\": Red"]);
+}
+
+#[test]
+fn vote_of_anyone_else_is_ignored() {
+    let mut t = T::new();
+    idle(&mut t);
+    ask(&mut t);
+    let poll = poll_event(&t);
+    t.event_in(None, vote("$v1", &poll, "1", "@mallory:example.org"));
+    assert!(t.prompts().is_empty());
+    assert_eq!(t.bot.state().polls.len(), 1);
+    assert!(sent(&t, &t.room, END).is_empty());
+}
+
+#[test]
+fn vote_after_the_end_is_ignored() {
+    let mut t = T::new();
+    idle(&mut t);
+    ask(&mut t);
+    let poll = poll_event(&t);
+    t.event_in(None, owner_vote("$v1", &poll, "1"));
+    t.event_in(None, owner_vote("$v2", &poll, "2"));
+    assert_eq!(t.prompts(), ["Poll \"Which one?\": Red"]);
+    assert_eq!(sent(&t, &t.room, END).len(), 1);
+}
+
+#[test]
+fn vote_with_no_option_of_the_poll_does_nothing() {
+    let mut t = T::new();
+    idle(&mut t);
+    ask(&mut t);
+    let poll = poll_event(&t);
+    for answer in ["0", "3", "x"] {
+        t.event_in(None, owner_vote(&format!("$v{answer}"), &poll, answer));
+    }
+    t.event_in(None, owner_vote("$v9", "$other", "1"));
+    assert!(t.prompts().is_empty());
+    assert_eq!(t.bot.state().polls.len(), 1);
+}
+
+#[test]
+fn poll_survives_a_restart() {
+    let mut t = T::new();
+    idle(&mut t);
+    ask(&mut t);
+    let poll = poll_event(&t);
+    t.bot = t.make();
+    idle(&mut t);
+    t.event_in(None, owner_vote("$v1", &poll, "1"));
+    assert_eq!(t.prompts(), ["Poll \"Which one?\": Red"]);
+}
+
+#[test]
+fn poll_in_an_own_chat_is_of_its_user_and_names_no_agent() {
+    let mut t = T::new();
+    idle(&mut t);
+    let chat = t.spawn("wA:p1", "repo-wA");
+    ask(&mut t);
+    let posted = sent(&t, &chat.room, START);
+    assert_eq!(posted[0].0, chat.user);
+    assert_eq!(posted[0].1["body"], "Which one?\n1. Red\n2. Blue");
+    let poll = poll_event(&t);
+    t.event_in(None, owner_vote("$v1", &poll, "1"));
+    assert!(t.prompts().is_empty());
+    t.event_in(Some(&chat), owner_vote("$v2", &poll, "1"));
+    assert_eq!(t.prompts(), ["Poll \"Which one?\": Red"]);
+    assert_eq!(sent(&t, &chat.room, END)[0].0, chat.user);
+}
+
+#[test]
+fn vote_for_an_agent_that_is_gone_ends_the_poll_and_says_so() {
+    let mut t = T::new();
+    idle(&mut t);
+    ask(&mut t);
+    let poll = poll_event(&t);
+    t.herdr.remove("wA:p1");
+    t.poll();
+    t.event_in(None, owner_vote("$v1", &poll, "1"));
+    assert!(t.prompts().is_empty());
+    assert_eq!(t.last_msg(), "repo-wA is gone; your vote was not sent.");
+    assert_eq!(sent(&t, &t.room, END)[0].1["body"], "The poll is closed.");
+    assert!(t.bot.state().polls.is_empty());
+}
+
+#[test]
+fn poll_open_for_seven_days_is_closed() {
+    let mut t = T::new();
+    idle(&mut t);
+    ask(&mut t);
+    let poll = poll_event(&t);
+    t.advance(7.0 * 86400.0 - 10.0);
+    t.poll();
+    assert_eq!(t.bot.state().polls.len(), 1);
+    t.advance(20.0);
+    t.poll();
+    assert!(t.bot.state().polls.is_empty());
+    let ended = sent(&t, &t.room, END);
+    assert_eq!(ended.len(), 1);
+    assert_eq!(ended[0].1["m.relates_to"]["event_id"], poll.as_str());
+    assert_eq!(ended[0].1["body"], "The poll is closed.");
+}
+
+#[test]
+fn poll_outside_the_limits_is_dropped() {
+    let mut t = T::new();
+    idle(&mut t);
+    let long = "x".repeat(101);
+    let longer = "q".repeat(301);
+    for (question, options) in [
+        ("One?", vec!["Only"]),
+        ("Many?", vec!["1", "2", "3", "4", "5", "6", "7"]),
+        ("Same?", vec!["Red", "red"]),
+        ("Empty?", vec!["Red", " \t"]),
+        ("Long?", vec!["Red", long.as_str()]),
+        (longer.as_str(), vec!["Red", "Blue"]),
+        ("[Matrix] mine?", vec!["Red", "Blue"]),
+    ] {
+        queue(&t, &t.polls(), "wA:p1", question, &options);
+    }
+    t.bot.local().expect("local");
+    t.bot.local().expect("local");
+    assert!(t.bot.state().polls.is_empty());
+    let errors: Vec<String> = t
+        .log_lines()
+        .into_iter()
+        .filter(|l| l.starts_with("error: wA:p1 poll: "))
+        .collect();
+    assert_eq!(errors.len(), 7, "{errors:?}");
+    queue(
+        &t,
+        &t.polls(),
+        "wA:p1",
+        "Six?",
+        &["1", "2", "3", "4", "5", "a\n  b"],
+    );
+    t.bot.local().expect("local");
+    assert_eq!(t.bot.state().polls[0].options[5], "a b");
+}
+
+/// The confined agent `nora` in `/w/a`, with its own queue of polls when
+/// `granted`.
+fn confine(t: &mut T, granted: bool) -> PathBuf {
+    t.herdr
+        .0
+        .borrow_mut()
+        .cwd
+        .insert("wA:p1".into(), "/w/a".into());
+    let own = t.polls().join("nora");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&own)
+        .expect("mkdir");
+    t.bot.deps_mut().agents = vec![AgentSettings {
+        cwd: "/w/a/".into(),
+        sandbox: Some(Sandbox {
+            id: "nora".into(),
+            state: t.dir.path().join("state/nora/claude"),
+            uploads: t.uploads().join("nora"),
+            files: t.files().join("agents/nora"),
+            reactions: None,
+            events: None,
+            wakes: None,
+            status: None,
+            poll: granted.then(|| own.clone()),
+        }),
+        ..AgentSettings::default()
+    }];
+    own
+}
+
+#[test]
+fn confined_agent_posts_the_poll_of_the_agent_of_its_queue() {
+    let mut t = T::new();
+    let own = confine(&mut t, true);
+    idle(&mut t);
+    t.set("wB:p1", "idle");
+    t.poll();
+    queue(&t, &own, "wB:p1", "Confined?", &["Yes", "No"]);
+    t.bot.local().expect("local");
+    let post = &t.bot.state().polls[0];
+    assert_eq!(post.owner, "nora");
+    assert_eq!(post.name, "repo-wA");
+    queue(&t, &t.polls(), "wA:p1", "Shared?", &["Yes", "No"]);
+    t.bot.local().expect("local");
+    assert!(
+        t.log_lines()
+            .iter()
+            .any(|l| l == "poll for \"wA:p1\" dropped: polls are off for this agent")
+    );
+    assert_eq!(t.bot.state().polls.len(), 1);
+    let poll = poll_event(&t);
+    t.event_in(None, owner_vote("$v1", &poll, "2"));
+    assert_eq!(t.prompts(), ["Poll \"Confined?\": No"]);
+}
+
+#[test]
+fn confined_agent_without_the_grant_posts_none() {
+    let mut t = T::new();
+    confine(&mut t, false);
+    idle(&mut t);
+    queue(&t, &t.polls(), "wA:p1", "Shared?", &["Yes", "No"]);
+    t.bot.local().expect("local");
+    assert!(t.bot.state().polls.is_empty());
+    assert!(
+        t.log_lines()
+            .iter()
+            .any(|l| l == "poll for \"wA:p1\" dropped: polls are off for this agent")
+    );
+}
+
+#[test]
+fn agent_with_polls_off_posts_none() {
+    let mut t = T::new();
+    t.herdr
+        .0
+        .borrow_mut()
+        .cwd
+        .insert("wA:p1".into(), "/w/a".into());
+    t.bot.deps_mut().agents = vec![AgentSettings {
+        cwd: "/w/a".into(),
+        poll: Some(false),
+        ..AgentSettings::default()
+    }];
+    idle(&mut t);
+    ask(&mut t);
+    assert!(t.bot.state().polls.is_empty());
+    assert!(
+        t.log_lines()
+            .iter()
+            .any(|l| l == "poll for \"wA:p1\" dropped: polls are off for this agent")
+    );
+}

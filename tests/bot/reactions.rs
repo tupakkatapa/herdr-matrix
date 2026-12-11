@@ -628,6 +628,7 @@ fn confine(t: &mut T) -> std::path::PathBuf {
             events: None,
             wakes: None,
             status: None,
+            poll: None,
         }),
         ..AgentSettings::default()
     }];

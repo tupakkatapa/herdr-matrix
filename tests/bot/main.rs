@@ -14,6 +14,7 @@ mod kinds;
 mod limits;
 mod local;
 mod own_chats;
+mod polls;
 mod reactions;
 mod restarts;
 mod seen;

@@ -194,6 +194,9 @@ pub struct State {
     /// The status message of each agent
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub status: Vec<StatusPost>,
+    /// The polls of the agents that are open, oldest first
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub polls: Vec<PollPost>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -283,6 +286,25 @@ pub struct StatusPost {
     pub pinned: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub pin_again: bool,
+}
+
+/// A poll of an agent in `room`, open: the event that the bot posted, as
+/// `user`, else as the bot. `owner` is the agent, as for a status, and
+/// `name` its name then. `question` and `options` are as the agent wrote
+/// them; the id of each option is its number. `at` is when the bot posted
+/// it, in seconds since the epoch.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PollPost {
+    pub room: String,
+    pub event: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    pub owner: String,
+    pub name: String,
+    pub question: String,
+    pub options: Vec<String>,
+    pub at: f64,
 }
 
 /// A prompt whose answer the bot waits for.

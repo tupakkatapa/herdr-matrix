@@ -1,5 +1,6 @@
 //! What the agents queue on the machine: prompts, files to post,
-//! reactions to put, wakes and statuses, from the CLI or a confined agent.
+//! reactions to put, wakes, statuses and polls, from the CLI or a confined
+//! agent.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -34,8 +35,9 @@ impl Bot {
     /// Sets the wakes `herdr-matrix wake` queued, then hands the prompts
     /// of the wakes that came and those `herdr-matrix prompt` queued to
     /// their agents, posts the files `herdr-matrix send` queued, puts
-    /// the reactions `herdr-matrix react` queued, and sets the statuses
-    /// `herdr-matrix status` queued. Nothing is taken while herdr
+    /// the reactions `herdr-matrix react` queued, sets the statuses
+    /// `herdr-matrix status` queued, and posts the polls
+    /// `herdr-matrix poll` queued. Nothing is taken while herdr
     /// cannot list the agents. A prompt herdr failed to send, and a file
     /// the homeserver failed to take, is queued again; a reaction it failed
     /// to take is kept for the next take. While prompts wait for their agents, the
@@ -71,6 +73,7 @@ impl Bot {
             && !self.wakes_queued()
             && !self.wakes_due()
             && !self.statuses_queued()
+            && !self.polls_queued()
         {
             return Ok(());
         }
@@ -80,6 +83,7 @@ impl Bot {
         let reactions = self.queued_reactions();
         self.local_reactions(reactions, &agents, again);
         self.take_statuses(&agents);
+        self.take_polls(&agents);
         let mut prompts = Vec::new();
         if take_prompts {
             if let Some(dir) = self.deps.inbox.clone() {

@@ -518,6 +518,7 @@ fn old_files_are_removed_hourly() {
             events: None,
             wakes: None,
             status: None,
+            poll: None,
         }),
         ..herdr_matrix::bot::AgentSettings::default()
     }];
