@@ -241,7 +241,7 @@ herdr-matrix wake list
 herdr-matrix wake cancel <id>
 ```
 
-The time is a systemd calendar expression. The bot keeps the wakes over a restart, and gives each as a prompt from the machine: `[Wake you set <time>] <text>`. A wake waits while its agent does not run, or the bot is down, and comes once when both run again, marked late. Each agent has 50 wakes at most, 15 minutes apart at least. `agents.<id>.wakes.enable = false` turns them off. A confined agent needs `sandbox.allow.wake = true`. See [Wakes](docs/REFERENCE.md#wakes).
+The time is a systemd calendar expression. The bot keeps the wakes over a restart, and gives each as a prompt from the machine: `[Wake you set <time>] <text>`. A wake waits while its agent does not run, or the bot is down, and comes once when both run again, marked late. Each agent has 50 wakes at most. A repeating wake comes at most every 15 minutes. `agents.<id>.wakes.enable = false` turns them off. A confined agent needs `sandbox.allow.wake = true`. See [Wakes](docs/REFERENCE.md#wakes).
 
 ## More
 
