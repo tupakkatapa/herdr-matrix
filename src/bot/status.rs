@@ -20,6 +20,16 @@ use crate::{Error, Result, wake};
 /// The state event of the pinned events of a room
 const PINS: &str = "m.room.pinned_events";
 
+/// What a pin of a status notice came to
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pin {
+    Done,
+    /// The power level or the homeserver refused it
+    Refused,
+    /// It failed otherwise, as for a while
+    Failed,
+}
+
 impl Bot {
     /// The queue of statuses of the agent working in `cwd`: its own for a
     /// confined agent, else the shared one; none when it may set no
@@ -167,6 +177,10 @@ impl Bot {
             let event = self.state.status[at].event.clone();
             if self.edit_status(&room, by, &event, &body, &html)? {
                 self.log(&format!("{pane} status edited"));
+                if self.state.status[at].pin_again {
+                    let pin = self.pin_status(&room, by, &event, None, chat.as_ref());
+                    self.keep_pin(at, pin)?;
+                }
                 return Ok(());
             }
             self.state.status.remove(at);
@@ -184,11 +198,24 @@ impl Bot {
                 As::Bot => None,
                 As::User(user) => Some(user.to_owned()),
             },
+            pinned: false,
+            pin_again: false,
         });
         self.save()?;
         self.log(&format!("{pane} status posted"));
-        self.pin_status(&room, by, &event, gone.as_deref(), chat.as_ref());
-        Ok(())
+        let pin = self.pin_status(&room, by, &event, gone.as_deref(), chat.as_ref());
+        self.keep_pin(self.state.status.len() - 1, pin)
+    }
+
+    /// Keeps what the pin of the notice of the status at `at` came to.
+    ///
+    /// # Errors
+    /// When the state cannot be saved.
+    fn keep_pin(&mut self, at: usize, pin: Pin) -> Result<()> {
+        let post = &mut self.state.status[at];
+        post.pinned = pin == Pin::Done;
+        post.pin_again = pin == Pin::Failed;
+        self.save()
     }
 
     /// Clears the notice of the status at `at` in its room, and forgets it;
@@ -306,7 +333,8 @@ impl Bot {
     /// place of the notice `gone`. When the user who speaks in the room
     /// lacks the power level to pin, or
     /// the homeserver refuses the pin, the notice stays unpinned, and the
-    /// journal and the chat say why, once in a run for each room.
+    /// journal and the chat say why, once in a run for each room. What the
+    /// pin came to.
     fn pin_status(
         &mut self,
         room: &str,
@@ -314,22 +342,23 @@ impl Bot {
         event: &str,
         gone: Option<&str>,
         chat: Option<&Chat>,
-    ) {
+    ) -> Pin {
         let why = match self.pin(room, by, event, gone) {
-            Ok(None) => return,
+            Ok(None) => return Pin::Done,
             Ok(Some(why)) => why,
             Err(Error::Http { status: 403, .. }) => "the homeserver refused it".to_owned(),
             Err(err) => {
                 self.log(&format!("error: status pin: {err}"));
-                return;
+                return Pin::Failed;
             }
         };
         if !self.pins_refused.insert(room.to_owned()) {
-            return;
+            return Pin::Refused;
         }
         self.log(&format!("status not pinned in {room}: {why}"));
         let text = format!("Could not pin the status: {why}. It shows unpinned.");
         self.notice(&text, To::chat(chat).quiet());
+        Pin::Refused
     }
 
     /// The pinned events of a room, in order, as the homeserver holds them

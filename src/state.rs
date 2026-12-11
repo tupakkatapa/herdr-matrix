@@ -269,7 +269,9 @@ pub struct Reacted {
 
 /// The status message of an agent in `room`: the event that the bot
 /// posted and edits, as `user`, else as the bot. `owner` is the agent: the
-/// id of its sandbox, else its folder.
+/// id of its sandbox, else its folder. `pinned` when the bot pinned it;
+/// `pin_again` when its pin failed for a while, so the next status tries
+/// it again.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StatusPost {
@@ -278,6 +280,9 @@ pub struct StatusPost {
     pub event: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
+    pub pinned: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pin_again: bool,
 }
 
 /// A prompt whose answer the bot waits for.

@@ -539,3 +539,37 @@ fn pins_are_read_again_just_before_each_change() {
         );
     }
 }
+
+#[test]
+fn pin_that_failed_is_tried_again_at_the_next_status() {
+    let mut t = T::new();
+    idle(&mut t);
+    refuse(&t, PINS, 502);
+    status(&mut t, Some("One."));
+    let event = status_event(&t);
+    assert!(pins(&t, &t.room).is_empty());
+    assert!(!t.bot.state().status[0].pinned);
+    ok(&t);
+    status(&mut t, Some("Two."));
+    assert_eq!(
+        pins(&t, &t.room),
+        [(json!({"pinned": [event]}), BOT.to_owned())]
+    );
+    assert!(t.bot.state().status[0].pinned);
+    assert!(!t.new_msgs().iter().any(|m| m.starts_with("Could not pin")));
+}
+
+#[test]
+fn notice_that_the_owner_unpinned_stays_unpinned() {
+    let mut t = T::new();
+    idle(&mut t);
+    status(&mut t, Some("One."));
+    t.matrix.0.borrow_mut().state.insert(
+        t.room.clone(),
+        vec![json!({"type": PINS, "state_key": "", "content": {"pinned": []}})],
+    );
+    status(&mut t, Some("Two."));
+    status(&mut t, Some("Three."));
+    assert_eq!(pins(&t, &t.room).len(), 1);
+    assert!(t.bot.state().status[0].pinned);
+}
