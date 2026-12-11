@@ -65,7 +65,7 @@ impl Bot {
     }
 
     /// Writes the file of each agent in `agents` whose content changed
-    /// since the bot wrote it in this run: for a confined agent in its
+    /// since the bot wrote it in this run, or that is gone: for a confined agent in its
     /// folder of files, else in the bot's, by pane. Rooms that are no chat
     /// of an agent go from the state.
     pub(super) fn write_seen(&mut self, agents: &[Agent]) {
@@ -96,7 +96,8 @@ impl Bot {
                 continue;
             };
             let path = dir.join(&name);
-            if self.seen_written.get(&path) == Some(&file) {
+            // Another write of the chat's files may have purged it
+            if self.seen_written.get(&path) == Some(&file) && path.exists() {
                 continue;
             }
             let label = format!("seen {}", path.display());

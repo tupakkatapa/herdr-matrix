@@ -1165,10 +1165,8 @@ impl Bot {
     }
 
     /// Removes the files from the chat older than `FILE_TTL`, the confined
-    /// agents' too. The next poll writes the files of what the bot saw of
-    /// the owner again, as the purge may have taken one.
+    /// agents' too.
     fn purge_files(&mut self, now: f64) {
-        self.seen_written.clear();
         let old = now - files::FILE_TTL.as_secs_f64();
         let sandboxes = self.deps.agents.iter().filter_map(|s| s.sandbox.as_ref());
         let dirs: Vec<PathBuf> = std::iter::once(self.deps.files.clone())

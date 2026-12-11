@@ -361,3 +361,13 @@ fn receipt_after_the_newest_message_of_the_bot_reads_it() {
     );
     assert_eq!(newest(&t), Some(("$o1".into(), Some(false))));
 }
+
+#[test]
+fn file_that_went_is_written_again_at_the_next_poll() {
+    let mut t = T::new();
+    let path = nora(&mut t).join("seen.json");
+    agents(&mut t, &[("wA:p1", "/w/a")]);
+    fs::remove_file(&path).expect("rm");
+    t.poll();
+    assert_eq!(read(&path), File::default());
+}
