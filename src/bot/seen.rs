@@ -2,13 +2,15 @@
 //! syncs, and the file it writes for each agent.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 
-use super::{Bot, RETRY_MAX};
+use super::poll::{GONE_AFTER, GONE_POLLS};
+use super::{Bot, RETRY_MAX, due};
 use crate::herdr::Agent;
-use crate::inbox;
 use crate::matrix::Sync;
 use crate::seen::{self, AFTER_MAX, DIR, FILE, File, Presence, Receipt, Room, Typing};
+use crate::{files, inbox};
 
 impl Bot {
     /// Keeps what `resp` shows of the owner in `room`: his newest message
@@ -85,7 +87,8 @@ impl Bot {
         {
             self.log(&format!("error: {err}"));
         }
-        let mut done = HashSet::new();
+        let own_dir = self.deps.files.join(DIR);
+        let (mut done, mut panes) = (HashSet::new(), HashSet::new());
         for a in agents {
             let own = self.state.own_chats.get(&a.pane_id);
             let room = own.map(|chat| &chat.room).or(self.state.control.as_ref());
@@ -101,6 +104,9 @@ impl Bot {
             if !done.insert(path.clone()) {
                 continue;
             }
+            if dir == own_dir {
+                panes.insert(name.clone());
+            }
             // Another write of the chat's files may have purged it
             if self.seen_written.get(&path) == Some(&file) && path.exists() {
                 continue;
@@ -108,6 +114,40 @@ impl Bot {
             let label = format!("seen {}", path.display());
             if self.retry(&label, RETRY_MAX, |_| inbox::write(&dir, &name, &file)) {
                 self.seen_written.insert(path, file);
+            }
+        }
+        self.remove_gone_seen(&own_dir, &panes);
+    }
+
+    /// Removes each file in `dir` of a pane that is not in `panes`, as
+    /// `seen::pane_file` names them, once
+    /// it is missing for a while, as `end_gone_chats` ends an own chat.
+    fn remove_gone_seen(&mut self, dir: &Path, panes: &HashSet<String>) {
+        let now = self.now();
+        let names: Vec<String> = fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .filter_map(std::result::Result::ok)
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| {
+                let written = name.strip_suffix(".json").and_then(seen::pane_file);
+                written.as_ref() == Some(name) && !panes.contains(name)
+            })
+            .collect();
+        self.seen_missing.retain(|name, _| names.contains(name));
+        for name in names {
+            let (polls, since) = self.seen_missing.entry(name.clone()).or_insert((0, now));
+            *polls += 1;
+            if *polls < GONE_POLLS || !due(now, *since, GONE_AFTER) {
+                continue;
+            }
+            let path = dir.join(&name);
+            match files::remove(&path) {
+                Ok(()) => {
+                    self.seen_missing.remove(&name);
+                    self.seen_written.remove(&path);
+                }
+                Err(err) => self.log(&format!("error: {}: {err}", path.display())),
             }
         }
     }

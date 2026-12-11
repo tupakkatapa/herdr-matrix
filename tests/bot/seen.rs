@@ -410,3 +410,20 @@ fn only_the_pane_the_bot_started_for_a_confined_agent_gets_its_file() {
     assert!(!read(&of_pane(&t, "wX:p1")).own);
     assert!(!of_pane(&t, "wN:p1").exists());
 }
+
+#[test]
+fn file_of_a_pane_goes_once_the_pane_is_gone_for_a_while() {
+    let mut t = T::new();
+    agents(&mut t, &[("wA:p1", "/w/a"), ("wB:p1", "/w/b")]);
+    let (a, b) = (of_pane(&t, "wA:p1"), of_pane(&t, "wB:p1"));
+    assert!(a.exists() && b.exists());
+    t.herdr.remove("wA:p1");
+    t.advance(3.0);
+    t.poll();
+    assert!(a.exists(), "a pane missing for a moment keeps its file");
+    t.set("wA:p1", "idle");
+    t.poll();
+    t.gone("wA:p1");
+    assert!(!a.exists());
+    assert!(b.exists());
+}

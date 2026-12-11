@@ -667,6 +667,9 @@ pub struct Bot {
     /// The file of each agent of what the bot saw of the owner, as the bot
     /// wrote it in this run, by path
     seen_written: HashMap<PathBuf, crate::seen::File>,
+    /// Polls and since when each file of a pane in the bot's folder of
+    /// these files has no listed pane, by name
+    seen_missing: HashMap<String, (u32, f64)>,
 }
 
 impl Bot {
@@ -746,6 +749,7 @@ impl Bot {
             wakes_refused: HashMap::new(),
             wakes_failed: HashMap::new(),
             seen_written: HashMap::new(),
+            seen_missing: HashMap::new(),
             state,
         }
     }
