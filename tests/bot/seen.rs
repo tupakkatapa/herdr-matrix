@@ -71,11 +71,24 @@ fn presence(user: &str, presence: &str, ago: f64) -> Value {
         "last_active_ago": ms(ago), "currently_active": presence == "online"}})
 }
 
-/// The confined agent `nora` in `/w/a`; its folder of files.
-fn nora(t: &mut T) -> PathBuf {
+/// The confined agent `nora` of `ws/a`, which `!new a` started in
+/// `wN:p1`, with an own chat with `chat`; its folder of files.
+fn nora(t: &mut T, chat: bool) -> PathBuf {
+    let cwd = t.dir.path().join("ws/a");
+    fs::create_dir_all(&cwd).expect("mkdir");
+    let cwd = cwd.to_string_lossy().into_owned();
+    let files = confined(t, &cwd, chat);
+    start_nora(t, &cwd);
+    files
+}
+
+/// The confined agent `nora` in `cwd`, with an own chat as soon as the bot
+/// sees it with `chat`; its folder of files.
+fn confined(t: &mut T, cwd: &str, chat: bool) -> PathBuf {
     let files = t.files().join("agents/nora");
     t.bot.deps_mut().agents = vec![AgentSettings {
-        cwd: "/w/a".into(),
+        cwd: cwd.into(),
+        chat,
         sandbox: Some(Sandbox {
             id: "nora".into(),
             state: t.dir.path().join("state/nora/claude"),
@@ -88,6 +101,19 @@ fn nora(t: &mut T) -> PathBuf {
         ..AgentSettings::default()
     }];
     files
+}
+
+/// `!new a` starts `nora` in `wN:p1`, which works in `cwd` and is ready.
+fn start_nora(t: &mut T, cwd: &str) {
+    t.tell("!new a");
+    t.herdr
+        .0
+        .borrow_mut()
+        .cwd
+        .insert("wN:p1".into(), cwd.into());
+    t.set("wN:p1", "idle");
+    t.poll();
+    t.poll();
 }
 
 /// Agents idle in their panes, each in its folder.
@@ -184,9 +210,9 @@ fn main_chat_shows_the_owner_to_each_agent_without_a_chat_of_its_own() {
 #[test]
 fn own_chat_shows_the_owner_there_and_a_confined_agent_reads_it_in_its_files() {
     let mut t = T::new();
-    let files = nora(&mut t);
-    agents(&mut t, &[("wA:p1", "/w/a"), ("wB:p1", "/w/b")]);
-    let chat = t.spawn("wA:p1", "repo-wA");
+    let files = nora(&mut t, true);
+    agents(&mut t, &[("wB:p1", "/w/b")]);
+    let chat = t.bot.state().own_chats["wN:p1"].clone();
     let (room, said) = (t.room.clone(), t.ts());
     deliver(
         &mut t,
@@ -221,7 +247,7 @@ fn own_chat_shows_the_owner_there_and_a_confined_agent_reads_it_in_its_files() {
         Some(("$c1".into(), Some(true)))
     );
     assert_eq!(own.presence.map(|p| p.presence), Some("unavailable".into()));
-    assert!(!of_pane(&t, "wA:p1").exists());
+    assert!(!of_pane(&t, "wN:p1").exists());
     let main = read(&of_pane(&t, "wB:p1"));
     assert!(!main.own);
     assert_eq!(main.message, Some(t.now() - 5.0));
@@ -271,8 +297,8 @@ fn restart_keeps_the_message_the_receipt_and_the_presence() {
 #[test]
 fn file_of_a_confined_agent_comes_again_after_the_purge_of_its_files() {
     let mut t = T::new();
-    let path = nora(&mut t).join("seen.json");
-    agents(&mut t, &[("wA:p1", "/w/a")]);
+    let path = nora(&mut t, false).join("seen.json");
+    let before = read(&path);
     let old = SystemTime::now() - Duration::from_hours(31 * 24);
     fs::File::options()
         .write(true)
@@ -289,7 +315,7 @@ fn file_of_a_confined_agent_comes_again_after_the_purge_of_its_files() {
     assert!(!path.exists());
     t.advance(3.0);
     t.bot.tick().expect("tick");
-    assert_eq!(read(&path), File::default());
+    assert_eq!(read(&path), before);
 }
 
 #[test]
@@ -365,9 +391,22 @@ fn receipt_after_the_newest_message_of_the_bot_reads_it() {
 #[test]
 fn file_that_went_is_written_again_at_the_next_poll() {
     let mut t = T::new();
-    let path = nora(&mut t).join("seen.json");
-    agents(&mut t, &[("wA:p1", "/w/a")]);
+    let path = nora(&mut t, false).join("seen.json");
+    let before = read(&path);
     fs::remove_file(&path).expect("rm");
     t.poll();
-    assert_eq!(read(&path), File::default());
+    assert_eq!(read(&path), before);
+}
+
+#[test]
+fn only_the_pane_the_bot_started_for_a_confined_agent_gets_its_file() {
+    let mut t = T::new();
+    let files = nora(&mut t, true);
+    assert!(t.bot.state().own_chats.contains_key("wN:p1"));
+    let cwd = t.dir.path().join("ws/a");
+    agents(&mut t, &[("wX:p1", cwd.to_str().expect("UTF-8"))]);
+    t.poll();
+    assert!(read(&files.join("seen.json")).own);
+    assert!(!read(&of_pane(&t, "wX:p1")).own);
+    assert!(!of_pane(&t, "wN:p1").exists());
 }

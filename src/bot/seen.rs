@@ -1,6 +1,7 @@
 //! What the bot sees of the owner in the chats of the agents, from its
 //! syncs, and the file it writes for each agent.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use super::{Bot, RETRY_MAX};
@@ -65,9 +66,9 @@ impl Bot {
     }
 
     /// Writes the file of each agent in `agents` whose content changed
-    /// since the bot wrote it in this run, or that is gone: for a confined agent in its
-    /// folder of files, else in the bot's, by pane. Rooms that are no chat
-    /// of an agent go from the state.
+    /// since the bot wrote it in this run, or that is gone, each path once,
+    /// where `seen_place` says. Rooms that are no chat of an agent go from
+    /// the state.
     pub(super) fn write_seen(&mut self, agents: &[Agent]) {
         let rooms: Vec<&String> = self
             .state
@@ -84,6 +85,7 @@ impl Bot {
         {
             self.log(&format!("error: {err}"));
         }
+        let mut done = HashSet::new();
         for a in agents {
             let own = self.state.own_chats.get(&a.pane_id);
             let room = own.map(|chat| &chat.room).or(self.state.control.as_ref());
@@ -92,10 +94,13 @@ impl Bot {
                 room.and_then(|room| self.state.seen.rooms.get(room)),
                 own.is_some(),
             );
-            let Some((dir, name)) = self.seen_place(a) else {
+            let Some((dir, name)) = self.seen_place(a, agents) else {
                 continue;
             };
             let path = dir.join(&name);
+            if !done.insert(path.clone()) {
+                continue;
+            }
             // Another write of the chat's files may have purged it
             if self.seen_written.get(&path) == Some(&file) && path.exists() {
                 continue;
@@ -107,10 +112,22 @@ impl Bot {
         }
     }
 
-    /// The folder and the name of the file of `a`; none for a pane id
-    /// that cannot be a file name.
-    fn seen_place(&self, a: &Agent) -> Option<(PathBuf, String)> {
-        match self.sandbox(a) {
+    /// The folder and the name of the file of `a`: the folder of files of
+    /// a confined agent when `a` is the one pane of `agents` that the bot
+    /// started for it, as the hooks take it, else the bot's, by pane; none
+    /// for a pane id that cannot be a file name.
+    fn seen_place(&self, a: &Agent, agents: &[Agent]) -> Option<(PathBuf, String)> {
+        let sandbox_of = |pane: &str| self.started_for.get(pane)?.sandbox.as_ref();
+        let confined = sandbox_of(&a.pane_id).and_then(|id| {
+            let mut started = agents.iter().filter(|b| sandbox_of(&b.pane_id) == Some(id));
+            started.next().filter(|_| started.next().is_none())?;
+            self.deps
+                .agents
+                .iter()
+                .filter_map(|s| s.sandbox.as_ref())
+                .find(|sandbox| &sandbox.id == id)
+        });
+        match confined {
             Some(sandbox) => Some((sandbox.files.clone(), FILE.to_owned())),
             None => Some((self.deps.files.join(DIR), seen::pane_file(&a.pane_id)?)),
         }
