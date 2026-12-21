@@ -15,8 +15,8 @@ use super::helpers::plain_words;
 use super::{Put, Unput};
 use crate::bot::poll::Expect;
 use crate::bot::{
-    Bot, CALL, POLL_EVERY, RETRY_MAX, SENT_MAX, STALE, Sandbox, To, UPLOAD_RETRY, UPLOAD_TRIES,
-    due, same_dir,
+    Bot, CALL, CHAT, POLL_EVERY, RETRY_MAX, SENT_MAX, STALE, Sandbox, To, UPLOAD_RETRY,
+    UPLOAD_TRIES, due, same_dir,
 };
 use crate::commands::emoji;
 use crate::files;
@@ -642,10 +642,10 @@ impl Bot {
         let chat = self.state.own_chats.get(pane).cloned();
         let slash = prompt.text.starts_with('/');
         let aloud = !slash && self.aloud(a, chat.as_ref());
-        let text = if aloud {
-            format!("{CALL}\n{}", prompt.text)
-        } else {
+        let text = if slash {
             prompt.text.clone()
+        } else {
+            format!("{}\n{}", if aloud { CALL } else { CHAT }, prompt.text)
         };
         let asked = self.now();
         if let Err(err) = herdr::prompt(self.deps.herdr.as_mut(), pane, &text) {

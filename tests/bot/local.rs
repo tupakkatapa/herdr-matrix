@@ -109,7 +109,7 @@ fn local_prompt_answers_in_the_own_chat() {
     t.clear_log();
     local(&t, "repo-wA", "Check the mail", t.now());
     t.bot.tick().expect("tick");
-    assert_eq!(t.herdr.raw_prompts(), ["Check the mail"]);
+    assert_eq!(t.herdr.raw_prompts(), ["[chat]\nCheck the mail"]);
     assert!(t.log_lines().contains(&"wA:p1 local 14".to_owned()));
     assert_eq!(fs::read_dir(t.inbox()).expect("list").count(), 0);
     t.set("wA:p1", "working");
@@ -277,7 +277,7 @@ fn local_prompt_for_a_working_agent_waits() {
     t.bot.local().expect("local");
     assert_eq!(
         t.herdr.did("prompt"),
-        vec![c(&["agent", "prompt", "wA:p1", "wake"])]
+        vec![c(&["agent", "prompt", "wA:p1", "[chat]\nwake"])]
     );
     assert_eq!(fs::read_dir(t.inbox()).expect("list").count(), 0);
 }
@@ -305,9 +305,9 @@ fn same_waiting_prompt_goes_once() {
     assert_eq!(
         t.herdr.did("prompt"),
         vec![
-            c(&["agent", "prompt", "wA:p1", "hourly"]),
-            c(&["agent", "prompt", "wB:p1", "hourly"]),
-            c(&["agent", "prompt", "wA:p1", "other"]),
+            c(&["agent", "prompt", "wA:p1", "[chat]\nhourly"]),
+            c(&["agent", "prompt", "wB:p1", "[chat]\nhourly"]),
+            c(&["agent", "prompt", "wA:p1", "[chat]\nother"]),
         ]
     );
     assert_eq!(
@@ -360,7 +360,7 @@ fn waiting_local_prompt_outlives_a_restart() {
     t.bot.local().expect("local");
     assert_eq!(
         t.herdr.did("prompt"),
-        vec![c(&["agent", "prompt", "wA:p1", "wake"])]
+        vec![c(&["agent", "prompt", "wA:p1", "[chat]\nwake"])]
     );
 }
 
@@ -384,8 +384,8 @@ fn local_prompt_by_cwd() {
     assert_eq!(
         t.herdr.did("prompt"),
         vec![
-            c(&["agent", "prompt", "wA:p1", "wake"]),
-            c(&["agent", "prompt", "wB:p1", "wake"]),
+            c(&["agent", "prompt", "wA:p1", "[chat]\nwake"]),
+            c(&["agent", "prompt", "wB:p1", "[chat]\nwake"]),
         ]
     );
     assert_eq!(
@@ -435,7 +435,7 @@ fn local_prompt_waits_out_a_herdr_failure() {
     t.bot.local().expect("local");
     assert_eq!(
         t.herdr.did("prompt"),
-        vec![c(&["agent", "prompt", "wA:p1", "wake"])]
+        vec![c(&["agent", "prompt", "wA:p1", "[chat]\nwake"])]
     );
 }
 
@@ -488,7 +488,7 @@ fn local_prompt_survives_a_failed_send() {
     t.bot.local().expect("local");
     assert_eq!(
         t.herdr.did("prompt"),
-        vec![c(&["agent", "prompt", "wA:p1", "wake"]); 2]
+        vec![c(&["agent", "prompt", "wA:p1", "[chat]\nwake"]); 2]
     );
     t.bot.local().expect("local");
     assert_eq!(t.herdr.did("prompt").len(), 2);
@@ -517,7 +517,7 @@ fn local_prompt_waits_until_the_turn_before_it_is_posted() {
     assert!(t.bot.state().pending.is_empty());
     t.advance(3.0);
     t.bot.local().expect("local");
-    assert_eq!(t.prompts(), ["Hello", "wake"]);
+    assert_eq!(t.prompts(), ["Hello", "[chat]\nwake"]);
 }
 
 #[test]
@@ -553,7 +553,7 @@ fn waiting_prompt_that_cannot_go_back_to_the_queue_is_kept() {
     t.set("wA:p1", "idle");
     t.advance(3.0);
     t.bot.local().expect("local");
-    assert_eq!(t.prompts(), ["first", "wake"]);
+    assert_eq!(t.prompts(), ["[chat]\nfirst", "[chat]\nwake"]);
     assert_eq!(fs::read_dir(t.inbox()).expect("list").count(), 0);
 }
 

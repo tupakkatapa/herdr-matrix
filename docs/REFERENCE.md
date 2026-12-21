@@ -24,7 +24,7 @@ The detailed rules of the bot. [README.md](../README.md) explains the model and 
 ## Messages and answers
 
 - The bot puts `[Matrix]` before each message, so that the agent answers for a chat. The [agent guide](#agent-guide) tells the agent what the prefix means. A message that starts with `/` goes without it, as a Claude Code slash command.
-- The prefix is the whole first line of the prompt. Your text starts on the next line. So a mark that you write, or say, stays in your text. A prompt without a prefix, such as a slash command or a prompt from the machine outside a call, starts with its own text.
+- The prefix is the whole first line of the prompt. Your text starts on the next line. So a mark that you write, or say, stays in your text. A prompt from the machine has the prefix `[chat]`, or `[call]` in a call. A prompt without a prefix, such as a slash command, starts with its own text.
 - Marks after `[Matrix]` tell the agent two facts, each by its own mark. `[voice]` says how the words came: as a transcript of a voice message, or of what you said in a call. `[spoken]` or `[call]` says how the answer goes:
 
   | Prefix | The words | The answer |
@@ -871,8 +871,8 @@ herdr-matrix prompt --cwd <dir> <text>...
 ```
 
 - The command queues the prompt and exits. It names the agent like `!attach`, or by its working directory.
-- The bot hands the text to the agent as written, without `[Matrix]`. It posts the last message of the turn in the agent's own chat, else in the main chat.
-- While the bot is in a call in that chat, it puts `[call]` on a line before the text, and the call says the last message at a quiet moment. See [Speaking](#speaking).
+- The bot hands the text to the agent as written, without `[Matrix]`, after a first line of `[chat]`: the agent's guide tells it that you read the answer and its questions in the chat. A slash command has no first line. The bot posts the last message of the turn in the agent's own chat, else in the main chat.
+- While the bot is in a call in that chat, the first line is `[call]`, and the call says the last message at a quiet moment. See [Speaking](#speaking).
 - While the agent works or waits on a choice, the prompt waits in the queue. It waits too while the last message of a turn from the chat is not posted yet. The bot hands it over when the agent is idle, and drops it 10 minutes after it was queued.
 - While prompts wait, the bot looks at the queue once per poll (3 s).
 - Prompts with the same text for one agent that wait together go as one prompt.

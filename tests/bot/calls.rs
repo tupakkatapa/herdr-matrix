@@ -4724,7 +4724,7 @@ fn voice_message_in_a_call_is_said_in_it() {
 }
 
 #[test]
-fn prompt_in_a_call_without_a_voice_is_not_marked() {
+fn prompt_in_a_call_without_a_voice_is_marked_for_the_chat() {
     let (mut t, rtc) = in_call();
     t.tell("run the tests");
     answers(&mut t, &[("u2", "All tests pass.")]);
@@ -4732,7 +4732,7 @@ fn prompt_in_a_call_without_a_voice_is_not_marked() {
     answers(&mut t, &[("u3", "Two new mails.")]);
     assert_eq!(
         t.herdr.raw_prompts(),
-        ["[Matrix]\nrun the tests", "Check the mail."]
+        ["[Matrix]\nrun the tests", "[chat]\nCheck the mail."]
     );
     assert!(rtc.borrow().sent.is_empty());
 }

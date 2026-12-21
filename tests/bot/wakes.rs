@@ -109,7 +109,7 @@ fn wake_at_a_time_comes_once_as_a_prompt_from_the_machine() {
     assert!(t.herdr.did("prompt").is_empty());
     t.advance(1.0);
     t.bot.local().expect("local");
-    let text = format!("[Wake you set {}] Check the mail.", utc(set_at));
+    let text = format!("[chat]\n[Wake you set {}] Check the mail.", utc(set_at));
     assert_eq!(
         t.herdr.did("prompt"),
         vec![c(&["agent", "prompt", "wA:p1", &text])]
@@ -200,7 +200,7 @@ fn wake_survives_a_restart_and_one_missed_comes_once_marked_late() {
     t.bot.local().expect("local");
     let late = |due: f64, text: &str| {
         format!(
-            "[Wake you set {}, due {}, late] {text}",
+            "[chat]\n[Wake you set {}, due {}, late] {text}",
             utc(set_at),
             utc(due)
         )
@@ -420,7 +420,7 @@ fn wake_waits_for_its_agent_and_then_comes_late() {
     agents(&mut t, &[("wA:p2", "/w/a")]);
     t.bot.local().expect("local");
     let text = format!(
-        "[Wake you set {}, due {}, late] Back.",
+        "[chat]\n[Wake you set {}, due {}, late] Back.",
         utc(set_at),
         utc(due)
     );

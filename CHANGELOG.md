@@ -19,6 +19,7 @@ All notable changes to this project are in this file. The format follows [Keep a
 
 ### Changed
 
+- **Breaking:** a prompt from the machine, of `herdr-matrix prompt`, `prompts.<id>` or a wake, starts with a line of `[chat]` outside a call, as it starts with `[call]` in one. The guide tells the agent that you read its answer and questions in the chat, so the rules of the chat hold: one question with one choice at a time. A slash command has no first line. Migration: where a script or your own agent instructions read the text of such a prompt, read the lines after the first. A rule in your own instructions for unmarked prompts that reach the chat can go.
 - The screen text above a choice stays in its code block, also when it holds backticks.
 - **Breaking:** a confined agent with `allow.network` gets a network of its own through `pasta` (passt), not the host's. It no longer reaches the host's loopback addresses or abstract unix sockets, such as an X server. Name lookups go to pasta at `169.254.1.1`. `allow.ports` now works with `allow.network` too. Migration: for a service on the host's `127.0.0.1`, name its port in `allow.ports`, such as `ports."11434" = "127.0.0.1:11434"`.
 - Each run of whisper on a voice message or an utterance of a call, a retry too, takes at most 20 s and twice the length of the audio, and all runs together never more than 2 minutes. A whisper server that does not answer fails a short recording in about 20 s, not after 2 minutes.

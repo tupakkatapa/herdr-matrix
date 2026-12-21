@@ -50,6 +50,9 @@ pub const SPOKEN: &str = "[spoken]";
 /// Follows [`MARK`], in place of [`VOICE`] and [`SPOKEN`], when a call says
 /// the answer
 pub const CALL: &str = "[call]";
+/// The first line of a prompt from the machine whose answer the chat shows,
+/// outside a call
+pub const CHAT: &str = "[chat]";
 /// The whole last message of a turn that posts nothing
 pub const SILENT: &str = "NOOP";
 /// Lines of a screen at most
